@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ "$1" = purge ]; then
+    deb-systemd-helper purge lineup.service lineup-update.timer >/dev/null
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi

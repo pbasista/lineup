@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    systemd-sysusers /usr/lib/sysusers.d/lineup.conf
+    for unit in lineup.service lineup-update.timer; do
+        if deb-systemd-helper was-enabled "$unit"; then
+            deb-systemd-helper enable "$unit" >/dev/null
+        else
+            deb-systemd-helper update-state "$unit" >/dev/null
+        fi
+    done
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        if [ -n "${2:-}" ]; then action=try-restart; else action=start; fi
+        deb-systemd-invoke "$action" lineup.service lineup-update.timer >/dev/null || true
+    fi
+fi

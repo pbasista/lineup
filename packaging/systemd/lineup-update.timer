@@ -1,0 +1,10 @@
+[Unit]
+Description=Check whether a LineUp tool update or retry is due
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

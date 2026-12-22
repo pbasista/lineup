@@ -1,0 +1,282 @@
+# LineUp guide
+
+[First installation](README.md#install-on-linux) · [Troubleshooting](#troubleshooting) · [Playback](#playback-and-playlists) · [TV remote](#tv-remote) · [Cameras](#live-cameras-and-broadcasts) · [Photos](#immich-photos-and-videos) · [Other remotes](#kodi-and-enigma2-remotes) · [Administration](#administration)
+
+## Other Linux systems
+
+The [installer](README.md#install-on-linux) uses the system repositories on Debian, Raspberry Pi OS and Ubuntu (`apt-get`), Arch Linux and Arch Linux ARM (`pacman`), or Fedora (`dnf`). Start with a current system, such as Debian 13, Raspberry Pi OS Trixie or Ubuntu 24.04. Debian 12’s standard FFmpeg is too old.
+
+Run `bash lineup-install.sh --dry-run` to preview the steps. To skip the network question, use `--local` or `--lan 192.168.1.20` with the player’s private address. Existing settings are preserved. The installer does not change firewall rules. See [Network access](#network-access) if no address is offered.
+
+Without a running systemd or permission to install a service, LineUp installs to `~/.local/bin/lineup` without starting. Use the printed command to start it yourself or configure your startup manager to run that command as your user. `--manual` selects this mode explicitly. If no supported package manager is available, install any missing requirements below with your system’s tools.
+
+LineUp needs exclusive access to the display and audio output. Do not start the service alongside a desktop, Kodi or another player on the same display. For speakers only, no display is needed. The service has its own library, separate from a copy run in your personal account.
+
+### Manual installation
+
+To install just the runtime packages, run `bash lineup-install.sh --dependencies-only`. Otherwise install mpv, FFmpeg **6.1 or later** with ffprobe, Fontconfig, a system font, CA certificates and `ip` and `ss` yourself.
+
+Download `SHA256SUMS` and the matching archive from [Releases](https://github.com/pbasista/lineup/releases) into one folder. Choose the installed system’s architecture, not just the kernel’s. On Debian, `dpkg --print-architecture` distinguishes 32-bit programs on a 64-bit ARM kernel.
+
+| Linux system | Archive |
+| --- | --- |
+| ARM64 (`arm64`, `aarch64`) | `lineup-0.1.0-linux-aarch64.tar.gz` |
+| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.1.0-linux-x86_64.tar.gz` |
+| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.1.0-linux-armv7.tar.gz` |
+
+For YouTube, LineUp installs and verifies yt-dlp. It uses system Deno 2.3+ or Node.js 22+ if present. On 64-bit ARM and x86 with glibc 2.27+, it can install Deno itself. On 32-bit ARM or musl, install a supported JavaScript runtime system-wide first. The portable yt-dlp fallback on ARM32 also needs system Python 3.11+.
+
+On 32-bit ARM, some distributions provide only an older Node.js. Install a supported runtime system-wide or use a 64-bit OS on a compatible Pi.
+
+Verify and extract the archive, substituting its filename:
+
+```sh
+archive=lineup-0.1.0-linux-aarch64.tar.gz
+grep -F "  $archive" SHA256SUMS | sha256sum --check - && tar -xzf "$archive"
+```
+
+For the system service, run `sudo "./${archive%.tar.gz}/install.sh" --lan 192.168.1.20` in the same terminal with the player’s private address. This is the offline installer inside the archive, not the download script.
+
+### Desktop
+
+Download the [installer](https://raw.githubusercontent.com/pbasista/lineup/main/install.sh) as `lineup-install.sh`. Run `bash lineup-install.sh --manual --local`, then `~/.local/bin/lineup`.
+
+If you used [manual installation](#manual-installation) instead, skip the system service step. From the extracted folder, run:
+
+```sh
+./usr/bin/lineup
+```
+
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080) on **that computer**. Leave the terminal open. Press Ctrl+C to stop. To use a phone, see [Network access](#network-access).
+
+### Build from source
+
+For a native installation, use [current stable Rust and Cargo](https://rustup.rs/), a C compiler and the Linux dependencies above. Debian’s `build-essential` or Arch’s `base-devel` supplies the build tools. Use the source folder containing `Cargo.toml`. The web interface is included; there is no separate frontend build.
+
+For a personal installation, run:
+
+```sh
+cargo install --locked --path . --jobs 1
+~/.cargo/bin/lineup
+```
+
+To update, repeat the installation from the new source and restart LineUp. Native builds can use local ALSA, VA-API and TurboJPEG libraries that the static releases cannot load. Both use the installed mpv and its video drivers.
+
+For a **dedicated player** instead, run `bash install.sh --source .` in a trusted checkout. This installs the system service without downloading a prebuilt binary.
+
+The automatic installer takes this build path when no binary is published for the installed architecture. It downloads the matching source tag, or the same version from `main` if there is no tag yet. It uses a temporary minimal Rust toolchain from rustup.rs if needed. Compilation runs as your normal user, one job at a time. Allow several GB of free space. A failed transfer or checksum mismatch stops installation rather than switching to a build.
+
+### Network access
+
+LineUp uses HTTP without authentication. **Use one trusted private network.** Anyone with access can change settings, control the player, download cached media, see personal photos and read camera credentials. Do not expose it to the internet. Restrict incoming connections in the firewall to trusted devices, including on routed networks.
+
+- **Dedicated computer:** `install.sh --lan 192.168.1.20` uses that local address on port 8080. Omitting `--lan` on a new installation allows only local control. Reserve the address in the router so it stays the same after a restart.
+- **Desktop:** run `./usr/bin/lineup --listen 192.168.1.20:8080` from the extracted archive or `lineup --listen 192.168.1.20:8080` for an installed executable. Replace the example address. Open the printed address, not `127.0.0.1`, on your phone.
+- **Change a system service:** set `LINEUP_LISTEN=192.168.1.20:8080` in `/etc/lineup/lineup.conf` and run `sudo systemctl restart lineup.service`. Create the directory and file if missing. The desktop user service reads `~/.config/lineup/lineup.conf` instead.
+
+LineUp can start before the network is ready. An address that no longer belongs to the player will not work. The IP, local hostname, `hostname.local` and matching names in `/etc/hosts` work when the client can resolve them. For a name known only to your router, set `LINEUP_HOST=player.home.arpa` or `--host player.home.arpa` and restart. This changes the advertised name, not the listening address. For systemd-resolved, the optional `/usr/share/lineup/lineup.dnssd` can be installed in `/etc/systemd/dnssd/` on a trusted network with mDNS enabled. Match its port to the controller.
+
+## Troubleshooting
+
+| Problem | First check |
+| --- | --- |
+| The phone cannot open LineUp | Use the full `http://` address and port shown by the player. Check the phone is on the same network, not guest Wi-Fi or mobile data. An address starting with `127.` works only on the player. |
+| The TV is blank | Select the correct HDMI input, stop other players using the display, and check **Hardware** in the browser. A running desktop needs the desktop instructions. |
+| No sound | Check mute and volume on both the TV and LineUp. In **Settings**, select the correct **Audio output**. |
+| Music plays without video | **Auto** may select audio until video playback is tested. Stop playback, open **Hardware** and run the test with the TV on. **Cancel test** ends it early. Check the recommended quality. |
+| YouTube is not ready | Check internet access and the tool status in **Hardware**. The first download and verification take time. Failed updates retry automatically. |
+| YouTube requests sign-in | Fully cached copies can still play. Try later or use **Watch on YouTube** in the browser. LineUp does not use browser cookies. |
+| The TV remote does not respond | Enable HDMI-CEC on the TV, select the player input and check the last key in **Settings**. Some TVs keep volume or channel keys for themselves. Use **TV screen** in the browser as an alternative. |
+| The service did not start | Run `systemctl status lineup.service` and `journalctl -u lineup -u lineup-update -b`. Check for a port already in use, missing mpv or device permissions. |
+
+## Interface languages
+
+English is the default. French, Spanish, Slovak, Czech, Polish, Ukrainian, Hungarian and German are also available.
+
+- **Browser:** select the globe in the top bar. The controller reloads in the chosen language. The choice is saved in this browser.
+- **TV:** open **TV screen → TV language** in the controller, or use the remote to highlight the globe on the TV and press **OK** to cycle through languages. The TV remembers the choice for everyone.
+
+Neither control changes audio or subtitles. Those preferences are under **Settings → YouTube languages**.
+
+## Playback and playlists
+
+**Queue** is the built-in playlist. Open a playlist by name to browse it without changing playback. Select the play symbol on its thumbnail to start or resume it. A colored bracket marks the current list and clip; a muted bracket shows where another list will resume.
+
+- **Add a link:** paste it on **Playback** or **Playlists**. Both tabs use the same open list. Play immediately, insert after the current or last clip, or append at the end. With no previous clip, insertion appends.
+- **Import a YouTube playlist:** if the link includes a clip, the first row is just that clip. On the playlist row, create a new list or append all clips to the open one. Neither starts playback.
+- **Change the order:** drag clips with the search filter cleared. Drag to another list to copy, or hold Alt to move. On a touchscreen use the selection and destination controls. Shuffle changes the visible order once. Each list has its own repeat setting and optional reshuffle after a pass. A repeat limit of 2 means two more passes; 0 means no limit when repeat is enabled.
+- **Select and remove:** click a clip, Ctrl/Command-click to toggle, Shift-click for a range, or Ctrl/Command+A for all visible clips. Delete removes the focused selection. Confirm bulk removal, playlist deletion, clearing a list or resetting play counts with the check mark. Cancel with the cross or Escape. Clearing the active playlist stops playback. Queue can be cleared but not deleted.
+- **Undo:** open the latest message in the top bar. Select a change to undo it and all newer changes highlighted with it. Muted changes can be redone until the next edit. Ctrl/Command+Z undoes one change; Ctrl/Command+Shift+Z or Ctrl+Y redoes it. Changes, seeks and volume are shared. History resets on restart. Clip selections stay in your browser.
+- **Rewind:** the toolbar restarts the current clip. Rewind beside a different clip clears its saved position without starting it.
+- **Tracks:** select audio or subtitles in **Now playing**. The player remembers these choices for everyone. Edit the order under **Settings → YouTube languages**. Without a match, LineUp uses the default audio and leaves subtitles off. Switching subtitles off preserves the language list.
+- **SponsorBlock:** hover over a colored segment or open the segment list. Muted segments play normally. Disabling all skip categories keeps the markers. Requests use the first five hexadecimal characters of the video ID’s SHA-256 hash.
+- **Clip details:** the upload date links to YouTube. Selecting **?** sends the video ID to [Return YouTube Dislike](https://returnyoutubedislike.com/) for an unofficial estimate.
+- **Display:** the toolbar theme applies to this browser. The theme by **TV preview** applies to the TV. The connected count opens **Clients**, which lists browser tabs, not verified identities.
+
+### Cache and downloads
+
+The storage icon shows how much of a clip is cached for the selected playback mode. Audio can be complete while video is missing. Fully cached clips can replay without YouTube unless the source requires revalidation. A compatible local audio track may replace an unavailable preference. Partial clips generally need internet access. LineUp can fill gaps after playback. Clearing the cache or running low on space can remove copies.
+
+- **One clip:** use the download button beside the clip for the best complete copy. If video is saved, a second button downloads just the audio. If only audio is complete, you can still download it.
+- **Several clips:** in **Playlists**, select the clips, open the playlist’s download options and choose the selection instead of the whole playlist. Download the media ZIP or the audio-only ZIP. Extract it and open `LineUp.m3u8` to play the files in playlist order.
+
+Downloads use the same complete local files as offline playback, even after the original stream link expires. Incomplete tracks, media that needs revalidation, live streams and Immich items are omitted. LineUp joins separate tracks into a seekable `.mkv` and keeps the original audio codec, not necessarily MP3. Joining tracks or extracting audio needs FFmpeg and temporary space for one clip.
+
+JSON and M3U8 exports transfer links rather than media files. **These exports include saved stream passwords and tokens in plain text.**
+
+## TV remote
+
+Enable HDMI-CEC on the TV and select LineUp’s input. The Linux driver must expose `/dev/cec*`. Reconnect a USB adapter after installing device rules. Use `--no-cec` if another application manages it.
+
+| Button | Action |
+| --- | --- |
+| Back | Show hidden controls without interrupting playback. Back again returns or closes. |
+| Left / Right, OK | Move between controls and activate one. Select audio or subtitles repeatedly to cycle tracks. |
+| Down | Browse clips. Press Right for playlists, then Up or Down and OK to select. Browsing alone does not start a clip. |
+| Up in audio mode | Browse saved scenes. Select a scene with OK to seek. Right moves to clips. |
+| Channel Up / Down | Preview the next or previous clip. It starts after two seconds. OK starts now; Back cancels. |
+| Power in LineUp | Pause and put the TV in standby. The computer stays on. Use **Wake TV** in the browser or the remote to return. |
+
+The progress line shows played sections in red and upcoming sections in black. SponsorBlock colors match the browser. Video controls hide automatically. In audio mode, scenes share the replay cache. On a shared network, select the QR symbol to connect another phone.
+
+If the TV reports standby or disconnects, LineUp pauses. When the TV wakes, LineUp requests its HDMI input before resuming interrupted playback. A manual pause or stop cancels automatic return. Some TVs need a separate wake setting or manual input selection.
+
+For automatic standby, open **Settings → Playback & display** and set the standby delay. The timer only counts idle or paused time. Playback, slideshows and control input keep the TV awake; polling for status or pictures does not. Dimming is separate.
+
+**TV screen** includes a remote and a still image, not a video feed. Visible browsers refresh about every ten seconds. Pause automatic updates or refresh manually for a full-resolution image. Capture shows LineUp only, not the desktop. On some outputs mpv has no idle or audio-only frame to capture. Do not grant extra privileges for screenshots.
+
+## Live cameras and broadcasts
+
+Paste a media URL, not a camera administration page. Name the feed, then play it or add it to the open list. Saving a URL does not contact the camera.
+
+| Source | Example |
+| --- | --- |
+| RTSP over TCP | `rtsp://camera.lan:554/Streaming/Channels/102/` |
+| HTTP motion JPEG or MPEG-TS | `http://camera.lan:8080/video` |
+| HTTPS live HLS | `https://camera.example/live/index.m3u8` |
+| Tvheadend HTSP | `htsp://tv.lan:9982/channel/123` |
+
+For HTSP, use the numeric channel **ID**, not the channel number. Allow ticket access and the server’s HTTP streaming port (default 9981). HTTP redirects, external HLS origins, loopback and reserved addresses are unsupported. HTTPS needs a trusted certificate.
+
+For ONVIF cameras, select **Discover cameras** beside the link field. Choose trusted cameras or enter a known private IPv4 address if discovery cannot cross your router. Enter viewer credentials if required, select **Load profiles**, review the previews and add the chosen streams. Discovery uses local IPv4 multicast; profile requests use ONVIF Media1 on port 80. The stream editor also offers profiles for saved local RTSP cameras.
+
+**Use a read-only viewer account.** Anyone with controller access can view or export saved stream credentials. LineUp stores them unencrypted. Encode special characters in URLs and keep JSON and M3U8 exports private.
+
+Live streams have no recording or saved position. Pause holds the picture; Play reconnects to the live stream. For a camera without sound, select video mode. If video exceeds the device’s limits, choose a lower-resolution stream. **Not live** indicates periodic pictures, with live audio where available. The default is 15 seconds; set 5–300 seconds in the editor. Refresh takes a new picture even while paused. Stopping clears snapshots.
+
+LineUp tries ONVIF JPEG snapshots for oversized local RTSP feeds, then FFmpeg keyframes. If a camera requires a private snapshot token, create `camera-snapshots.json` in the player’s data folder, readable only by the player (mode `0600`). Map the exact ONVIF URL to one with the same host, path and channel, then restart. Replace expired tokens manually. These overrides are not exported.
+
+```json
+{
+  "http://192.168.1.20/jpeg?channel=1": "http://192.168.1.20/jpeg?channel=1&token=example"
+}
+```
+
+## Immich photos and videos
+
+1. Share only the intended albums with a dedicated Immich viewer account. Create an API key with `album.read`, `asset.read` and `asset.view`. Anyone who can reach LineUp can change which of that account’s albums are shown.
+2. In **Settings → Immich photos & videos**, enter the server address (for example `https://photos.example.org`) and key. Use **Test connection**, select albums and connect. Use the server itself, not a redirect or share link. LineUp supports Immich 2 and 3 album APIs.
+3. In **Photos**, choose an album or individual items. Start a slideshow with current music or a saved YouTube playlist. Set timing, order and layout. Videos can be skipped, displayed as posters, played silently or played with sound instead of music. For older devices, enable compatible H.264/AAC copies on Immich.
+
+In the browser, Left and Right browse a photo and Escape closes it without changing the TV. On the remote, Left and Right change photos, Down and Up switch between music and pictures, OK shows controls or toggles playback, and Stop ends the slideshow.
+
+LineUp uses presentation previews, not full-resolution originals. Supported SDR color profiles are converted to sRGB; other previews are treated as sRGB. Offline albums share the cache limit. Finish the download before disconnecting the server. Disconnecting the account in LineUp removes private local data, not originals. Exported presentations refer to albums or specific assets by ID. The receiving player needs access to them.
+
+The key stays on the player after setup. The browser sends it over HTTP, even if the Immich server uses HTTPS. Use a trusted connection.
+
+## Kodi and Enigma2 remotes
+
+Use the controller’s address and HTTP port. Leave the username and password blank. These interfaces also expose playback and TV pictures without authentication. Saved playlist shortcuts expose YouTube clips, not private Immich assets or cameras.
+
+- **Kodi:** open **Videos → Files → LineUp Playlists**. Choose a list to resume or select a clip. `/jsonrpc` accepts HTTP and WebSocket. Use `Files.GetSources` with `media: "video"`, `Files.GetDirectory` and `Player.Open` with a returned `file` or a YouTube link. YouTube add-on play links are supported, not arbitrary local files or camera links.
+- **Home Assistant with Kodi:** use **Music → Albums** in the media browser. Albums represent playlists and songs represent clips. Clearing the temporary music selection does not delete playlists.
+- **Enigma2 / OpenWebif:** browse lists as bouquets and clips as services. **Playlist shortcuts** resumes whole lists. In Home Assistant, set **Source bouquet** and reload after adding lists if needed. XML `/web/` and JSON `/api/` support playback and navigation, not recording or tuning. Send YouTube links with `mediaplayerplay`.
+
+### Kodi ports and artwork
+
+If the browser uses a different port, Kodi clients can keep HTTP 8080 and notifications on 9090:
+
+```sh
+lineup --listen 192.168.1.20:18739 --kodi-http-port 8080 --kodi-port 9090
+```
+
+For a service, use `LINEUP_KODI_HTTP_PORT=8080` and `LINEUP_KODI_PORT=9090`. Both use the controller IP. The extra HTTP port serves only `/jsonrpc` and `/image/`. If LineUp already uses 8080, it does not need another HTTP port.
+
+During playback `Player.GetItem` returns the TV picture in `thumbnail` and `art.thumb`. Fetch the encoded `image://` identifier via `/image/` over HTTP. If Home Assistant’s **Media control** card has controls but no image, check its **HTTP port**, not just the WebSocket port. Check `entity_picture` in **Developer Tools → States**. There is no separate Kodi screenshot switch.
+
+For a regularly refreshed still including overlays, request `/grab?format=jpg&r=720&mode=all` on the **controller** port about every ten seconds. Omit `r` for full size; PNG is also available. A `HEAD` request checks for a display. No display returns HTTP 409.
+
+### TV power commands
+
+- **Enigma2:** `GET /api/powerstate` reads status. Append `?newstate=5` for standby, `?newstate=4` to wake or `?newstate=0` to toggle. Use `/web/powerstate` for XML. Choose standby, not deep standby.
+- **Kodi:** `System.Suspend` and `System.Shutdown` request TV standby, not computer shutdown. `Addons.ExecuteAddon` accepts `{"addonid":"script.json-cec","params":{"command":"activate"}}` to wake, or `standby` or `toggle`. No add-on is executed. Use [Home Assistant’s Kodi triggers](https://www.home-assistant.io/integrations/kodi/#turning-kodi-onoff-media-player-action) with `kodi.call_method`. Stopping playback first prevents automatic resume.
+- **LineUp extensions:** `LineUp.SetTVPower` accepts `{"action":"standby"}` or `{"action":"wake"}`. Poll `LineUp.GetTVPower` for `power` and `power_error`. The request may finish before the TV switches.
+
+## Administration
+
+### System service
+
+`sudo systemctl stop lineup.service` stops playback and the controller. `sudo systemctl start lineup.service` starts them. Use `sudo systemctl disable --now lineup.service lineup-update.timer` before switching to a desktop player. System installations run as `lineup`, with the library in `/var/lib/lineup`, temporary media in `/var/cache/lineup` and sockets in `/run/lineup`. Install additional fonts system-wide, not in a personal home directory.
+
+The separate `lineup-update` account manages `/var/lib/lineup-tools`. The player cannot replace those tools. The updater runs at boot and on a timer. Use `/etc/lineup/update.conf` for `LINEUP_YTDLP_CHANNEL=stable` or a `LINEUP_YTDLP_PIN` version. To restore the previous verified tools:
+
+```sh
+sudo systemctl stop lineup-update.timer lineup-update.service
+sudo -u lineup-update /usr/bin/lineup --tools /var/lib/lineup-tools rollback
+sudo systemctl start lineup-update.timer
+```
+
+Personal installations use `~/.local/share/lineup` for data and tools, `~/.cache/lineup` for cache and `$XDG_RUNTIME_DIR/lineup` or the data folder for sockets. XDG overrides apply. See `lineup --help` for paths. Use `lineup probe` for hardware information, `lineup update --force` for an immediate tool check and `lineup rollback` for the previous version. `--no-update` leaves updates to an external process.
+
+### Desktop autostart
+
+For a Cargo installation, run these commands from the source folder in your desktop session:
+
+```sh
+mkdir -p ~/.config/systemd/user
+sed 's|^ExecStart=/usr/bin/lineup$|ExecStart=%h/.cargo/bin/lineup|' \
+  packaging/systemd/lineup-desktop.service > ~/.config/systemd/user/lineup-desktop.service
+systemctl --user daemon-reload
+systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY
+systemctl --user enable --now lineup-desktop.service
+```
+
+A system package already includes the user unit. Disable the system player first, then use the last two commands. If your desktop does not manage `graphical-session.target`, add `lineup` to its startup settings instead.
+
+### Playback and acceleration
+
+**Hardware** distinguishes GPU rendering from hardware decoding. A successful local H.264 decoder check can enable up to 720p30 without testing the display. Run the full playback test for higher limits or after changing drivers. Auto applies the measured limits to fresh and cached streams. A 60 Hz display does not guarantee 60 fps decoding.
+
+On a Pi 3, hardware decoding requires the BCM2835 V4L2 codec driver. LineUp does not install kernel modules. With VC4 and this decoder, direct HDMI prefers progressive 60 Hz, then 59.94 Hz. The direct 1080p60 test runs for 24 seconds. If the picture freezes, check **Hardware → CPU & power** for recent low voltage and reduced speed. A past alert does not indicate current throttling. A systemd `CPUQuota` can also delay frames; consider `CPUWeight` on a shared device.
+
+The optional Arch Linux ARM package in `packaging/arch/mpv-lineup-yu12` adds planar output for compatible VC4 displays. Build with `makepkg -si` as a regular user. Set `LINEUP_MPV=/usr/bin/mpv-lineup-yu12` in `/etc/lineup/lineup.conf`, restart and retest. Use version 0.42.0-12 or newer for full-range H.264. Remove the setting to return to system mpv. If blacks look gray, check the TV’s HDMI range setting. Try Auto first. A screenshot cannot show processing performed by the TV.
+
+LineUp can preload the next clip, a pasted clip or a highlighted selection before playback. Predictions use up to 2 MiB of video and 1 MiB of audio each in memory. The managed yt-dlp worker exits after ten idle minutes or sooner under memory pressure. A custom `LINEUP_YTDLP` uses separate processes. Sign-in or rate limits pause background lookups for two minutes; this does not remove a restriction. For startup timings, set `LINEUP_PROFILE=1`, restart and use `journalctl -u lineup.service -f -g lineup_profile`. Timings overlap. Remove the setting and restart after diagnosis.
+
+### Packages and releases
+
+From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.1.0.tar.gz` source archive containing `lineup-0.1.0/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
+
+The [Linux workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) builds static archives for all three architectures. Publishing a tag matching the Cargo version, such as `v0.1.0`, publishes archives and `SHA256SUMS` after checks pass. Untagged workflow artifacts have individual `.sha256` files instead.
+
+Use media only as authorized. SponsorBlock data has a separate [API and data license](https://github.com/ajayyy/SponsorBlock/wiki/Database-and-API-License). Distribute binaries with corresponding source or a link to it. See [LICENSE](LICENSE).
+
+### Updating translations
+
+Use English source text in `t('Play')` in the controller or `lang.tr("Play")` on the TV. Use `mark` for a key stored in a table, `context|text` to disambiguate meanings, named fields such as `{title}` for values, and `n` or `lang.plural` for integer counts. Keep user titles and command IDs outside translations.
+
+Run `python3 scripts/locales.py --sync` to update `web/locales/*.json`. Fill in the blank entries; `python3 scripts/locales.py --missing sk` shows source contexts and English plurals for Slovak. Run `python3 scripts/locales.py` to check all languages for missing or obsolete messages, duplicate keys, plural forms and placeholders. Both interfaces use the same catalogs. No translation service or frontend build is required.
+
+### Refresh the screenshots
+
+Use a display with mpv and YouTube access. Stop any LineUp service using that display first. The script uses a temporary library and cache, disables CEC and mutes playback. It imports the three example playlists, cues J.Fla’s “2002” and prepares the recent scenes without waiting for 1:23 to elapse. Captures replace both README images on success.
+
+From the source folder with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uvx --from playwright==1.66.0 playwright install chromium --only-shell
+cargo build --release --locked
+uv run scripts/screenshots.py
+```
+
+For another machine use `uv run scripts/screenshots.py --ssh user@tv --binary /usr/local/bin/lineup`. Supply `--tools /path/to/lineup/tools` to reuse verified tools on the player. Use `--output DIR` for a trial capture. Restart your usual service afterwards.

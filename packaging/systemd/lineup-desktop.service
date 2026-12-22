@@ -1,0 +1,20 @@
+[Unit]
+Description=LineUp media player (graphical session)
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=exec
+EnvironmentFile=-%h/.config/lineup/lineup.conf
+ExecStart=/usr/bin/lineup
+# Let LineUp quit mpv over IPC before killing any remaining children.
+KillMode=mixed
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=lineup
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

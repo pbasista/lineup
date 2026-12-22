@@ -1,0 +1,2 @@
+# Allow the appliance account and the active local desktop to use kernel CEC.
+SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", GROUP="video", MODE="0660", TAG+="uaccess"

@@ -1,0 +1,27 @@
+pkgname=lineup
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Shared Linux media player for a trusted LAN'
+url='https://github.com/pbasista/lineup'
+arch=('aarch64' 'armv7h' 'x86_64')
+license=('EUPL-1.2' 'OFL-1.1')
+depends=('glibc' 'mpv' 'ffmpeg>=6.1' 'ca-certificates' 'systemd' 'ttf-dejavu')
+makedepends=('cargo' 'gcc')
+source=("${pkgname}-${pkgver}.tar.gz")
+# Local source archive; verify its origin before invoking makepkg.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  cargo fetch --locked
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  cargo build --release --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  sh packaging/stage.sh target/release/lineup "$pkgdir"
+}

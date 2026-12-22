@@ -1,0 +1,45 @@
+[package]
+name = "lineup"
+version = "0.1.0"
+edition = "2024"
+license = "EUPL-1.2"
+description = "LineUp — a shared audio and video player for a trusted LAN"
+repository = "https://github.com/pbasista/lineup"
+readme = "README.md"
+keywords = ["youtube", "mpv", "media-player", "hdmi-cec", "immich"]
+categories = ["multimedia::video", "multimedia::audio"]
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+http = "1"
+http-auth = { version = "0.1.10", default-features = false, features = ["digest-scheme"] }
+include_dir = "0.7"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+libc = "0.2"
+moxcms = { version = "0.8.2", features = ["in_place"] }
+percent-encoding = "2.3"
+pgp = { version = "0.22.1", default-features = false }
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+url = "2"
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[profile.release]
+strip = true

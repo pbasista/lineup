@@ -1,0 +1,48 @@
+[Unit]
+Description=LineUp media player (dedicated display or headless)
+Wants=lineup-update.service lineup-update.timer modprobe@cec.service
+# Resolve the CEC device class before building the sandbox allowlist.
+After=modprobe@cec.service
+StartLimitIntervalSec=2min
+StartLimitBurst=10
+
+[Service]
+Type=exec
+User=lineup
+Group=lineup
+SupplementaryGroups=audio video render lineup-update
+Environment=XDG_CACHE_HOME=/var/cache/lineup LINEUP_LISTEN=127.0.0.1:8080
+EnvironmentFile=-/etc/lineup/lineup.conf
+ExecStart=/usr/bin/lineup --no-update --data /var/lib/lineup --cache /var/cache/lineup --runtime /run/lineup --tools /var/lib/lineup-tools
+# Let LineUp quit mpv over IPC before killing any remaining children.
+KillMode=mixed
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=lineup
+RuntimeDirectoryMode=0700
+StateDirectory=lineup
+StateDirectoryMode=0700
+CacheDirectory=lineup
+CacheDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=-/var/lib/lineup-tools
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
+DeviceAllow=char-drm rw
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-media rw
+DeviceAllow=char-cec rw
+
+[Install]
+WantedBy=multi-user.target

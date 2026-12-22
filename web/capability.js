@@ -1,0 +1,103 @@
+import { locale, message, t } from './i18n.js';
+
+const codecNames = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1', vp8: 'VP8', vp9: 'VP9', mpeg2video: 'MPEG-2', mpeg4: 'MPEG-4', aac: 'AAC', opus: 'Opus', vorbis: 'Vorbis' };
+const outputNames = { drm: t('Direct display'), wayland: t('Wayland desktop'), x11: t('X11 desktop') };
+const playerLabels = { idle: t('Ready'), loading: t('Loading'), playing: t('Playing'), paused: t('Paused'), buffering: t('Buffering'), error: t('Playback error') };
+const fpsFormat = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+
+export const join = (...parts) => parts.filter(Boolean).join(' · ');
+export const codecName = (name) => name ? codecNames[name] ?? name : '';
+export const playerStatus = (status) => playerLabels[status] ?? '';
+export const hasPlayback = (status) => status === 'loading' || status === 'playing' || status === 'paused' || status === 'buffering';
+export const frameRate = (fps) => fps > 0 ? t('{rate} fps', { rate: fpsFormat.format(fps) }) : '';
+export const videoTier = (height, fps) => join(height > 0 && `${height}p`, frameRate(fps));
+
+export function displaySummary(device) {
+  if (device.display === true) {
+    return join(outputNames[device.output] || t('Display detected'), device.connector, device.mode && message(device.mode));
+  }
+  if (device.display === false) {
+    return device.display_status === 'missing' ? t('No display detected') : t('Display unavailable');
+  }
+  return t('Waiting for display check');
+}
+
+export function displayHelp(device) {
+  switch (device.display_status) {
+    case 'graphical session inaccessible':
+      return t('Start LineUp from the local desktop session you want to use, then check outputs again.');
+    case 'permission denied':
+      return t('Check that the account running LineUp has access to the display, then check outputs again.');
+    case 'busy':
+      return t('Another app may be using the display. Start LineUp in the desktop session or free the display for direct use.');
+    default:
+      return t('For video, turn on the connected display and select its LineUp input, or start LineUp from a local desktop session. Audio can work without a screen.');
+  }
+}
+
+export function cecSetupHint(cec) {
+  if (cec === 'Disabled by --no-cec') return t('Restart LineUp without --no-cec to use a physical TV remote. The browser remote works without it.');
+  return cec === 'No CEC adapter'
+    ? t('No HDMI-CEC adapter detected on the LineUp device. Use the browser controls instead.')
+    : t('To use your TV remote, enable HDMI-CEC in the TV settings (sometimes called VIERA Link) and select the HDMI input connected to LineUp.');
+}
+
+export function audioPath(output, device) {
+  if (output === 'null') return t('Silent output');
+  return join(output, device !== 'auto' && device);
+}
+
+export function recommendationTitle(device) {
+  if (device.recommended === 'audio') return t('Audio only');
+  if (device.recommended === 'video') {
+    return device.max_height > 0 ? t('Video up to {tier}', { tier: videoTier(device.max_height, device.fps) }) : t('Video');
+  }
+  return t('Checking playback capabilities…');
+}
+
+export function recommendationEvidence(device) {
+  if (!device.recommended) return '';
+  if (device.tested) return device.recommended === 'video' ? t('Video tested') : t('Audio output tested');
+  if (device.tests?.length) return t('No test passed');
+  return device.recommended === 'video' ? t('Estimated') : t('Not tested');
+}
+
+export function recommendedTrial(device) {
+  if (device.recommended !== 'video') return null;
+  return device.tests?.find((test) => test.status === 'passed'
+    && test.name === device.recommended_codec && test.height === device.max_height && test.fps === device.fps);
+}
+
+export function renderingLabel(path) {
+  switch (path?.toLowerCase()) {
+    case 'gpu': return t('GPU rendering');
+    case 'software': return t('Software rendering (CPU)');
+    case 'mixed': return t('Display plane with software rendering');
+    case 'none': return t('No active display output');
+    case 'unknown': return t('Rendering path unknown');
+    default: return '';
+  }
+}
+
+function hardwareDecoder(value) {
+  return value && value !== 'no' && value !== 'null' ? value : '';
+}
+
+export function decodingLabel(hwdec, hardware) {
+  const decoder = hardwareDecoder(hwdec);
+  if (decoder) return t('Hardware decoding ({decoder})', { decoder });
+  if (hardware === true) return t('Hardware decoding');
+  if (hardware === false || hwdec === 'no') return t('Software decoding (CPU)');
+  return t('Decoding path unknown');
+}
+
+export function playbackVideo(player) {
+  if (!hasPlayback(player.status)) return false;
+  return Boolean(player.width > 0 || player.height > 0 || player.profile || hardwareDecoder(player.hwdec)
+    || (player.codec && player.audio_codec && player.codec !== player.audio_codec));
+}
+
+export function playbackDecoding(player, video) {
+  if (video) return decodingLabel(player.hwdec);
+  return hasPlayback(player.status) && player.status !== 'loading' && player.audio_codec ? t('Audio only') : '';
+}

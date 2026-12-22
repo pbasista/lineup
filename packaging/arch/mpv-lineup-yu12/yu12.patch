@@ -1,0 +1,3822 @@
+--- a/video/out/drm_common.h
++++ b/video/out/drm_common.h
+@@ -36,6 +36,7 @@
+     DRM_OPTS_FORMAT_XBGR2101010,
+     DRM_OPTS_FORMAT_RGB565,
+     DRM_OPTS_FORMAT_YUYV,
++    DRM_OPTS_FORMAT_YU12,
+ };
+ 
+ // Enum values based on include/linux/hdmi.h
+@@ -82,7 +83,8 @@
+     int fd;
+     uint32_t width;
+     uint32_t height;
+-    uint32_t stride;
++    uint32_t pitches[4];
++    uint32_t offsets[4];
+     uint64_t size;
+     uint32_t handle;
+     uint8_t *map;
+@@ -118,16 +120,23 @@
+     void *handler_data[2];
+ };
+ 
++enum { DRM_OSD_PLANES = 2 };
++
+ struct vo_drm_state {
+     drmModeConnector *connector;
+     drmModeEncoder *encoder;
+     drmEventContext ev;
+ 
+     struct drm_atomic_context *atomic_context;
++    struct drm_object *osd_planes[DRM_OSD_PLANES];
++    unsigned int osd_plane_mask;
++    bool osd_plane_recheck;
++    void (*revoke_scanout)(struct vo_drm_state *drm);
+     struct drm_hdr hdr;
+     struct drm_mode mode;
+     struct drm_opts *opts;
+     struct framebuffer *fb;
++    void *fb_ctx;
+     struct pl_color_space colorspace;
+     struct mp_log *log;
+     struct mp_present *present;
+--- a/video/out/drm_common.c
++++ b/video/out/drm_common.c
+@@ -100,7 +100,8 @@
+             {"xbgr8888",    DRM_OPTS_FORMAT_XBGR8888},
+             {"xbgr2101010", DRM_OPTS_FORMAT_XBGR2101010},
+             {"rgb565",      DRM_OPTS_FORMAT_RGB565},
+-            {"yuyv",        DRM_OPTS_FORMAT_YUYV})},
++            {"yuyv",        DRM_OPTS_FORMAT_YUYV},
++            {"yu12",        DRM_OPTS_FORMAT_YU12})},
+         {"drm-draw-surface-size", OPT_SIZE_BOX(draw_surface_size)},
+         {"drm-vrr-enabled", OPT_CHOICE(vrr_enabled,
+             {"no", 0}, {"yes", 1}, {"auto", -1})},
+@@ -194,7 +195,11 @@
+ {
+     struct vo_drm_state *drm = data;
+     MP_VERBOSE(drm, "Acquiring VT\n");
+-    vo_drm_acquire_crtc(drm);
++    if (vo_drm_acquire_crtc(drm) && drm->osd_planes[0]) {
++        drm->osd_plane_recheck = true;
++        drm->redraw = true;
++        drm->vo->want_redraw = true;
++    }
+ }
+ 
+ static void vt_switcher_acquire(struct vt_switcher *s,
+@@ -399,9 +404,11 @@
+ {
+     if (!drm->active)
+         return;
++    if (drm->revoke_scanout)
++        drm->revoke_scanout(drm);
+     drm->active = false;
+ 
+-    if (!drm->atomic_context->old_state.saved)
++    if (!drm->atomic_context->old_state.saved && !drm->osd_plane_mask)
+         return;
+ 
+     bool success = true;
+@@ -412,16 +419,32 @@
+         success = false;
+     }
+ 
+-    if (request && !drm_atomic_restore_old_state(request, atomic_ctx)) {
++    if (request && atomic_ctx->old_state.saved &&
++        !drm_atomic_restore_old_state(request, atomic_ctx))
++    {
+         MP_WARN(drm, "Got error while restoring old state\n");
+         success = false;
+     }
+ 
+     if (request) {
++        unsigned int disabled = 0;
++        for (int n = 0; n < DRM_OSD_PLANES; n++) {
++            if (!(drm->osd_plane_mask & (1U << n)))
++                continue;
++            struct drm_object *plane = drm->osd_planes[n];
++            if (drm_object_set_property(request, plane, "FB_ID", 0) >= 0 &&
++                drm_object_set_property(request, plane, "CRTC_ID", 0) >= 0)
++                disabled |= 1U << n;
++            else
++                success = false;
++        }
++
+         if (drmModeAtomicCommit(drm->fd, request, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL)) {
+             MP_WARN(drm, "Failed to commit ModeSetting atomic request: %s\n",
+                     mp_strerror(errno));
+             success = false;
++        } else {
++            drm->osd_plane_mask &= ~disabled;
+         }
+     }
+ 
+@@ -1142,13 +1165,15 @@
+     if (!drm)
+         return;
+ 
+-    restore_sdr(drm);
++    if (drm->active)
++        restore_sdr(drm);
+     destroy_hdr_blob(drm);
+ 
+     if (drm->info)
+         di_info_destroy(drm->info);
+ 
+     vo_drm_release_crtc(drm);
++    talloc_free(drm->fb_ctx);
+     if (drm->vt_switcher_active)
+         vt_switcher_destroy(&drm->vt_switcher);
+ 
+@@ -1164,6 +1189,8 @@
+     }
+     if (drm->atomic_context)
+         drm_atomic_destroy_context(drm->atomic_context);
++    for (int n = 0; n < DRM_OSD_PLANES; n++)
++        drm_object_free(drm->osd_planes[n]);
+ 
+     for (int n = 0; n < 2; n++) {
+         if (drm->wakeup_pipe[n] >= 0)
+--- a/video/out/vo_drm.c
++++ b/video/out/vo_drm.c
+@@ -18,17 +18,30 @@
+ #include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
+-#include <stdbool.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <math.h>
++#include <sched.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <sys/mman.h>
+-#include <poll.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
++#if defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++#include <arm_neon.h>
++#endif
++
+ #include <drm_fourcc.h>
+ 
+ #include "common/msg.h"
+ #include "drm_atomic.h"
+ #include "drm_common.h"
++#include "osdep/endian.h"
++#include "osdep/threads.h"
+ #include "osdep/timer.h"
++#include "sub/draw_bmp.h"
+ #include "sub/osd.h"
+ #include "video/fmt-conversion.h"
+ #include "video/mp_image.h"
+@@ -36,23 +49,194 @@
+ #include "video/sws_utils.h"
+ #include "vo.h"
+ 
+-#define BYTES_PER_PIXEL 4
+-#define BITS_PER_PIXEL 32
++enum { PREFETCH_COUNT = 2, OSD_RECTS = 16 };
+ 
+-struct drm_frame {
++// 0 means no ENOSPC, 1 means retry on the next OSD flip, and higher values
++// count down on completed flips without OSD planes.
++enum { OSD_RETRY_READY = 1 };
++
++enum copy_state {
++    COPY_FREE,
++    COPY_PENDING,
++    COPY_RUNNING,
++    COPY_READY,
++};
++
++struct copy_job {
++    enum copy_state state;
++    uint64_t frame_id;
++    int buf_idx;
++    struct mp_image *src;
++    struct mp_image dst;
++};
++
++struct copy_queue {
++    mp_thread thread;
++    mp_mutex lock;
++    mp_cond wakeup;
++    bool stop;
++    struct copy_job jobs[PREFETCH_COUNT];
++};
++
++struct video_layout {
++    struct mp_rect src, dst;
++    struct mp_osd_res osd;
++    struct mp_image_params target;
++};
++
++struct osd_layout {
++    struct mp_rect rects[DRM_OSD_PLANES];
++    int count;
++};
++
++struct osd_scanout {
++    struct osd_layout layout;
++    struct framebuffer *fbs[DRM_OSD_PLANES];
++    unsigned int ar12_mask;
++};
++
++struct osd_buffer {
+     struct framebuffer *fb;
++    uint32_t format;
++    // The regions written last time, in framebuffer rather than display
++    // coordinates. Everywhere else is still transparent.
++    struct mp_rect rects[OSD_RECTS];
++    int num_rects;
++};
++
++struct osd_compositor {
++    struct mp_draw_sub_cache *cache;
++    struct mp_image *image;
++    int64_t change_id;
++    struct mp_rect rects[OSD_RECTS];
++    int num_rects;
++};
++
++struct async_osd_buffer {
++    struct osd_buffer buffer;
++    // In display coordinates. A nonempty bounds is the last written crop;
++    // damage is accumulated in that crop until the buffer can be written again.
++    struct mp_rect bounds, damage;
++};
++
++struct osd_slot {
++    atomic_int refs;
++    struct osd_scanout scanout;
++    uint64_t epoch;
++    int64_t change_id;
++    bool failed;
++};
++
++struct osd_job {
++    struct mp_osd_res res;
++    uint64_t epoch;
++    uint64_t generation;
++    unsigned int ar12_mask;
++    bool split;
++    bool startup;
++};
++
++struct osd_worker {
++    struct vo *vo;
++    void *fb_ctx;
++    mp_thread thread;
++    mp_mutex lock;
++    mp_cond wakeup;
++    bool stop;
++    bool pending;
++    bool startup_waiting;
++    struct osd_job job;
++    struct osd_slot *ready;
++    uint64_t ready_generation;
++    struct osd_compositor compositor;
++    struct sub_bitmap_list *previous;
++    unsigned int ar12_failed;
++    // Need room for all queued flips, the VO's latest result, a freshly
++    // published result, the next output under construction, and an opt-in
++    // scanout lease that may outlive its flip.
++    int num_slots;
++    struct osd_slot slots[VO_MAX_SWAPCHAIN_DEPTH + 5];
++    struct async_osd_buffer buffers[DRM_OSD_PLANES][VO_MAX_SWAPCHAIN_DEPTH + 5];
++};
++
++struct drm_frame {
++    struct framebuffer *video;
++    struct osd_scanout overlay;
++    struct osd_slot *osd_slot;
++    // Keep the existing VO snapshot until KMS accepts the flip, and keep the
++    // OSD list if rendered inline. This permits write-only software fallback.
++    struct mp_image *soft_input;
++    struct sub_bitmap_list *soft_osd;
++    struct video_layout soft_layout;
++};
++
++enum {
++    SCANOUT_IDLE,
++    SCANOUT_REQUESTED,
++    SCANOUT_READY,
++    SCANOUT_REVOKED,
++    SCANOUT_STATE_MASK = 3,
++    SCANOUT_MAGIC = 0x4c555031,
++};
++
++// LINEUP_SCANOUT_V1: sixteen little-endian atomic words. The upper 30 bits
++// of state identify the Rust client's request; only it may advance the ticket.
++struct scanout_v1 {
++    _Atomic uint32_t state, magic, fb, width, height, count;
++    struct {
++        _Atomic uint32_t fb, x, y, width, height;
++    } bands[DRM_OSD_PLANES];
++};
++_Static_assert(sizeof(struct scanout_v1) == 64, "invalid scanout V1 layout");
++
++struct scanout_lease {
++    struct scanout_v1 *shared;
++    bool configured;
++    uint32_t ready_state;
++    struct framebuffer *video;
++    struct osd_scanout overlay;
++    struct osd_slot *osd_slot;
++    // Unused by playback until it replaces the pinned primary in the pool.
++    // Once detached, the pinned primary takes over this role on release.
++    struct framebuffer *spare;
+ };
+ 
+ struct priv {
+-    struct drm_frame **fb_queue;
++    struct drm_frame fb_queue[VO_MAX_SWAPCHAIN_DEPTH + 1];
+     unsigned int fb_queue_len;
++    struct scanout_lease scanout;
+ 
+     uint32_t drm_format;
+     enum mp_imgfmt imgfmt;
++    struct mp_image_params target_params;
++    drmModeAtomicReqPtr flip_request;
+ 
+-    struct mp_image *last_input;
+     struct mp_image *cur_frame;
+-    struct mp_image *cur_frame_cropped;
++    struct osd_compositor osd_rendered;
++    struct osd_worker *osd_worker;
++    struct osd_slot *osd_latest;
++    uint64_t osd_epoch;
++    uint64_t osd_requested_generation;
++    uint64_t osd_accepted_generation;
++    uint64_t startup_osd_frame;
++    bool drew_video;
++    bool osd_async_live;
++    bool osd_requested;
++    bool osd_async_failed;
++    unsigned int osd_ar12_mask;
++    int osd_enospc_retry;
++
++    struct mp_osd_res display_osd;
++    struct osd_buffer osd_bufs[DRM_OSD_PLANES][VO_MAX_SWAPCHAIN_DEPTH + 2];
++    struct osd_scanout uploaded_osd;
++    int64_t upload_id;
++    struct osd_scanout submitted_osd;
++    struct {
++        int video_w, video_h;
++        struct osd_layout layout;
++    } rejected;
++    int64_t native_osd_id;
++
+     struct mp_rect src;
+     struct mp_rect dst;
+     struct mp_osd_res osd;
+@@ -61,41 +245,247 @@
+     struct framebuffer **bufs;
+     int front_buf;
+     int buf_count;
++    int buf_limit;
++    struct copy_queue *copy;
++    int64_t prefetch_interval;
+ };
+ 
+-static void destroy_framebuffer(int fd, struct framebuffer *fb)
++static MP_THREAD_VOID copy_thread(void *ptr)
+ {
+-    if (!fb)
++    struct copy_queue *q = ptr;
++    mp_thread_set_name("vo/drm-copy");
++    // Keep the high-rate framebuffer copies on a consistent allowed CPU.
++    // The idle-priority capture worker can use spare time on other cores.
++    const char *hint = getenv("LINEUP_SCANOUT_CPU");
++    if (hint && *hint) {
++        char *end;
++        long cpu = strtol(hint, &end, 10);
++        cpu_set_t mask;
++        if (!*end && cpu >= 0 && cpu < CPU_SETSIZE &&
++            !sched_getaffinity(0, sizeof(mask), &mask) && CPU_ISSET(cpu, &mask))
++        {
++            CPU_ZERO(&mask);
++            CPU_SET(cpu, &mask);
++            // Best effort: a sandbox may restrict affinity changes.
++            sched_setaffinity(0, sizeof(mask), &mask);
++        }
++    }
++    mp_mutex_lock(&q->lock);
++    while (!q->stop) {
++        struct copy_job *next = NULL;
++        for (int n = 0; n < PREFETCH_COUNT; n++) {
++            struct copy_job *j = &q->jobs[n];
++            if (j->state == COPY_PENDING && (!next || j->frame_id < next->frame_id))
++                next = j;
++        }
++        if (!next) {
++            mp_cond_wait(&q->wakeup, &q->lock);
++            continue;
++        }
++
++        next->state = COPY_RUNNING;
++        mp_mutex_unlock(&q->lock);
++        mp_image_copy(&next->dst, next->src);
++        mp_image_unrefp(&next->src);
++        mp_mutex_lock(&q->lock);
++        next->state = COPY_READY;
++        mp_cond_broadcast(&q->wakeup);
++    }
++    mp_mutex_unlock(&q->lock);
++    MP_THREAD_RETURN();
++}
++
++static struct copy_queue *create_copy_queue(struct vo *vo)
++{
++    struct copy_queue *q = talloc_zero(vo->priv, struct copy_queue);
++    mp_mutex_init(&q->lock);
++    mp_cond_init(&q->wakeup);
++    if (!mp_thread_create(&q->thread, copy_thread, q))
++        return q;
++
++    MP_VERBOSE(vo, "Cannot start DRM lookahead copy thread; copying inline\n");
++    mp_cond_destroy(&q->wakeup);
++    mp_mutex_destroy(&q->lock);
++    talloc_free(q);
++    return NULL;
++}
++
++static void clear_job(struct copy_job *j)
++{
++    mp_image_unrefp(&j->src);
++    j->state = COPY_FREE;
++}
++
++static void flush_copy_queue(struct copy_queue *q)
++{
++    if (!q)
+         return;
+ 
+-    if (fb->map) {
+-        munmap(fb->map, fb->size);
++    mp_mutex_lock(&q->lock);
++    for (int n = 0; n < PREFETCH_COUNT; n++) {
++        struct copy_job *j = &q->jobs[n];
++        if (j->state != COPY_RUNNING)
++            clear_job(j);
++    }
++    for (int n = 0; n < PREFETCH_COUNT; n++) {
++        struct copy_job *j = &q->jobs[n];
++        if (j->state == COPY_FREE)
++            continue;
++        while (j->state == COPY_RUNNING)
++            mp_cond_wait(&q->wakeup, &q->lock);
++        clear_job(j);
+     }
+-    if (fb->id) {
+-        drmModeRmFB(fd, fb->id);
++    mp_mutex_unlock(&q->lock);
++}
++
++static void destroy_copy_queue(struct copy_queue *q)
++{
++    if (!q)
++        return;
++
++    mp_mutex_lock(&q->lock);
++    q->stop = true;
++    mp_cond_signal(&q->wakeup);
++    mp_mutex_unlock(&q->lock);
++    mp_thread_join(q->thread);
++    for (int n = 0; n < PREFETCH_COUNT; n++)
++        clear_job(&q->jobs[n]);
++    mp_cond_destroy(&q->wakeup);
++    mp_mutex_destroy(&q->lock);
++    talloc_free(q);
++}
++
++static struct osd_slot *ref_osd_slot(struct osd_slot *slot)
++{
++    if (slot)
++        atomic_fetch_add_explicit(&slot->refs, 1, memory_order_relaxed);
++    return slot;
++}
++
++static void unref_osd_slot(struct osd_slot **slot)
++{
++    if (*slot)
++        atomic_fetch_sub_explicit(&(*slot)->refs, 1, memory_order_release);
++    *slot = NULL;
++}
++
++static uint32_t scanout_le32(uint32_t word)
++{
++    return MP_SELECT_LE_BE(word, __builtin_bswap32(word));
++}
++
++static void release_scanout(struct scanout_lease *s)
++{
++    if (!s->video)
++        return;
++    if (!s->spare)
++        s->spare = s->video;
++    s->video = NULL;
++    s->overlay.layout.count = 0;
++    unref_osd_slot(&s->osd_slot);
++}
++
++static uint32_t reap_scanout(struct scanout_lease *s)
++{
++    uint32_t state = atomic_load_explicit(&s->shared->state, memory_order_acquire);
++    if (state != s->ready_state)
++        release_scanout(s);
++    return state;
++}
++
++static void revoke_scanout(struct vo_drm_state *drm)
++{
++    struct priv *p = drm->vo->priv;
++    struct scanout_lease *s = &p->scanout;
++    if (!s->shared)
++        return;
++
++    atomic_fetch_or_explicit(&s->shared->state, scanout_le32(SCANOUT_REVOKED),
++                             memory_order_acq_rel);
++    release_scanout(s);
++}
++
++static void init_scanout(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    const char *path = getenv("LINEUP_SCANOUT_V1");
++    if (p->drm_format != DRM_FORMAT_YUV420 || !path || path[0] != '/')
++        return;
++
++    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++    if (fd < 0)
++        return;
++    struct stat st;
++    struct scanout_v1 *shared = MAP_FAILED;
++    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
++        (st.st_mode & 07777) == 0600 && st.st_size == sizeof(*shared))
++    {
++        shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+     }
+-    if (fb->handle) {
+-        drmModeDestroyDumbBuffer(fd, fb->handle);
++    close(fd);
++    if (shared == MAP_FAILED)
++        return;
++    if (!atomic_is_lock_free(&shared->state)) {
++        munmap(shared, sizeof(*shared));
++        return;
+     }
++
++    p->scanout.shared = shared;
++    vo->drm->revoke_scanout = revoke_scanout;
++    revoke_scanout(vo->drm);
++    atomic_store_explicit(&shared->magic, scanout_le32(SCANOUT_MAGIC),
++                          memory_order_release);
+ }
+ 
+-static struct framebuffer *setup_framebuffer(struct vo *vo)
++static void uninit_scanout(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
+-    struct vo_drm_state *drm = vo->drm;
++    struct scanout_lease *s = &p->scanout;
++    if (!s->shared)
++        return;
+ 
+-    struct framebuffer *fb = talloc_zero(drm, struct framebuffer);
+-    fb->width = drm->mode.mode.hdisplay;
+-    fb->height = drm->mode.mode.vdisplay;
+-    fb->fd = drm->fd;
++    revoke_scanout(vo->drm);
++    vo->drm->revoke_scanout = NULL;
++    munmap(s->shared, sizeof(*s->shared));
++    s->shared = NULL;
++}
+ 
+-    if (drmModeCreateDumbBuffer(drm->fd, fb->width, fb->height, BITS_PER_PIXEL, 0,
+-                                &fb->handle, &fb->stride, &fb->size) < 0) {
+-        MP_ERR(vo, "Cannot create dumb buffer: %s\n", mp_strerror(errno));
+-        goto err;
++static void leave_async_osd(struct priv *p)
++{
++    p->startup_osd_frame = 0;
++    if (p->osd_async_live) {
++        p->osd_async_live = false;
++        p->osd_requested = false;
++        p->osd_epoch++;
++        unref_osd_slot(&p->osd_latest);
+     }
++}
++
++static struct osd_worker *create_osd_worker(struct vo *vo);
++
++static bool async_osd_layout(struct priv *p)
++{
++    return p->prefetch_interval && p->display_osd.w == 1920 && p->display_osd.h == 1080 &&
++           p->osd.w == p->display_osd.w && p->osd.h == p->display_osd.h;
++}
++
++static void destroy_framebuffer(void *ptr)
++{
++    struct framebuffer *fb = ptr;
++
++    if (fb->map != MAP_FAILED)
++        munmap(fb->map, fb->size);
++    if (fb->id)
++        drmModeRmFB(fb->fd, fb->id);
++    if (fb->handle)
++        drmModeDestroyDumbBuffer(fb->fd, fb->handle);
++}
++
++static void select_format(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct vo_drm_state *drm = vo->drm;
+ 
+-    // select format
+     switch (drm->opts->drm_format) {
+     case DRM_OPTS_FORMAT_XRGB2101010:
+         p->drm_format = DRM_FORMAT_XRGB2101010;
+@@ -117,6 +507,10 @@
+         p->drm_format = DRM_FORMAT_YUYV;
+         p->imgfmt = pixfmt2imgfmt(AV_PIX_FMT_YUYV422);
+         break;
++    case DRM_OPTS_FORMAT_YU12:
++        p->drm_format = DRM_FORMAT_YUV420;
++        p->imgfmt = IMGFMT_420P;
++        break;
+     default:
+         if (drm->opts->drm_format != DRM_OPTS_FORMAT_XRGB8888) {
+             MP_VERBOSE(vo, "Requested format not supported by VO, "
+@@ -126,23 +520,111 @@
+         p->imgfmt = IMGFMT_BGR0;
+         break;
+     }
++}
++
++static void get_yu12_color(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct drm_object *plane = vo->drm->atomic_context->draw_plane;
++
++    // DRM plane property values from drm_color_mgmt.h (not in libdrm).
++    enum { BT601, BT709, BT2020 };
++    enum { LIMITED_RANGE, FULL_RANGE };
++    // VC4 initializes the plane to BT.709 limited. Honor the current state
++    // without modifying the plane's color properties.
++    uint64_t encoding = BT709, range = LIMITED_RANGE;
++    drm_object_get_property(plane, "COLOR_ENCODING", &encoding);
++    drm_object_get_property(plane, "COLOR_RANGE", &range);
++    switch (encoding) {
++    case BT601: p->target_params.repr.sys = PL_COLOR_SYSTEM_BT_601; break;
++    case BT2020: p->target_params.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC; break;
++    default: p->target_params.repr.sys = PL_COLOR_SYSTEM_BT_709; break;
++    }
++    p->target_params.repr.levels = range == FULL_RANGE ? PL_COLOR_LEVELS_FULL
++                                                       : PL_COLOR_LEVELS_LIMITED;
++    p->target_params.repr.bits = (struct pl_bit_encoding) {
++        .sample_depth = 8, .color_depth = 8,
++    };
++}
++
++static struct mp_image framebuffer_image(const struct mp_image_params *params,
++                                         struct framebuffer *fb)
++{
++    struct mp_image img = {0};
++    mp_image_set_params(&img, params);
++    mp_image_set_size(&img, fb->width, fb->height);
++    for (int n = 0; n < img.num_planes; n++) {
++        img.planes[n] = fb->map + fb->offsets[n];
++        img.stride[n] = fb->pitches[n];
++    }
++    return img;
++}
++
++static struct framebuffer *setup_framebuffer(struct vo *vo, void *owner,
++                                             int w, int h, uint32_t format)
++{
++    struct vo_drm_state *drm = vo->drm;
++    const bool yu12 = format == DRM_FORMAT_YUV420;
++    const bool ar12 = format == DRM_FORMAT_ARGB4444;
++    const int bpp = yu12 ? 8 : ar12 ? 16 : 32;
++    const int log_level = ar12 || format == DRM_FORMAT_ARGB8888 ? MSGL_V : MSGL_ERR;
++
++    struct framebuffer *fb = talloc_zero(owner, struct framebuffer);
++    talloc_set_destructor(fb, destroy_framebuffer);
++    fb->width = w;
++    fb->height = h;
++    fb->fd = drm->fd;
++    fb->map = MAP_FAILED;
++
++    uint32_t width = fb->width, height = fb->height;
++    if (yu12) {
++        // Make one allocation for all three planes: one luma row fits two
++        // padded chroma rows. Allow another row for aligning the U offset.
++        width = MP_ALIGN_UP(width, 2 * MP_IMAGE_BYTE_ALIGN);
++        height += height / 2 + 1;
++    }
++
++    if (drmModeCreateDumbBuffer(fb->fd, width, height, bpp, 0,
++                                &fb->handle, &fb->pitches[0], &fb->size) < 0) {
++        mp_msg(vo->log, log_level, "Cannot create dumb buffer: %s\n", mp_strerror(errno));
++        goto err;
++    }
++
++    uint32_t handles[4] = {fb->handle};
++    uint64_t bytes = (uint64_t)fb->pitches[0] * fb->height;
++    if (yu12) {
++        uint32_t chroma_pitch = width / 2;
++        uint64_t chroma_size = (uint64_t)chroma_pitch * (fb->height / 2);
++        // Keep plane starts aligned even if the driver returns an odd pitch.
++        uint64_t u_offset = MP_ALIGN_UP(bytes, (uint64_t)MP_IMAGE_BYTE_ALIGN);
++        uint64_t v_offset = u_offset + chroma_size;
++        if (v_offset > UINT32_MAX) {
++            MP_ERR(vo, "YU12 framebuffer offsets too large\n");
++            goto err;
++        }
++        handles[1] = handles[2] = fb->handle;
++        fb->pitches[1] = fb->pitches[2] = chroma_pitch;
++        fb->offsets[1] = u_offset;
++        fb->offsets[2] = v_offset;
++        bytes = v_offset + chroma_size;
++    }
++    if (fb->pitches[0] < width * (bpp / 8) ||
++        fb->pitches[0] > INT_MAX || bytes > fb->size || fb->size > SIZE_MAX) {
++        mp_msg(vo->log, log_level, "Invalid dumb framebuffer pitch or size\n");
++        goto err;
++    }
+ 
+-    // create framebuffer object for the dumb-buffer
+-    int ret = drmModeAddFB2(fb->fd, fb->width, fb->height,
+-                            p->drm_format,
+-                            (uint32_t[4]){fb->handle, 0, 0, 0},
+-                            (uint32_t[4]){fb->stride, 0, 0, 0},
+-                            (uint32_t[4]){0, 0, 0, 0},
+-                            &fb->id, 0);
++    int ret = drmModeAddFB2(fb->fd, fb->width, fb->height, format,
++                            handles, fb->pitches, fb->offsets, &fb->id, 0);
+     if (ret) {
+-        MP_ERR(vo, "Cannot create framebuffer: %s\n", mp_strerror(errno));
++        mp_msg(vo->log, log_level, "Cannot create framebuffer: %s\n", mp_strerror(errno));
+         goto err;
+     }
+ 
+     // prepare buffer for memory mapping
+     uint64_t offset = 0;
+     if (drmModeMapDumbBuffer(drm->fd, fb->handle, &offset)) {
+-        MP_ERR(vo, "Cannot map dumb buffer: %s\n", mp_strerror(errno));
++        mp_msg(vo->log, log_level, "Cannot map dumb buffer: %s\n", mp_strerror(errno));
+         goto err;
+     }
+ 
+@@ -150,134 +632,1562 @@
+     fb->map = mmap(0, fb->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                     drm->fd, offset);
+     if (fb->map == MAP_FAILED) {
+-        MP_ERR(vo, "Cannot map dumb buffer: %s\n", mp_strerror(errno));
++        mp_msg(vo->log, log_level, "Cannot map dumb buffer: %s\n", mp_strerror(errno));
+         goto err;
+     }
+ 
+-    memset(fb->map, 0, fb->size);
+     return fb;
+ 
+ err:
+-    destroy_framebuffer(drm->fd, fb);
++    talloc_free(fb);
+     return NULL;
+ }
+ 
++static bool framebuffer_queued(struct priv *p, struct framebuffer *fb)
++{
++    for (unsigned int n = 0; n < p->fb_queue_len; n++) {
++        struct drm_frame *frame = &p->fb_queue[n];
++        if (frame->video == fb)
++            return true;
++        for (int i = 0; i < frame->overlay.layout.count; i++) {
++            if (frame->overlay.fbs[i] == fb)
++                return true;
++        }
++    }
++    return false;
++}
++
++static bool framebuffer_matches(struct framebuffer *fb, int w, int h)
++{
++    return fb && fb->width == w && fb->height == h;
++}
++
++static void prepare_scanout(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct scanout_lease *s = &p->scanout;
++    if (!s->shared)
++        return;
++
++    int w = p->osd.w, h = p->osd.h;
++    if (!framebuffer_matches(s->spare, w, h)) {
++        talloc_free(s->spare);
++        s->spare = setup_framebuffer(vo, vo->drm->fb_ctx, w, h, p->drm_format);
++    }
++    s->configured = s->spare != NULL;
++}
++
++static void retire_scanout_video(struct priv *p, struct framebuffer *video)
++{
++    struct scanout_lease *s = &p->scanout;
++    if (video != s->video || !s->spare || framebuffer_queued(p, video))
++        return;
++
++    // Once all flip references are gone, no copy job can own this index.
++    // Replace the pinned primary with the preallocated spare without reducing
++    // the number of buffers available to the foreground or lookahead copies.
++    for (int n = 0; n < p->buf_count; n++) {
++        if (p->bufs[n] == video) {
++            p->bufs[n] = s->spare;
++            s->spare = NULL;
++            return;
++        }
++    }
++}
++
++static void store_scanout_word(_Atomic uint32_t *word, uint32_t value)
++{
++    atomic_store_explicit(word, scanout_le32(value), memory_order_relaxed);
++}
++
++static void publish_scanout(struct vo *vo, const struct drm_frame *frame)
++{
++    struct priv *p = vo->priv;
++    struct scanout_lease *s = &p->scanout;
++    struct vo_drm_state *drm = vo->drm;
++    if (!s->configured)
++        return;
++
++    uint32_t expected = reap_scanout(s);
++    uint32_t state = scanout_le32(expected);
++    unsigned int status = state & SCANOUT_STATE_MASK;
++    if (status != SCANOUT_REVOKED && status != SCANOUT_REQUESTED)
++        return;
++    if (!s->spare || !framebuffer_matches(frame->video, s->spare->width, s->spare->height))
++        return;
++
++    uint32_t ticket = state & ~SCANOUT_STATE_MASK;
++    if (status == SCANOUT_REVOKED) {
++        // Rearm only once there has been a flip in the configured layout.
++        // In particular, a pending event across a VT switch must not be used
++        // to report planes that were disabled when dropping DRM master.
++        atomic_compare_exchange_strong_explicit(&s->shared->state, &expected,
++            scanout_le32(ticket | SCANOUT_IDLE), memory_order_release, memory_order_relaxed);
++        return;
++    }
++
++    s->video = frame->video;
++    s->overlay = frame->overlay;
++    s->osd_slot = ref_osd_slot(frame->osd_slot);
++
++    struct scanout_v1 *shared = s->shared;
++    store_scanout_word(&shared->fb, frame->video->id);
++    store_scanout_word(&shared->width, drm->mode.mode.hdisplay);
++    store_scanout_word(&shared->height, drm->mode.mode.vdisplay);
++    store_scanout_word(&shared->count, frame->overlay.layout.count);
++    for (int n = 0; n < DRM_OSD_PLANES; n++) {
++        bool active = n < frame->overlay.layout.count;
++        struct mp_rect r = active ? frame->overlay.layout.rects[n] : (struct mp_rect){0};
++        store_scanout_word(&shared->bands[n].fb, active ? frame->overlay.fbs[n]->id : 0);
++        store_scanout_word(&shared->bands[n].x, r.x0);
++        store_scanout_word(&shared->bands[n].y, r.y0);
++        store_scanout_word(&shared->bands[n].width, mp_rect_w(r));
++        store_scanout_word(&shared->bands[n].height, mp_rect_h(r));
++    }
++
++    s->ready_state = scanout_le32(ticket | SCANOUT_READY);
++    if (!atomic_compare_exchange_strong_explicit(&shared->state, &expected, s->ready_state,
++                                                  memory_order_release, memory_order_relaxed))
++        release_scanout(s);
++}
++
++static bool prepare_prefetch_buffers(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    int w = p->osd.w, h = p->osd.h;
++    struct framebuffer *new_bufs[VO_MAX_SWAPCHAIN_DEPTH + 1 + PREFETCH_COUNT] = {0};
++
++    // Allocate before playback instead of making either drawing thread wait
++    // for a new GEM buffer. Don't replace anything still owned by KMS.
++    for (int n = 0; n < p->buf_limit; n++) {
++        struct framebuffer *fb = p->bufs[n];
++        if (fb && (framebuffer_matches(fb, w, h) || framebuffer_queued(p, fb)))
++            continue;
++        new_bufs[n] = setup_framebuffer(vo, vo->drm->fb_ctx, w, h, p->drm_format);
++        if (!new_bufs[n]) {
++            for (int i = 0; i < n; i++)
++                talloc_free(new_bufs[i]);
++            return false;
++        }
++    }
++
++    for (int n = 0; n < p->buf_limit; n++) {
++        if (!new_bufs[n])
++            continue;
++        talloc_free(p->bufs[n]);
++        p->bufs[n] = new_bufs[n];
++    }
++    p->buf_count = p->buf_limit;
++    return true;
++}
++
++static int prepare_framebuffer(struct vo *vo, int w, int h, int drawing_idx)
++{
++    struct priv *p = vo->priv;
++    unsigned reserved = drawing_idx < 0 ? 0 : 1U << drawing_idx;
++    if (p->copy) {
++        mp_mutex_lock(&p->copy->lock);
++        for (int n = 0; n < PREFETCH_COUNT; n++) {
++            struct copy_job *j = &p->copy->jobs[n];
++            if (j->state != COPY_FREE)
++                reserved |= 1U << j->buf_idx;
++        }
++        mp_mutex_unlock(&p->copy->lock);
++    }
++
++    int spare = -1;
++    for (int n = 1; n <= p->buf_count; n++) {
++        int idx = (p->front_buf + n) % p->buf_count;
++        if (reserved & (1U << idx))
++            continue;
++        struct framebuffer *fb = p->bufs[idx];
++        if (fb && framebuffer_queued(p, fb))
++            continue;
++        if (framebuffer_matches(fb, w, h))
++            return idx;
++        if (spare < 0)
++            spare = idx;
++    }
++    // A speculative copy only uses an existing buffer. With two extra
++    // buffers, matching scanout and the foreground draw can coexist with
++    // both lookahead jobs without having to leave a sixth buffer idle.
++    if (drawing_idx >= 0 || spare < 0)
++        return -1;
++
++    struct framebuffer *fb = setup_framebuffer(vo, vo->drm->fb_ctx, w, h, p->drm_format);
++    if (!fb)
++        return -1;
++    talloc_free(p->bufs[spare]);
++    p->bufs[spare] = fb;
++    return spare;
++}
++
++static void select_osd_planes(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct vo_drm_state *drm = vo->drm;
++    p->osd_ar12_mask = 0;
++    struct drm_object *draw = drm->atomic_context->draw_plane;
++    uint64_t draw_zpos;
++    if (drm_object_get_property(draw, "zpos", &draw_zpos) < 0)
++        return;
++
++    drmModeRes *res = drmModeGetResources(drm->fd);
++    if (!res)
++        return;
++    uint32_t crtc_mask = 0;
++    for (int i = 0; i < res->count_crtcs; i++) {
++        if (res->crtcs[i] == drm->crtc_id) {
++            crtc_mask = 1U << i;
++            break;
++        }
++    }
++    drmModeFreeResources(res);
++
++    drmModePlaneRes *planes = drmModeGetPlaneResources(drm->fd);
++    if (!planes)
++        return;
++
++    int selected = 0;
++    for (unsigned int i = 0; i < planes->count_planes; i++) {
++        uint32_t id = planes->planes[i];
++        if (id == draw->id)
++            continue;
++        drmModePlane *plane = drmModeGetPlane(drm->fd, id);
++        if (!plane)
++            continue;
++        bool usable = false, ar12 = false;
++        if (!plane->crtc_id && !plane->fb_id && (plane->possible_crtcs & crtc_mask)) {
++            for (unsigned int j = 0; j < plane->count_formats; j++) {
++                usable |= plane->formats[j] == DRM_FORMAT_ARGB8888;
++                ar12 |= plane->formats[j] == DRM_FORMAT_ARGB4444;
++            }
++        }
++        drmModeFreePlane(plane);
++        if (!usable)
++            continue;
++
++        struct drm_object *obj = drm_object_create(vo->log, drm->fd, id,
++                                                   DRM_MODE_OBJECT_PLANE);
++        if (!obj)
++            continue;
++        uint64_t type, zpos, alpha, rotation, blend;
++        // VC4 supports linear AR24. Only use an unused plane that's already
++        // above video with the desired blending, without changing its defaults.
++        // DRM_MODE_BLEND_PREMULTI is 0 (drm_blend.h is not a userspace header).
++        if (drm_object_get_property(obj, "type", &type) >= 0 &&
++            type == DRM_PLANE_TYPE_OVERLAY &&
++            drm_object_get_property(obj, "zpos", &zpos) >= 0 && zpos > draw_zpos &&
++            drm_object_get_property(obj, "alpha", &alpha) >= 0 && alpha == 0xffff &&
++            drm_object_get_property(obj, "rotation", &rotation) >= 0 &&
++            rotation == DRM_MODE_ROTATE_0 &&
++            drm_object_get_property(obj, "pixel blend mode", &blend) >= 0 && blend == 0)
++        {
++            if (ar12)
++                p->osd_ar12_mask |= 1U << selected;
++            drm->osd_planes[selected++] = obj;
++            MP_VERBOSE(vo, "Found VC4 plane %u for hardware OSD\n", id);
++            if (selected == DRM_OSD_PLANES)
++                break;
++            continue;
++        }
++        drm_object_free(obj);
++    }
++    drmModeFreePlaneResources(planes);
++}
++
++static void refresh_osd_planes(struct vo *vo)
++{
++    struct vo_drm_state *drm = vo->drm;
++    if (drm->osd_plane_recheck && !drm->osd_plane_mask) {
++        // A different DRM master could have used the planes while we were away.
++        drm->osd_plane_recheck = false;
++        for (int n = 0; n < DRM_OSD_PLANES; n++) {
++            drm_object_free(drm->osd_planes[n]);
++            drm->osd_planes[n] = NULL;
++        }
++        select_osd_planes(vo);
++        struct priv *p = vo->priv;
++        p->uploaded_osd.layout.count = 0;
++        p->rejected.video_w = 0;
++        p->osd_enospc_retry = 0;
++        p->native_osd_id = 0;
++        p->osd_async_failed = false;
++        leave_async_osd(p);
++    }
++}
++
++static int set_osd_plane(struct vo *vo, int i, const struct osd_scanout *scene)
++{
++    struct priv *p = vo->priv;
++    struct vo_drm_state *drm = vo->drm;
++    struct drm_object *plane = drm->osd_planes[i];
++    drmModeAtomicReqPtr req = p->flip_request;
++    bool active = drm->osd_plane_mask & (1U << i);
++
++    if (!scene || i >= scene->layout.count) {
++        if (!active)
++            return 0;
++        int ret = drm_object_set_property(req, plane, "FB_ID", 0);
++        return ret < 0 ? ret : drm_object_set_property(req, plane, "CRTC_ID", 0);
++    }
++    if (!plane)
++        return -EINVAL;
++
++    int ret = 0;
++    if (!active || scene->fbs[i] != p->submitted_osd.fbs[i]) {
++        ret = drm_object_set_property(req, plane, "FB_ID", scene->fbs[i]->id);
++        if (ret < 0)
++            return ret;
++    }
++    const struct mp_rect *r = &scene->layout.rects[i];
++    if (active && mp_rect_equals(r, &p->submitted_osd.layout.rects[i]))
++        return 0;
++
++    uint64_t w = mp_rect_w(*r), h = mp_rect_h(*r);
++    const struct {
++        char *name;
++        uint64_t value;
++    } props[] = {
++        {"CRTC_ID", drm->crtc_id},
++        {"SRC_X", 0}, {"SRC_Y", 0}, {"SRC_W", w << 16}, {"SRC_H", h << 16},
++        {"CRTC_X", r->x0}, {"CRTC_Y", r->y0}, {"CRTC_W", w}, {"CRTC_H", h},
++    };
++    for (int n = 0; n < MP_ARRAY_SIZE(props); n++) {
++        ret = drm_object_set_property(req, plane, props[n].name, props[n].value);
++        if (ret < 0)
++            return ret;
++    }
++    return 0;
++}
++
++static int atomic_flip(struct vo *vo, struct framebuffer *fb,
++                       const struct osd_scanout *overlay, uint32_t flags)
++{
++    struct priv *p = vo->priv;
++    struct vo_drm_state *drm = vo->drm;
++    struct drm_object *plane = drm->atomic_context->draw_plane;
++
++    drmModeAtomicSetCursor(p->flip_request, 0);
++    int ret = drm_object_set_property(p->flip_request, plane, "FB_ID", fb->id);
++    if (ret < 0)
++        return ret;
++    if (fb->width != drm->width || fb->height != drm->height) {
++        ret = drm_object_set_property(p->flip_request, plane, "SRC_W",
++                                      (uint64_t)fb->width << 16);
++        if (ret < 0)
++            return ret;
++        ret = drm_object_set_property(p->flip_request, plane, "SRC_H",
++                                      (uint64_t)fb->height << 16);
++        if (ret < 0)
++            return ret;
++    }
++    for (int n = 0; n < DRM_OSD_PLANES; n++) {
++        ret = set_osd_plane(vo, n, overlay);
++        if (ret < 0)
++            return ret;
++    }
++    return drmModeAtomicCommit(drm->fd, p->flip_request, flags,
++                               flags & DRM_MODE_PAGE_FLIP_EVENT ? drm : NULL);
++}
++
++static void configure_native_surface(struct vo *vo, struct mp_image_params *params)
++{
++    struct priv *p = vo->priv;
++    struct vo_drm_state *drm = vo->drm;
++    int sw = mp_rect_w(p->src), sh = mp_rect_h(p->src);
++    int dw = mp_rect_w(p->dst), dh = mp_rect_h(p->dst);
++
++    if (params->imgfmt != IMGFMT_420P || ((sw | sh) & 1) ||
++        sw > dw || sh > dh || !drm->active)
++        return;
++
++    // Fit the unscaled, potentially cropped video and its borders onto
++    // the same surface so the OSD can still extend into the borders.
++    double mx = sw / (2.0 * dw), my = sh / (2.0 * dh);
++    int left = 2 * lrint(p->dst.x0 * mx);
++    int top = 2 * lrint(p->dst.y0 * my);
++    int w = left + sw + 2 * lrint((vo->dwidth - p->dst.x1) * mx);
++    int h = top + sh + 2 * lrint((vo->dheight - p->dst.y1) * my);
++    if (w > vo->dwidth || h > vo->dheight ||
++        (w == vo->dwidth && h == vo->dheight))
++        return;
++
++    if (drm->width != w || drm->height != h) {
++        int idx = prepare_framebuffer(vo, w, h, -1);
++        if (idx < 0 || atomic_flip(vo, p->bufs[idx], NULL, DRM_MODE_ATOMIC_TEST_ONLY)) {
++            MP_VERBOSE(vo, "Cannot use a %dx%d DRM surface; scaling in software\n", w, h);
++            return;
++        }
++    }
++
++    double sx = w / (double)vo->dwidth, sy = h / (double)vo->dheight;
++    p->dst = (struct mp_rect){left, top, left + sw, top + sh};
++    p->osd.w = w;
++    p->osd.h = h;
++    p->osd.ml = lrint(p->osd.ml * sx);
++    p->osd.mr = lrint(p->osd.mr * sx);
++    p->osd.mt = lrint(p->osd.mt * sy);
++    p->osd.mb = lrint(p->osd.mb * sy);
++    p->osd.display_par *= sx / sy;
++    MP_VERBOSE(vo, "Scaling %dx%d YU12 surface on DRM plane\n", w, h);
++}
++
++enum render_mode {
++    RENDER_SCALE,
++    RENDER_COPY,
++    RENDER_601_TO_709,
++};
++
++static enum render_mode get_render_mode(const struct mp_image_params *src,
++                                        const struct mp_image_params *dst)
++{
++    if (dst->imgfmt != IMGFMT_420P || src->imgfmt != dst->imgfmt ||
++        src->w != dst->w || src->h != dst->h || src->repr.levels != dst->repr.levels)
++        return RENDER_SCALE;
++
++    if (src->repr.sys == dst->repr.sys)
++        return RENDER_COPY;
++    if (src->repr.levels == PL_COLOR_LEVELS_LIMITED &&
++        src->repr.sys == PL_COLOR_SYSTEM_BT_601 && dst->repr.sys == PL_COLOR_SYSTEM_BT_709)
++        return RENDER_601_TO_709;
++    return RENDER_SCALE;
++}
++
+ static int reconfig(struct vo *vo, struct mp_image_params *params)
+ {
+     struct priv *p = vo->priv;
+     struct vo_drm_state *drm = vo->drm;
+ 
+-    vo->dwidth =drm->fb->width;
+-    vo->dheight = drm->fb->height;
+-    vo_get_src_dst_rects(vo, &p->src, &p->dst, &p->osd);
++    revoke_scanout(drm);
++    p->scanout.configured = false;
++    flush_copy_queue(p->copy);
+ 
+-    struct mp_imgfmt_desc fmt = mp_imgfmt_get_desc(p->imgfmt);
++    vo->dwidth = drm->mode.mode.hdisplay;
++    vo->dheight = drm->mode.mode.vdisplay;
++    vo_get_src_dst_rects(vo, &p->src, &p->dst, &p->osd);
++    p->display_osd = p->osd;
++    p->rejected.video_w = 0;
++    p->osd_enospc_retry = 0;
++    p->native_osd_id = 0;
++    p->osd_async_failed = false;
++    leave_async_osd(p);
++
++    struct mp_imgfmt_desc fmt = mp_imgfmt_get_desc(params->imgfmt);
++    p->src.x0 = MP_ALIGN_DOWN(p->src.x0, fmt.align_x);
++    p->src.y0 = MP_ALIGN_DOWN(p->src.y0, fmt.align_y);
++
++    const bool yu12 = p->drm_format == DRM_FORMAT_YUV420;
++    if (yu12)
++        configure_native_surface(vo, params);
++    fmt = mp_imgfmt_get_desc(p->imgfmt);
+     p->dst.x0 = MP_ALIGN_DOWN(p->dst.x0, fmt.align_x);
+     p->dst.y0 = MP_ALIGN_DOWN(p->dst.y0, fmt.align_y);
++    if (yu12) {
++        // Keep chroma samples on the same side of both right/bottom borders.
++        p->dst.x1 = MP_ALIGN_DOWN(p->dst.x1, fmt.align_x);
++        p->dst.y1 = MP_ALIGN_DOWN(p->dst.y1, fmt.align_y);
++        if (p->dst.x0 == p->dst.x1)
++            p->dst.x1 += fmt.align_x;
++        if (p->dst.y0 == p->dst.y1)
++            p->dst.y1 += fmt.align_y;
++    }
+ 
+-    p->sws->src = *params;
+-    p->sws->dst = (struct mp_image_params) {
++    struct mp_image_params target = {
+         .imgfmt = p->imgfmt,
+         .w = mp_rect_w(p->dst),
+         .h = mp_rect_h(p->dst),
+         .p_w = 1,
+         .p_h = 1,
++        .repr = yu12 ? p->target_params.repr : (struct pl_color_repr){0},
+     };
++    mp_image_params_guess_csp(&target);
+ 
+-    talloc_free(p->cur_frame);
+-    p->cur_frame = mp_image_alloc(p->imgfmt, drm->fb->width, drm->fb->height);
+-    mp_image_params_guess_csp(&p->sws->dst);
+-    mp_image_set_params(p->cur_frame, &p->sws->dst);
+-    mp_image_set_size(p->cur_frame, drm->fb->width, drm->fb->height);
+-
+-    talloc_free(p->cur_frame_cropped);
+-    p->cur_frame_cropped = mp_image_new_dummy_ref(p->cur_frame);
+-    mp_image_crop_rc(p->cur_frame_cropped, p->dst);
+-
+-    talloc_free(p->last_input);
+-    p->last_input = NULL;
++    mp_mutex_lock(&vo->params_mutex);
++    p->target_params = target;
++    vo->target_params = &p->target_params;
++    mp_mutex_unlock(&vo->params_mutex);
+ 
+-    if (mp_sws_reinit(p->sws) < 0)
++    p->sws->src = *params;
++    p->sws->src.w = mp_rect_w(p->src);
++    p->sws->src.h = mp_rect_h(p->src);
++    p->sws->dst = target;
++    if (get_render_mode(&p->sws->src, &target) == RENDER_SCALE && mp_sws_reinit(p->sws) < 0)
+         return -1;
+ 
+-    mp_mutex_lock(&vo->params_mutex);
+-    vo->target_params = &p->sws->dst; // essentially constant, so this is okay
+-    mp_mutex_unlock(&vo->params_mutex);
+     vo->want_redraw = true;
+     return 0;
+ }
+ 
+-static struct framebuffer *get_new_fb(struct vo *vo)
++static bool prefetch_layout(struct priv *p, struct mp_image *img)
++{
++    int w = p->osd.w, h = p->osd.h;
++    return img->w == w && img->h == h &&
++           mp_rect_w(p->src) == w && mp_rect_h(p->src) == h &&
++           get_render_mode(&img->params, &p->target_params) == RENDER_COPY &&
++           p->target_params.repr.sys == PL_COLOR_SYSTEM_BT_709 &&
++           p->target_params.repr.levels == PL_COLOR_LEVELS_LIMITED;
++}
++
++static int reconfig2(struct vo *vo, struct mp_image *img)
+ {
+     struct priv *p = vo->priv;
++    int ret = reconfig(vo, &img->params);
++    p->prefetch_interval = 0;
++    if (ret >= 0 && prefetch_layout(p, img)) {
++        double refresh = vo_drm_get_display_fps(vo->drm);
++        if (refresh >= 50 && fabs(img->nominal_fps - refresh) <= refresh * .01) {
++            if (!p->copy)
++                p->copy = create_copy_queue(vo);
++            if (p->copy && prepare_prefetch_buffers(vo)) {
++                p->prefetch_interval = llrint(MP_TIME_S_TO_NS(1 / refresh));
++                MP_VERBOSE(vo, "DRM copy lookahead enabled (%.3f Hz, %d future frames)\n",
++                           refresh, PREFETCH_COUNT);
++            }
++        }
++    }
++
++    if (ret >= 0)
++        prepare_scanout(vo);
++    if (async_osd_layout(p) && vo->drm->osd_planes[0] && !p->osd_worker)
++        p->osd_worker = create_osd_worker(vo);
++
++    int frames = p->prefetch_interval ? 1 + PREFETCH_COUNT : 1;
++    // Account for current and queued VO snapshots, worker references, and
++    // frames retained until KMS accepts the OSD plane.
++    int retained = vo->drm->osd_planes[0] ? vo->opts->swapchain_depth - 1 : 0;
++    // Submit half a refresh early so the pending DRM flip lands near its PTS.
++    vo_set_queue_params(vo, p->prefetch_interval / 2, frames,
++                        2 * frames + frames - 1 + retained);
++    return ret;
++}
+ 
+-    p->front_buf++;
+-    p->front_buf %= p->buf_count;
++static bool can_prefetch(struct priv *p, const struct vo_frame *frame)
++{
++    return p->prefetch_interval && frame->current && !frame->still &&
++           frame->duration > 0 &&
++           fabs(frame->duration - p->prefetch_interval) <= p->prefetch_interval / 100 &&
++           prefetch_layout(p, frame->current);
++}
++
++static int take_prefetched(struct copy_queue *q, uint64_t frame_id, bool usable)
++{
++    if (!q)
++        return -1;
+ 
+-    return p->bufs[p->front_buf];
++    int idx = -1;
++    mp_mutex_lock(&q->lock);
++    for (int n = 0; n < PREFETCH_COUNT; n++) {
++        struct copy_job *j = &q->jobs[n];
++        if (j->state == COPY_FREE || j->frame_id > frame_id)
++            continue;
++        if (usable && j->frame_id == frame_id) {
++            // If that copy is already under way, don't race it by copying
++            // the same frame again. A copy not yet started can run inline.
++            while (j->state == COPY_RUNNING)
++                mp_cond_wait(&q->wakeup, &q->lock);
++            if (j->state == COPY_READY)
++                idx = j->buf_idx;
++        }
++        if (j->state != COPY_RUNNING)
++            clear_job(j);
++    }
++    mp_mutex_unlock(&q->lock);
++    return idx;
+ }
+ 
+-static void draw_image(struct vo *vo, mp_image_t *mpi, struct framebuffer *buf)
++static void queue_prefetch(struct vo *vo, struct vo_frame *frame, int drawing_idx)
+ {
+     struct priv *p = vo->priv;
+-    struct vo_drm_state *drm = vo->drm;
++    struct copy_queue *q = p->copy;
++    for (int n = 1; n < frame->num_frames; n++) {
++        uint64_t id = frame->frame_id + n;
++        struct copy_job *job = NULL;
++        bool queued = false;
++        mp_mutex_lock(&q->lock);
++        for (int i = 0; i < PREFETCH_COUNT; i++) {
++            struct copy_job *j = &q->jobs[i];
++            if (j->state == COPY_FREE)
++                job = j;
++            else if (j->frame_id == id)
++                queued = true;
++        }
++        mp_mutex_unlock(&q->lock);
++        if (queued)
++            continue;
++        if (!job)
++            break;
++
++        struct mp_image *img = frame->frames[n];
++        if (!prefetch_layout(p, img))
++            break;
++
++        int idx = prepare_framebuffer(vo, p->osd.w, p->osd.h, drawing_idx);
++        if (idx < 0)
++            break;
++        // Transfer this snapshot's reference to the worker instead of
++        // allocating an additional image reference for the same frame.
++        frame->frames[n] = NULL;
++        struct mp_image dst = framebuffer_image(&p->target_params, p->bufs[idx]);
++
++        mp_mutex_lock(&q->lock);
++        // Only this thread adds jobs, so this free slot is still ours.
++        *job = (struct copy_job){
++            .state = COPY_PENDING, .frame_id = id, .buf_idx = idx,
++            .src = img, .dst = dst,
++        };
++        mp_cond_signal(&q->wakeup);
++        mp_mutex_unlock(&q->lock);
++    }
++}
++
++static void convert_601_to_709(struct mp_image *dst, const struct mp_image *src)
++{
++    // Compose the BT.601 inverse and BT.709 forward matrices. In Q14,
++    // the luma delta includes the 219/224 ratio of luma to chroma range.
++    // Luma cancels out of the chroma equations, so one transform suffices
++    // for the U/V sample and all four of the luma samples that share it.
++    const int rounding = 1 << 13;
++    for (int y = 0; y < src->h; y += 2) {
++        const uint8_t *sy0 = src->planes[0] + (ptrdiff_t)y * src->stride[0];
++        const uint8_t *sy1 = sy0 + src->stride[0];
++        const uint8_t *su = src->planes[1] + (ptrdiff_t)(y / 2) * src->stride[1];
++        const uint8_t *sv = src->planes[2] + (ptrdiff_t)(y / 2) * src->stride[2];
++        uint8_t *dy0 = dst->planes[0] + (ptrdiff_t)y * dst->stride[0];
++        uint8_t *dy1 = dy0 + dst->stride[0];
++        uint8_t *du = dst->planes[1] + (ptrdiff_t)(y / 2) * dst->stride[1];
++        uint8_t *dv = dst->planes[2] + (ptrdiff_t)(y / 2) * dst->stride[2];
++
++        for (int x = 0; x < src->w / 2; x++) {
++            int u = su[x] - 128, v = sv[x] - 128;
++            int delta = (-1893 * u - 3407 * v + rounding) >> 14;
++            int cb = su[x] + ((305 * u + 1878 * v + rounding) >> 14);
++            int cr = sv[x] + ((1230 * u + 415 * v + rounding) >> 14);
++            dy0[2 * x]     = MPCLAMP(sy0[2 * x]     + delta, 0, 255);
++            dy0[2 * x + 1] = MPCLAMP(sy0[2 * x + 1] + delta, 0, 255);
++            dy1[2 * x]     = MPCLAMP(sy1[2 * x]     + delta, 0, 255);
++            dy1[2 * x + 1] = MPCLAMP(sy1[2 * x + 1] + delta, 0, 255);
++            du[x] = MPCLAMP(cb, 0, 255);
++            dv[x] = MPCLAMP(cr, 0, 255);
++        }
++    }
++}
++
++// Blend a chroma-aligned rectangle using the cached source (or video black).
++// BGRA is premultiplied; A is scaled to [0, 256] for the base pixel weights.
++static void blend_yu12_rect(struct mp_image *dst, struct mp_image *src,
++                            struct mp_rect video, struct mp_image *overlay,
++                            struct mp_rect rc)
++{
++    const uint8_t *rgba = mp_image_pixel_ptr(overlay, 0, rc.x0, rc.y0);
++    uint8_t *dy = mp_image_pixel_ptr(dst, 0, rc.x0, rc.y0);
++    uint8_t *du = mp_image_pixel_ptr(dst, 1, rc.x0, rc.y0);
++    uint8_t *dv = mp_image_pixel_ptr(dst, 2, rc.x0, rc.y0);
++    const uint8_t *by = NULL, *bu = NULL, *bv = NULL;
++    if (src) {
++        int x = rc.x0 - video.x0, y = rc.y0 - video.y0;
++        by = mp_image_pixel_ptr(src, 0, x, y);
++        bu = mp_image_pixel_ptr(src, 1, x, y);
++        bv = mp_image_pixel_ptr(src, 2, x, y);
++    }
++
++    int width = mp_rect_w(rc), height = mp_rect_h(rc);
++    for (int y = 0; y < height; y += 2) {
++        const uint8_t *bgra[2] = {rgba + (ptrdiff_t)y * overlay->stride[0]};
++        bgra[1] = bgra[0] + overlay->stride[0];
++        uint8_t *luma[2] = {dy + (ptrdiff_t)y * dst->stride[0]};
++        luma[1] = luma[0] + dst->stride[0];
++        const uint8_t *base_y[2] = {NULL, NULL};
++        if (src) {
++            base_y[0] = by + (ptrdiff_t)y * src->stride[0];
++            base_y[1] = base_y[0] + src->stride[0];
++        }
++        uint8_t *u = du + (ptrdiff_t)(y / 2) * dst->stride[1];
++        uint8_t *v = dv + (ptrdiff_t)(y / 2) * dst->stride[2];
++        const uint8_t *base_u = src ? bu + (ptrdiff_t)(y / 2) * src->stride[1] : NULL;
++        const uint8_t *base_v = src ? bv + (ptrdiff_t)(y / 2) * src->stride[2] : NULL;
++
++        for (int x = 0; x < width; x += 2) {
++            int b = 0, g = 0, r = 0, a = 0;
++            for (int row = 0; row < 2; row++) {
++                for (int col = x; col < x + 2; col++) {
++                    const uint8_t *px = bgra[row] + 4 * col;
++                    if (!px[3])
++                        continue;
++                    int alpha = px[3] + (px[3] >> 7);
++                    int base = src ? base_y[row][col] : 16;
++                    // Limited-range BT.709 RGB-to-YCbCr in Q8.
++                    luma[row][col] = (base * (256 - alpha) + 16 * alpha +
++                                     47 * px[2] + 157 * px[1] + 16 * px[0] + 128) >> 8;
++                    b += px[0];
++                    g += px[1];
++                    r += px[2];
++                    a += alpha;
++                }
++            }
++            if (a) {
++                int cx = x / 2;
++                int cb = src ? base_u[cx] : 128;
++                int cr = src ? base_v[cx] : 128;
++                // Average the four premultiplied chroma contributions and
++                // leave the uncovered fraction of the original sample.
++                u[cx] = (cb * (1024 - a) + 128 * a + 112 * b - 86 * g - 26 * r + 512) >> 10;
++                v[cx] = (cr * (1024 - a) + 128 * a + 112 * r - 102 * g - 10 * b + 512) >> 10;
++            }
++        }
++    }
++}
++
++static void align_osd_rects(struct osd_compositor *c, int num_active)
++{
++    struct mp_rect *active = c->rects;
++    // Rounding out to chroma blocks can make disjoint rectangles overlap.
++    // Merge such rectangles before touching any shared sample.
++    int count = 0;
++    for (int n = 0; n < num_active; n++) {
++        struct mp_rect rc = active[n];
++        rc.x0 = MP_ALIGN_DOWN(rc.x0, 2);
++        rc.y0 = MP_ALIGN_DOWN(rc.y0, 2);
++        rc.x1 = MP_ALIGN_UP(rc.x1, 2);
++        rc.y1 = MP_ALIGN_UP(rc.y1, 2);
++
++        for (int i = 0; i < count;) {
++            struct mp_rect overlap = rc;
++            if (mp_rect_intersection(&overlap, &active[i])) {
++                mp_rect_union(&rc, &active[i]);
++                active[i] = active[--count];
++                i = 0;
++            } else {
++                i++;
++            }
++        }
++        active[count++] = rc;
++    }
++
++    c->num_rects = count;
++}
+ 
+-    if (drm->active && buf != NULL) {
+-        if (mpi) {
+-            struct mp_image src = *mpi;
+-            struct mp_rect src_rc = p->src;
+-            src_rc.x0 = MP_ALIGN_DOWN(src_rc.x0, mpi->fmt.align_x);
+-            src_rc.y0 = MP_ALIGN_DOWN(src_rc.y0, mpi->fmt.align_y);
+-            mp_image_crop_rc(&src, src_rc);
++static bool compose_osd(struct osd_compositor *c, struct sub_bitmap_list *osd)
++{
++    if (c->image && c->change_id == osd->change_id &&
++        c->image->w == osd->w && c->image->h == osd->h)
++        return true;
++
++    int num_active, num_modified;
++    c->image = mp_draw_sub_overlay(c->cache, osd, c->rects, MP_ARRAY_SIZE(c->rects),
++                                  &num_active, NULL, 0, &num_modified);
++    if (!c->image)
++        return false;
++
++    align_osd_rects(c, num_active);
++    c->change_id = osd->change_id;
++    return true;
++}
+ 
+-            mp_image_clear(p->cur_frame, 0, 0, p->cur_frame->w, p->dst.y0);
+-            mp_image_clear(p->cur_frame, 0, p->dst.y1, p->cur_frame->w, p->cur_frame->h);
+-            mp_image_clear(p->cur_frame, 0, p->dst.y0, p->dst.x0, p->dst.y1);
+-            mp_image_clear(p->cur_frame, p->dst.x1, p->dst.y0, p->cur_frame->w, p->dst.y1);
++static bool draw_yu12_osd(struct osd_compositor *c, struct mp_image *dst,
++                          struct mp_image *base, struct mp_rect video,
++                          struct sub_bitmap_list *osd)
++{
++    if (!compose_osd(c, osd))
++        return false;
+ 
+-            mp_sws_scale(p->sws, p->cur_frame_cropped, &src);
+-            osd_draw_on_image(vo->osd, p->osd, src.pts, 0, p->cur_frame);
++    struct mp_image *overlay = c->image;
++    for (int n = 0; n < c->num_rects; n++) {
++        struct mp_rect rc = c->rects[n];
++        struct mp_rect inside = rc;
++        if (base && mp_rect_intersection(&inside, &video)) {
++            blend_yu12_rect(dst, base, video, overlay, inside);
++            struct mp_rect borders[4];
++            int num_borders = mp_rect_subtract(&rc, &inside, borders);
++            for (int i = 0; i < num_borders; i++)
++                blend_yu12_rect(dst, NULL, video, overlay, borders[i]);
+         } else {
+-            mp_image_clear(p->cur_frame, 0, 0, p->cur_frame->w, p->cur_frame->h);
+-            osd_draw_on_image(vo->osd, p->osd, 0, 0, p->cur_frame);
++            blend_yu12_rect(dst, NULL, video, overlay, rc);
++        }
++    }
++    return true;
++}
++
++static bool osd_rejected(struct priv *p, struct framebuffer *video,
++                         const struct osd_layout *layout)
++{
++    const struct osd_layout *rejected = &p->rejected.layout;
++    if (p->rejected.video_w != video->width || p->rejected.video_h != video->height ||
++        layout->count != rejected->count)
++        return false;
++    for (int i = 0; i < layout->count; i++) {
++        if (mp_rect_w(layout->rects[i]) < mp_rect_w(rejected->rects[i]) ||
++            mp_rect_h(layout->rects[i]) < mp_rect_h(rejected->rects[i]))
++            return false;
++    }
++    return true;
++}
++
++static void reject_osd(struct priv *p, struct framebuffer *video,
++                       const struct osd_layout *layout)
++{
++    p->rejected.video_w = video->width;
++    p->rejected.video_h = video->height;
++    p->rejected.layout = *layout;
++}
++
++static bool allocate_osd_buffer(struct vo *vo, void *owner, struct mp_osd_res res,
++                                struct osd_buffer *slot, struct mp_rect rect,
++                                uint32_t format)
++{
++    int w = mp_rect_w(rect), h = mp_rect_h(rect);
++    if (slot->fb && slot->format == format && slot->fb->width >= w && slot->fb->height >= h)
++        return true;
++
++    // Round capacity up to keep small text/animation changes from allocating
++    // new buffers. Only the exact visible bounds are fetched by the HVS.
++    w = MPMIN(MP_ALIGN_UP(w, 64), res.w);
++    h = MPMIN(MP_ALIGN_UP(h, 64), res.h);
++    talloc_free(slot->fb);
++    // VC4 zero-initializes dumb buffers, including those from its BO cache.
++    slot->fb = setup_framebuffer(vo, owner, w, h, format);
++    slot->format = format;
++    slot->num_rects = 0;
++    return slot->fb != NULL;
++}
++
++static struct osd_buffer *prepare_osd_buffer(struct vo *vo, int band, struct mp_rect rect)
++{
++    struct priv *p = vo->priv;
++    int w = mp_rect_w(rect), h = mp_rect_h(rect);
++    struct osd_buffer *spare = NULL;
++    const struct osd_scanout *leased = &p->scanout.overlay;
++    int slots = vo->opts->swapchain_depth + 1 + !!p->scanout.shared;
++    for (int n = 0; n < slots; n++) {
++        struct osd_buffer *slot = &p->osd_bufs[band][n];
++        struct framebuffer *fb = slot->fb;
++        if (fb && ((band < leased->layout.count && leased->fbs[band] == fb) ||
++                   framebuffer_queued(p, fb)))
++            continue;
++        if (fb && fb->width >= w && fb->height >= h)
++            return slot;
++        if (!spare || (!spare->fb && fb))
++            spare = slot;
++    }
++    if (!spare)
++        return NULL;
++
++    if (p->uploaded_osd.fbs[band] == spare->fb)
++        p->uploaded_osd.layout.count = 0;
++    return allocate_osd_buffer(vo, vo->drm->fb_ctx, p->display_osd, spare, rect,
++                               DRM_FORMAT_ARGB8888)
++        ? spare : NULL;
++}
++
++static int64_t osd_area(struct mp_rect rect)
++{
++    return (int64_t)mp_rect_w(rect) * mp_rect_h(rect);
++}
++
++static struct osd_layout osd_bounds(const struct osd_compositor *c, bool split_planes)
++{
++    struct mp_rect bounds = c->rects[0];
++    for (int n = 1; n < c->num_rects; n++)
++        mp_rect_union(&bounds, &c->rects[n]);
++    struct osd_layout best = {.rects = {bounds}, .count = 1};
++    if (!split_planes || c->num_rects < 2)
++        return best;
++
++    // VC4 fetches every pixel in each rectangle, even where alpha is zero.
++    // Separate top and bottom so a sparse UI doesn't incur a full-screen read.
++    // Between two active Y edges the widths are constant and the cost is
++    // linear, so the cheapest partition is at an active edge.
++    int64_t best_area = osd_area(bounds);
++    for (int n = 0; n < c->num_rects; n++) {
++        int edges[] = {c->rects[n].y0, c->rects[n].y1};
++        for (int j = 0; j < MP_ARRAY_SIZE(edges); j++) {
++            int split = edges[j];
++            if (split <= bounds.y0 || split >= bounds.y1)
++                continue;
++            struct mp_rect bands[DRM_OSD_PLANES] = {0};
++            for (int i = 0; i < c->num_rects; i++) {
++                struct mp_rect r = c->rects[i];
++                if (r.y0 < split) {
++                    struct mp_rect top = {r.x0, r.y0, r.x1, MPMIN(r.y1, split)};
++                    if (mp_rect_w(bands[0]))
++                        mp_rect_union(&bands[0], &top);
++                    else
++                        bands[0] = top;
++                }
++                if (r.y1 > split) {
++                    struct mp_rect bottom = {r.x0, MPMAX(r.y0, split), r.x1, r.y1};
++                    if (mp_rect_w(bands[1]))
++                        mp_rect_union(&bands[1], &bottom);
++                    else
++                        bands[1] = bottom;
++                }
++            }
++            int64_t area = osd_area(bands[0]) + osd_area(bands[1]);
++            if (area < best_area) {
++                best = (struct osd_layout){.rects = {bands[0], bands[1]}, .count = 2};
++                best_area = area;
++            }
++        }
++    }
++    return best;
++}
++
++static void pack_ar12(uint8_t *dst, const uint8_t *src, int pixels)
++{
++    // Round each already-premultiplied BGRA component (including alpha)
++    // independently to the nearest multiple of 17. This keeps RGB <= A.
++#if defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    const uint8x16_t bias = vdupq_n_u8(8);
++    const uint16x8_t mask = vdupq_n_u16(15);
++    for (; pixels >= 4; pixels -= 4, src += 16, dst += 8) {
++        uint8x16_t biased = vqaddq_u8(vld1q_u8(src), bias);
++        // floor(n / 17) == (n - (n >> 4)) >> 4 on 0..255. Saturation
++        // above doesn't alter the result: inputs 255..263 all round to 15.
++        uint8x16_t nibbles = vshrq_n_u8(vsubq_u8(biased, vshrq_n_u8(biased, 4)), 4);
++        uint16x8_t pairs = vreinterpretq_u16_u8(nibbles);
++        uint16x8_t packed = vsraq_n_u16(vandq_u16(pairs, mask), pairs, 4);
++        vst1_u8(dst, vmovn_u16(packed));
++    }
++#endif
++    for (; pixels; pixels--, src += 4, dst += 2) {
++        dst[0] = (src[0] + 8) / 17 | ((src[1] + 8) / 17) << 4;
++        dst[1] = (src[2] + 8) / 17 | ((src[3] + 8) / 17) << 4;
++    }
++}
++
++static void copy_osd_rect(const struct osd_compositor *c, struct osd_buffer *buffer,
++                          struct mp_rect local, struct mp_rect bounds)
++{
++    struct framebuffer *fb = buffer->fb;
++    bool ar12 = buffer->format == DRM_FORMAT_ARGB4444;
++    int bytes = ar12 ? 2 : 4;
++    uint8_t *dst = fb->map + (ptrdiff_t)local.y0 * fb->pitches[0] + local.x0 * bytes;
++    const uint8_t *src = mp_image_pixel_ptr(c->image, 0, local.x0 + bounds.x0,
++                                            local.y0 + bounds.y0);
++    int w = mp_rect_w(local), h = mp_rect_h(local);
++    ptrdiff_t stride = c->image->stride[0];
++    if (ar12) {
++        for (int y = 0; y < h; y++)
++            pack_ar12(dst + (ptrdiff_t)y * fb->pitches[0],
++                      src + (ptrdiff_t)y * stride, w);
++    } else {
++        memcpy_pic(dst, src, w * bytes, h, fb->pitches[0], stride);
++    }
++}
++
++static int osd_local_rects(const struct osd_compositor *c, struct mp_rect bounds,
++                           struct mp_rect local[OSD_RECTS])
++{
++    int num_rects = 0;
++    for (int n = 0; n < c->num_rects; n++) {
++        struct mp_rect r = c->rects[n];
++        if (mp_rect_intersection(&r, &bounds)) {
++            local[num_rects++] = (struct mp_rect){r.x0 - bounds.x0, r.y0 - bounds.y0,
++                                                r.x1 - bounds.x0, r.y1 - bounds.y0};
++        }
++    }
++    return num_rects;
++}
++
++static void write_osd_buffer(const struct osd_compositor *c, struct osd_buffer *buffer,
++                             struct mp_rect bounds)
++{
++    struct framebuffer *fb = buffer->fb;
++    int bytes = buffer->format == DRM_FORMAT_ARGB4444 ? 2 : 4;
++    struct mp_rect local[OSD_RECTS];
++    int num_rects = osd_local_rects(c, bounds, local);
++
++    // Clear only the old footprints that aren't wholly overwritten below.
++    // Clear even outside the new crop, so a later growing crop is clean.
++    for (int n = 0; n < buffer->num_rects; n++) {
++        struct mp_rect old = buffer->rects[n];
++        bool overwritten = false;
++        for (int i = 0; i < num_rects; i++) {
++            struct mp_rect r = local[i];
++            if (r.x0 <= old.x0 && r.y0 <= old.y0 && r.x1 >= old.x1 && r.y1 >= old.y1) {
++                overwritten = true;
++                break;
++            }
++        }
++        if (!overwritten) {
++            uint8_t *dst = fb->map + (ptrdiff_t)old.y0 * fb->pitches[0] + old.x0 * bytes;
++            memset_pic(dst, 0, mp_rect_w(old) * bytes, mp_rect_h(old), fb->pitches[0]);
++        }
++    }
++
++    for (int n = 0; n < num_rects; n++) {
++        copy_osd_rect(c, buffer, local[n], bounds);
++        buffer->rects[n] = local[n];
++    }
++    buffer->num_rects = num_rects;
++}
++
++static struct osd_scanout upload_osd(struct vo *vo, struct framebuffer *video,
++                                     struct sub_bitmap_list *osd)
++{
++    struct priv *p = vo->priv;
++    if (p->uploaded_osd.layout.count && p->upload_id == osd->change_id) {
++        if (osd_rejected(p, video, &p->uploaded_osd.layout))
++            return (struct osd_scanout){0};
++        return p->uploaded_osd;
++    }
++
++    struct osd_compositor *c = &p->osd_rendered;
++    if (!c->cache)
++        c->cache = mp_draw_sub_alloc(p, vo->global);
++    if (!compose_osd(c, osd) || !c->num_rects)
++        return (struct osd_scanout){0};
++    struct osd_scanout next = {.layout = osd_bounds(c, vo->drm->osd_planes[1] != NULL)};
++    if (osd_rejected(p, video, &next.layout))
++        return (struct osd_scanout){0};
++
++    struct osd_buffer *buffers[DRM_OSD_PLANES];
++    for (int n = 0; n < next.layout.count; n++) {
++        buffers[n] = prepare_osd_buffer(vo, n, next.layout.rects[n]);
++        if (!buffers[n]) {
++            reject_osd(p, video, &next.layout);
++            return (struct osd_scanout){0};
++        }
++    }
++    for (int n = 0; n < next.layout.count; n++) {
++        struct mp_rect rect = next.layout.rects[n];
++        struct osd_buffer *buffer = buffers[n];
++        write_osd_buffer(c, buffer, rect);
++        next.fbs[n] = buffer->fb;
++        MP_TRACE(vo, "Uploaded OSD FB %" PRIu32 " (%dx%d at %d,%d), %d active regions\n",
++                 buffer->fb->id, mp_rect_w(rect), mp_rect_h(rect), rect.x0, rect.y0,
++                 buffer->num_rects);
++    }
++    p->upload_id = osd->change_id;
++    p->uploaded_osd = next;
++    return next;
++}
++
++static bool band_is_ass(const struct sub_bitmap_list *osd, struct mp_rect band)
++{
++    // Keep BGRA artwork at full precision, including the text composited
++    // over it. Only bands made entirely of ASS masks use packed color.
++    for (int n = 0; n < osd->num_items; n++) {
++        const struct sub_bitmaps *item = osd->items[n];
++        if (item->format == SUBBITMAP_LIBASS)
++            continue;
++        for (int i = 0; i < item->num_parts; i++) {
++            const struct sub_bitmap *b = &item->parts[i];
++            struct mp_rect r = {b->x, b->y, b->x + b->dw, b->y + b->dh};
++            if (mp_rect_intersection(&r, &band))
++                return false;
++        }
++    }
++    return true;
++}
++
++static void damage_async_osd_buffers(struct osd_worker *q, const struct mp_rect *mod,
++                                     int count)
++{
++    for (int band = 0; band < DRM_OSD_PLANES; band++) {
++        for (int n = 0; n < q->num_slots; n++) {
++            struct async_osd_buffer *b = &q->buffers[band][n];
++            for (int i = 0; i < count; i++) {
++                struct mp_rect r = mod[i];
++                if (!mp_rect_intersection(&r, &b->bounds))
++                    continue;
++                if (mp_rect_w(b->damage))
++                    mp_rect_union(&b->damage, &r);
++                else
++                    b->damage = r;
++            }
++        }
++    }
++}
++
++static bool async_osd_buffer_live(struct osd_worker *q, int band, struct framebuffer *fb)
++{
++    for (int n = 0; n < q->num_slots; n++) {
++        struct osd_slot *slot = &q->slots[n];
++        // Only the mailbox may gain its first reference while we build. For
++        // all other slots, a queued flip, the latest UI or a screenshot
++        // lease keeps its ref until its last reader is finished.
++        if ((slot == q->ready || atomic_load_explicit(&slot->refs, memory_order_acquire)) &&
++            slot->scanout.layout.count > band && slot->scanout.fbs[band] == fb)
++            return true;
++    }
++    return false;
++}
++
++static struct framebuffer *prepare_async_osd_band(struct osd_worker *q, struct osd_job job,
++                                                   int band, struct mp_rect rect,
++                                                   uint32_t format)
++{
++    struct async_osd_buffer *partial = NULL, *fit = NULL, *spare = NULL;
++    int64_t least_damage = INT64_MAX;
++    for (int n = 0; n < q->num_slots; n++) {
++        struct async_osd_buffer *b = &q->buffers[band][n];
++        struct framebuffer *fb = b->buffer.fb;
++        bool same_crop = fb && b->buffer.format == format &&
++                         mp_rect_equals(&b->bounds, &rect);
++        // An unchanged band can be shared by any number of results without
++        // touching the framebuffer, including buffers pinned for captures.
++        if (same_crop && !mp_rect_w(b->damage))
++            return fb;
++        if (fb && async_osd_buffer_live(q, band, fb))
++            continue;
++
++        if (same_crop && osd_area(b->damage) < least_damage) {
++            partial = b;
++            least_damage = osd_area(b->damage);
++        }
++        if (!fit && fb && b->buffer.format == format &&
++            fb->width >= mp_rect_w(rect) && fb->height >= mp_rect_h(rect))
++            fit = b;
++        if (!spare || (!spare->buffer.fb && fb))
++            spare = b;
++    }
++
++    struct osd_compositor *c = &q->compositor;
++    struct async_osd_buffer *b = partial ? partial : fit ? fit : spare;
++    mp_assert(b);
++    if (partial) {
++        struct mp_rect r = b->damage;
++        r.x0 -= rect.x0;
++        r.x1 -= rect.x0;
++        r.y0 -= rect.y0;
++        r.y1 -= rect.y0;
++        copy_osd_rect(c, &b->buffer, r, rect);
++        b->buffer.num_rects = osd_local_rects(c, rect, b->buffer.rects);
++    } else {
++        if (!allocate_osd_buffer(q->vo, q->fb_ctx, job.res, &b->buffer, rect, format)) {
++            b->bounds = b->damage = (struct mp_rect){0};
++            return NULL;
++        }
++        write_osd_buffer(c, &b->buffer, rect);
++    }
++    b->bounds = rect;
++    b->damage = (struct mp_rect){0};
++    struct framebuffer *fb = b->buffer.fb;
++    MP_TRACE(q->vo, "Prepared OSD FB %" PRIu32 " (%s %dx%d at %d,%d), %d active regions%s\n",
++             fb->id, format == DRM_FORMAT_ARGB4444 ? "AR12" : "AR24",
++             mp_rect_w(rect), mp_rect_h(rect), rect.x0, rect.y0, b->buffer.num_rects,
++             partial ? ", partial update" : "");
++    return fb;
++}
++
++static struct osd_slot *build_async_osd(struct osd_worker *q, struct osd_job job)
++{
++    struct vo *vo = q->vo;
++    struct sub_bitmap_list *osd = osd_render(vo->osd, job.res, MP_NOPTS_VALUE,
++                                             OSD_DRAW_OSD_ONLY, mp_draw_sub_formats);
++    int64_t change_id = osd->change_id;
++    if (q->ready && q->ready->epoch == job.epoch && q->ready->change_id == change_id) {
++        talloc_free(osd);
++        return NULL;
++    }
++
++    struct osd_slot *slot = NULL;
++    for (int n = 0; n < q->num_slots; n++) {
++        struct osd_slot *candidate = &q->slots[n];
++        if (candidate != q->ready &&
++            atomic_load_explicit(&candidate->refs, memory_order_acquire) == 0)
++        {
++            slot = candidate;
++            break;
++        }
++    }
++    // The mailbox and VO queue can't hold every slot at once.
++    mp_assert(slot);
++
++    slot->epoch = job.epoch;
++    slot->change_id = change_id;
++    slot->scanout = (struct osd_scanout){0};
++    slot->failed = false;
++    if (!osd->num_items) {
++        talloc_free(osd);
++        return slot;
++    }
++
++    struct osd_compositor *c = &q->compositor;
++    if (!c->cache)
++        c->cache = mp_draw_sub_alloc(q, vo->global);
++    struct mp_rect mod[OSD_RECTS];
++    int num_active, num_modified;
++    c->image = mp_draw_sub_overlay_delta(c->cache, q->previous, osd, c->rects,
++                                        MP_ARRAY_SIZE(c->rects), &num_active, mod,
++                                        MP_ARRAY_SIZE(mod), &num_modified);
++    if (!c->image) {
++        talloc_free(osd);
++        slot->failed = true;
++        return slot;
++    }
++
++    talloc_free(q->previous);
++    q->previous = talloc_steal(q, osd);
++    align_osd_rects(c, num_active);
++    damage_async_osd_buffers(q, mod, num_modified);
++    if (!c->num_rects)
++        return slot;
++
++    struct osd_scanout next = {.layout = osd_bounds(c, job.split)};
++    for (int n = 0; n < next.layout.count; n++) {
++        struct mp_rect rect = next.layout.rects[n];
++        unsigned int bit = 1U << n;
++        if ((job.ar12_mask & ~q->ar12_failed & bit) && band_is_ass(osd, rect)) {
++            next.fbs[n] = prepare_async_osd_band(q, job, n, rect, DRM_FORMAT_ARGB4444);
++            if (next.fbs[n])
++                next.ar12_mask |= bit;
++            else
++                q->ar12_failed |= bit;
++        }
++        if (!next.fbs[n]) {
++            next.fbs[n] = prepare_async_osd_band(q, job, n, rect, DRM_FORMAT_ARGB8888);
++            if (!next.fbs[n]) {
++                slot->failed = true;
++                return slot;
++            }
+         }
++    }
++    slot->scanout = next;
++    return slot;
++}
+ 
+-        memcpy_pic(buf->map, p->cur_frame->planes[0],
+-                   p->cur_frame->w * BYTES_PER_PIXEL, p->cur_frame->h,
+-                   buf->stride,
+-                   p->cur_frame->stride[0]);
++static MP_THREAD_VOID osd_worker_thread(void *ptr)
++{
++    struct osd_worker *q = ptr;
++    mp_thread_set_name("vo/drm-osd");
++    mp_mutex_lock(&q->lock);
++    while (!q->stop) {
++        if (!q->pending) {
++            mp_cond_wait(&q->wakeup, &q->lock);
++            continue;
++        }
++        struct osd_job job = q->job;
++        q->pending = false;
++        mp_mutex_unlock(&q->lock);
++
++        if (job.startup)
++            MP_VERBOSE(q->vo, "DRM startup OSD worker preparing generation=%" PRIu64 "\n",
++                       job.generation);
++        struct osd_slot *slot = build_async_osd(q, job);
++
++        mp_mutex_lock(&q->lock);
++        // Retain the last completed result while the next job renders.
++        // If a newer request arrived during this job, don't flash the old UI.
++        if (!q->pending) {
++            if (slot)
++                q->ready = slot;
++            q->ready_generation = job.generation;
++            if (q->startup_waiting)
++                mp_cond_signal(&q->wakeup);
++        }
+     }
++    mp_mutex_unlock(&q->lock);
++    MP_THREAD_RETURN();
++}
+ 
+-    if (mpi != p->last_input) {
+-        talloc_free(p->last_input);
+-        p->last_input = mpi;
++static struct osd_worker *create_osd_worker(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct osd_worker *q = talloc_zero(p, struct osd_worker);
++    q->vo = vo;
++    q->num_slots = MP_ARRAY_SIZE(q->slots) - !p->scanout.shared;
++    // The worker allocates beneath its own node. Release its GEM objects
++    // with the other buffers after restoring the CRTC and before closing DRM.
++    q->fb_ctx = talloc_new(vo->drm->fb_ctx);
++    for (int n = 0; n < q->num_slots; n++)
++        atomic_init(&q->slots[n].refs, 0);
++    mp_mutex_init(&q->lock);
++    mp_cond_init(&q->wakeup);
++    if (!mp_thread_create(&q->thread, osd_worker_thread, q)) {
++        MP_VERBOSE(vo, "DRM asynchronous OSD worker enabled\n");
++        return q;
+     }
++
++    MP_VERBOSE(vo, "Cannot start DRM OSD worker; drawing OSD inline\n");
++    mp_cond_destroy(&q->wakeup);
++    mp_mutex_destroy(&q->lock);
++    talloc_free(q->fb_ctx);
++    talloc_free(q);
++    return NULL;
++}
++
++static void stop_osd_worker(struct osd_worker *q)
++{
++    if (!q)
++        return;
++
++    mp_mutex_lock(&q->lock);
++    q->stop = true;
++    mp_cond_signal(&q->wakeup);
++    mp_mutex_unlock(&q->lock);
++    mp_thread_join(q->thread);
++    mp_cond_destroy(&q->wakeup);
++    mp_mutex_destroy(&q->lock);
+ }
+ 
++static struct osd_slot *ready_osd(struct osd_worker *q, uint64_t epoch,
++                                  uint64_t generation)
++{
++    struct osd_slot *slot = q->ready;
++    return slot && slot->epoch == epoch && q->ready_generation == generation
++        ? slot : NULL;
++}
++
++static bool startup_osd_current(struct vo *vo, uint64_t frame, uint64_t generation)
++{
++    uint64_t current;
++    return vo_is_paused_frame(vo, frame) &&
++           osd_get_ui_generation(vo->osd, &current) && current == generation;
++}
++
++static bool lock_osd_mailbox(struct osd_worker *q, uint64_t frame,
++                             uint64_t generation, int64_t deadline)
++{
++    while (mp_mutex_trylock(&q->lock)) {
++        if (!deadline)
++            return false;
++        int64_t left = deadline - mp_time_ns();
++        if (left <= 0 || !startup_osd_current(q->vo, frame, generation))
++            return false;
++        mp_sleep_ns(MPMIN(left, MP_TIME_US_TO_NS(250)));
++    }
++    return true;
++}
++
+-static void enqueue_frame(struct vo *vo, struct framebuffer *fb)
++static bool prepare_async_osd(struct vo *vo, struct vo_frame *frame,
++                              struct drm_frame *next, bool first_video)
+ {
+     struct priv *p = vo->priv;
++    struct osd_worker *q = p->osd_worker;
++    uint64_t generation;
++    bool redraw = frame->still || frame->redraw;
++    if (!q || p->osd_async_failed || !async_osd_layout(p) ||
++        (redraw && p->startup_osd_frame != frame->frame_id) ||
++        !frame->current || !prefetch_layout(p, frame->current) ||
++        !osd_get_ui_generation(vo->osd, &generation) ||
++        (redraw && (p->osd_requested_generation != generation ||
++                    !vo_is_paused_frame(vo, frame->frame_id))))
++    {
++        leave_async_osd(p);
++        return false;
++    }
++
++    refresh_osd_planes(vo);
++    if (!vo->drm->osd_planes[0]) {
++        leave_async_osd(p);
++        return false;
++    }
++    if (p->startup_osd_frame && p->osd_requested_generation != generation)
++        leave_async_osd(p);
++    p->osd_async_live = true;
++
++    // Only the first real paused frame may wait, and only for one refresh.
++    // Running frames and paused redraws keep the nonblocking mailbox path.
++    int64_t deadline = first_video && !redraw &&
++                       vo_is_paused_frame(vo, frame->frame_id)
++        ? mp_time_ns() + p->prefetch_interval : 0;
++    if ((!p->osd_latest || p->osd_accepted_generation != generation) &&
++        lock_osd_mailbox(q, frame->frame_id, generation, deadline))
++    {
++        if (!p->osd_requested || p->osd_requested_generation != generation) {
++            q->job = (struct osd_job){
++                .res = p->display_osd,
++                .epoch = p->osd_epoch,
++                .generation = generation,
++                .ar12_mask = p->prefetch_interval >= MP_TIME_S_TO_NS(1.0 / 61) &&
++                             p->prefetch_interval <= MP_TIME_S_TO_NS(1.0 / 59)
++                    ? p->osd_ar12_mask : 0,
++                .split = vo->drm->osd_planes[1] != NULL,
++                .startup = deadline != 0,
++            };
++            p->osd_requested_generation = generation;
++            p->osd_requested = true;
++            q->pending = true;
++            mp_cond_signal(&q->wakeup);
++        }
++        struct osd_slot *slot = ready_osd(q, p->osd_epoch, generation);
++        const char *startup_result = NULL;
++        if (deadline) {
++            p->startup_osd_frame = frame->frame_id;
++            q->startup_waiting = true;
++            while (!slot && !q->stop &&
++                   startup_osd_current(vo, frame->frame_id, generation))
++            {
++                int64_t now = mp_time_ns();
++                if (now >= deadline)
++                    break;
++                mp_cond_timedwait_until(&q->wakeup, &q->lock,
++                                        MPMIN(deadline, now + MP_TIME_MS_TO_NS(1)));
++                slot = ready_osd(q, p->osd_epoch, generation);
++            }
++            q->startup_waiting = false;
++            bool cancelled = q->stop || !startup_osd_current(vo, frame->frame_id, generation);
++            if (cancelled) {
++                p->startup_osd_frame = 0;
++                slot = NULL;
++            }
++            startup_result = cancelled ? "cancelled" : !slot ? "timed out" :
++                slot->failed ? "failed" : slot->scanout.layout.count ? "ready" : "empty";
++        }
++        if (slot) {
++            if (slot != p->osd_latest) {
++                unref_osd_slot(&p->osd_latest);
++                p->osd_latest = ref_osd_slot(slot);
++            }
++            p->osd_accepted_generation = generation;
++        }
++        mp_mutex_unlock(&q->lock);
++        if (startup_result)
++            MP_VERBOSE(vo, "DRM startup OSD %s generation=%" PRIu64 "\n",
++                       startup_result, generation);
++    }
++
++    struct osd_slot *latest = p->osd_latest;
++    if (latest) {
++        if (latest->failed) {
++            p->osd_async_failed = true;
++            leave_async_osd(p);
++            return false;
++        }
++        if (latest->scanout.layout.count) {
++            if (osd_rejected(p, next->video, &latest->scanout.layout))
++                return false;
++            if (redraw)
++                MP_VERBOSE(vo, "DRM startup OSD reused on paused redraw\n");
++            next->overlay = latest->scanout;
++            next->osd_slot = ref_osd_slot(latest);
++        }
++    }
++    return true;
++}
+ 
+-    struct drm_frame *new_frame = talloc(p, struct drm_frame);
+-    new_frame->fb = fb;
+-    MP_TARRAY_APPEND(p, p->fb_queue, p->fb_queue_len, new_frame);
++static struct sub_bitmap_list *render_osd(struct vo *vo, struct mp_osd_res res,
++                                          struct mp_image *input)
++{
++    return osd_render(vo->osd, res, input ? input->pts : 0, 0, mp_draw_sub_formats);
+ }
+ 
+-static void dequeue_frame(struct vo *vo)
++static struct sub_bitmap_list *prepare_osd(struct vo *vo, struct mp_image *input,
++                                           struct drm_frame *next)
+ {
+     struct priv *p = vo->priv;
++    refresh_osd_planes(vo);
++    if (!vo->drm->osd_planes[0])
++        return render_osd(vo, p->osd, input);
++
++    if (p->native_osd_id) {
++        // Avoid alternating ASS sizes on a scaled video surface after a
++        // rejected layout. Try again when the native OSD actually changes.
++        struct sub_bitmap_list *native = render_osd(vo, p->osd, input);
++        if (!native->num_items)
++            p->native_osd_id = 0;
++        if (!native->num_items || native->change_id == p->native_osd_id)
++            return native;
++        talloc_free(native);
++        p->native_osd_id = 0;
++    }
+ 
+-    talloc_free(p->fb_queue[0]);
+-    MP_TARRAY_REMOVE_AT(p->fb_queue, p->fb_queue_len, 0);
++    struct sub_bitmap_list *osd = render_osd(vo, p->display_osd, input);
++    if (!osd->num_items)
++        return osd;
++    next->overlay = upload_osd(vo, next->video, osd);
++    if (!next->overlay.layout.count && (osd->w != p->osd.w || osd->h != p->osd.h)) {
++        talloc_free(osd);
++        osd = render_osd(vo, p->osd, input);
++        p->native_osd_id = osd->num_items ? osd->change_id : 0;
++    }
++    return osd;
+ }
+ 
+-static void swapchain_step(struct vo *vo)
++static bool draw_image(struct vo *vo, const struct video_layout *layout,
++                       struct mp_image *mpi, struct framebuffer *buf,
++                       bool prefetched, struct sub_bitmap_list *osd)
+ {
+     struct priv *p = vo->priv;
++    struct mp_image mapped = framebuffer_image(&layout->target, buf);
++    struct mp_image src;
++    if (mpi) {
++        src = *mpi;
++        mp_image_crop_rc(&src, layout->src);
++    }
++
++    const bool yu12 = p->drm_format == DRM_FORMAT_YUV420;
++    enum render_mode mode = mpi ? get_render_mode(&src.params, &layout->target)
++                                : RENDER_COPY;
++    bool sparse_osd = yu12 && mapped.params.repr.sys == PL_COLOR_SYSTEM_BT_709 &&
++        mapped.params.repr.levels == PL_COLOR_LEVELS_LIMITED;
++    struct mp_image *out = &mapped;
++    // The scaler and general OSD renderer cannot work write-only.
++    if (!yu12 || mode != RENDER_COPY || (osd && osd->num_items && !sparse_osd)) {
++        if (!p->cur_frame || p->cur_frame->w != mapped.w ||
++            p->cur_frame->h != mapped.h) {
++            talloc_free(p->cur_frame);
++            p->cur_frame = mp_image_alloc(p->imgfmt, mapped.w, mapped.h);
++        }
++        if (!p->cur_frame)
++            goto fail;
++        out = p->cur_frame;
++        mp_image_set_params(out, &mapped.params);
++    }
+ 
+-    if (p->fb_queue_len > 0) {
+-        dequeue_frame(vo);
++    if (mpi) {
++        struct mp_image dst = *out;
++        mp_image_crop_rc(&dst, layout->dst);
++        if (mode == RENDER_COPY) {
++            if (!prefetched || out != &mapped)
++                mp_image_copy(&dst, &src);
++        } else if (mode == RENDER_601_TO_709) {
++            convert_601_to_709(&dst, &src);
++        } else if (mp_sws_scale(p->sws, &dst, &src) < 0) {
++            MP_ERR(vo, "Failed to scale DRM frame\n");
++            goto fail;
++        }
++        mp_image_clear_rc_inv(out, layout->dst);
++    } else {
++        mp_image_clear(out, 0, 0, out->w, out->h);
++    }
++    if (!yu12) {
++        osd_draw_on_image(vo->osd, layout->osd, mpi ? mpi->pts : 0, 0, out);
++    } else if (osd && osd->num_items) {
++        struct osd_compositor *c = &p->osd_rendered;
++        if (!c->cache)
++            c->cache = mp_draw_sub_alloc(p, vo->global);
++        bool ok;
++        if (sparse_osd) {
++            struct mp_image *base = mpi ? &src : NULL;
++            struct mp_rect video = layout->dst;
++            if (out != &mapped) {
++                // Blend the converted frame and its borders in place while
++                // they're still cached, before the single copy to GEM.
++                base = out;
++                video = (struct mp_rect){0, 0, out->w, out->h};
++            }
++            ok = draw_yu12_osd(c, out, base, video, osd);
++        } else {
++            // The general renderer can replace the overlay owned by this cache.
++            c->image = NULL;
++            ok = mp_draw_sub_bitmaps(c->cache, out, osd);
++        }
++        if (!ok)
++            MP_WARN(vo, "Failed rendering OSD\n");
+     }
++    if (out != &mapped)
++        mp_image_copy(&mapped, out);
++    return true;
++
++fail:
++    return false;
++}
++
++static void free_fallback(struct drm_frame *frame)
++{
++    mp_image_unrefp(&frame->soft_input);
++    TA_FREEP(&frame->soft_osd);
++}
++
++static void remove_queued_frame(struct priv *p, unsigned int idx)
++{
++    struct framebuffer *video = p->fb_queue[idx].video;
++    unref_osd_slot(&p->fb_queue[idx].osd_slot);
++    MP_TARRAY_REMOVE_AT(p->fb_queue, p->fb_queue_len, idx);
++    retire_scanout_video(p, video);
+ }
+ 
+ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+@@ -285,34 +2195,213 @@
+     struct vo_drm_state *drm = vo->drm;
+     struct priv *p = vo->priv;
+ 
+-    if (!drm->active)
+-        goto done;
++    if (p->scanout.video)
++        reap_scanout(&p->scanout);
++    if (!drm->active || p->fb_queue_len >= MP_ARRAY_SIZE(p->fb_queue))
++        return VO_TRUE;
+ 
+-    // we redraw the entire image when OSD needs to be redrawn
+-    struct framebuffer *fb =  p->bufs[p->front_buf];
+-    const bool repeat = frame->repeat && !frame->redraw;
+-    if (!repeat) {
+-        fb = get_new_fb(vo);
+-        draw_image(vo, mp_image_new_ref(frame->current), fb);
++    struct drm_frame next = {0};
++    if (frame->repeat && !frame->redraw) {
++        struct drm_frame *prev = &p->fb_queue[p->fb_queue_len - 1];
++        next.video = prev->video;
++        next.overlay = prev->overlay;
++        next.osd_slot = ref_osd_slot(prev->osd_slot);
++    } else {
++        bool lookahead = can_prefetch(p, frame);
++        int idx = take_prefetched(p->copy, frame->frame_id, lookahead);
++        bool prefetched = idx >= 0;
++        if (!prefetched)
++            idx = prepare_framebuffer(vo, p->osd.w, p->osd.h, -1);
++        if (idx < 0)
++            return VO_TRUE;
++        next.video = p->bufs[idx];
++        struct video_layout layout = {p->src, p->dst, p->osd, p->target_params};
++        struct sub_bitmap_list *osd = NULL;
++        bool first_video = frame->current && !p->drew_video;
++        p->drew_video |= frame->current != NULL;
++        if (p->drm_format == DRM_FORMAT_YUV420 &&
++            !prepare_async_osd(vo, frame, &next, first_video))
++            osd = prepare_osd(vo, frame->current, &next);
++        if (!draw_image(vo, &layout, frame->current, next.video, prefetched,
++                        next.overlay.layout.count ? NULL : osd))
++        {
++            unref_osd_slot(&next.osd_slot);
++            talloc_free(osd);
++            return VO_TRUE;
++        }
++        if (lookahead)
++            queue_prefetch(vo, frame, idx);
++        if (next.overlay.layout.count) {
++            // A paused startup will not fill a deeper swapchain.
++            if (next.osd_slot && p->startup_osd_frame == frame->frame_id &&
++                startup_osd_current(vo, frame->frame_id, p->osd_requested_generation))
++                drm->redraw = true;
++            next.soft_layout = layout;
++            next.soft_osd = osd;
++            // Transfer the reference already created for this VO snapshot.
++            next.soft_input = frame->current;
++            frame->current = frame->frames[0] = NULL;
++        } else {
++            talloc_free(osd);
++        }
++        p->front_buf = idx;
+     }
+ 
+-    enqueue_frame(vo, fb);
+-
+-done:
++    p->fb_queue[p->fb_queue_len++] = next;
+     return VO_TRUE;
+ }
+ 
+-static void queue_flip(struct vo *vo, struct drm_frame *frame)
++static bool release_decoder_frames(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (p->drm_format != DRM_FORMAT_YUV420)
++        return false;
++
++    flush_copy_queue(p->copy);
++    // Keep the displayed frame and any flip already in flight. Both use
++    // DRM-owned buffers and no longer have software fallback references.
++    unsigned int keep = p->fb_queue[0].video != vo->drm->fb ||
++                        vo->drm->waiting_for_flip ? 2 : 1;
++    while (p->fb_queue_len > keep) {
++        unsigned int idx = p->fb_queue_len - 1;
++        free_fallback(&p->fb_queue[idx]);
++        remove_queued_frame(p, idx);
++    }
++    return true;
++}
++
++static bool matches_active_osd(struct vo *vo, const struct drm_frame *frame)
++{
++    struct vo_drm_state *drm = vo->drm;
++    struct priv *p = vo->priv;
++    const struct osd_scanout *next = &frame->overlay;
++    const struct osd_scanout *active = &p->submitted_osd;
++    int count = next->layout.count;
++    if (!count || drm->osd_plane_mask != (1U << count) - 1 ||
++        active->layout.count != count || active->ar12_mask != next->ar12_mask ||
++        !framebuffer_matches(frame->video, drm->width, drm->height))
++        return false;
++
++    for (int n = 0; n < count; n++) {
++        if (!mp_rect_equals(&active->layout.rects[n], &next->layout.rects[n]))
++            return false;
++    }
++    return true;
++}
++
++static bool queue_flip(struct vo *vo, struct drm_frame *frame)
+ {
+     struct vo_drm_state *drm = vo->drm;
++    struct priv *p = vo->priv;
++    struct framebuffer *fb = frame->video;
++    int ret;
+ 
+-    drm->fb = frame->fb;
++    if (p->flip_request) {
++        const uint32_t flags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
++        refresh_osd_planes(vo);
++        struct osd_layout *bounds = &frame->overlay.layout;
++        // Only fresh draws own fallback inputs. Repeats may reference the
++        // currently displayed or leased primary, which must not be repainted.
++        bool redrawable = frame->soft_osd || frame->soft_input;
++        bool rejected = redrawable && osd_rejected(p, fb, bounds);
++        bool deferred = redrawable && bounds->count &&
++                        p->osd_enospc_retry > OSD_RETRY_READY;
++        unsigned int ar12 = frame->overlay.ar12_mask;
++        bool disabled_ar12 = ar12 & ~p->osd_ar12_mask;
++        ret = rejected || deferred ? -ENOSPC : disabled_ar12 ? -EINVAL
++            : atomic_flip(vo, fb, &frame->overlay, flags);
++        bool active_layout = ret == -ENOSPC && !rejected && !deferred &&
++                             matches_active_osd(vo, frame);
++        if (active_layout) {
++            // The previous flip demonstrated this layout fits. Give the
++            // kernel's atomic cleanup a chance to release its LBM references.
++            // Even after a late wakeup, one commit is much cheaper than
++            // repainting the entire video in software on the VO thread.
++            mp_sleep_ns(MP_TIME_US_TO_NS(500));
++            ret = atomic_flip(vo, fb, &frame->overlay, flags);
++            if (!ret)
++                MP_VERBOSE(vo, "DRM OSD flip recovered after ENOSPC retry\n");
++        }
++        if (ret && bounds->count && redrawable) {
++            // The real atomic commit validates the combined plane load, not
++            // just the AR24 format. This video buffer is still ours to redraw.
++            bool rejected_format = ar12 && (ret == -EINVAL || ret == -ERANGE);
++            if (rejected_format) {
++                // Retry future asynchronous uploads as AR24 rather than
++                // blacklisting a layout just because its format was rejected.
++                if (!disabled_ar12) {
++                    MP_VERBOSE(vo, "DRM rejected AR12 OSD; switching to AR24\n");
++                    p->osd_ar12_mask &= ~ar12;
++                    p->osd_enospc_retry = 0;
++                    leave_async_osd(p);
++                }
++            } else if (!rejected && !deferred) {
++                if (ret == -ENOSPC && !p->osd_enospc_retry) {
++                    // Let the old states retire before the next normal OSD
++                    // flip. A known layout needs only one plane-free flip.
++                    int recovery_flips = active_layout ? 1 : 2;
++                    MP_VERBOSE(vo, "DRM OSD resources busy; retrying after %d plane-free flip(s)\n",
++                               recovery_flips);
++                    p->osd_enospc_retry = OSD_RETRY_READY + recovery_flips;
++                } else {
++                    MP_VERBOSE(vo, "DRM rejected %d OSD plane(s) on %dx%d YU12: %s\n",
++                               bounds->count, fb->width, fb->height, mp_strerror(-ret));
++                    if (ret == -ENOSPC || ret == -EINVAL || ret == -ERANGE || ret == -ENOMEM) {
++                        reject_osd(p, fb, bounds);
++                        p->osd_enospc_retry = 0;
++                    }
++                }
++            }
++            struct sub_bitmap_list *osd = frame->soft_osd;
++            const struct video_layout *layout = &frame->soft_layout;
++            if (!osd || osd->w != layout->osd.w || osd->h != layout->osd.h) {
++                talloc_free(osd);
++                osd = frame->soft_osd = render_osd(vo, layout->osd, frame->soft_input);
++                if (osd_rejected(p, fb, bounds))
++                    p->native_osd_id = osd->num_items ? osd->change_id : 0;
++            }
++            if (draw_image(vo, layout, frame->soft_input, fb, true, osd)) {
++                // Repeated snapshots of this video buffer must not add the
++                // hardware plane on top of the newly software-blended video.
++                for (unsigned int n = 1; n < p->fb_queue_len; n++) {
++                    if (p->fb_queue[n].video == fb) {
++                        p->fb_queue[n].overlay = (struct osd_scanout){0};
++                        unref_osd_slot(&p->fb_queue[n].osd_slot);
++                    }
++                }
++                ret = atomic_flip(vo, fb, NULL, flags);
++            }
++        }
++        if (!ret) {
++            if (bounds->count && p->osd_enospc_retry == OSD_RETRY_READY)
++                p->osd_enospc_retry = 0;
++            for (int n = 0; n < bounds->count; n++) {
++                if (!(drm->osd_plane_mask & (1U << n))) {
++                    struct mp_rect r = bounds->rects[n];
++                    MP_VERBOSE(vo, "Enabled VC4 OSD plane %u (%dx%d at %d,%d)\n",
++                               drm->osd_planes[n]->id, mp_rect_w(r), mp_rect_h(r), r.x0, r.y0);
++                }
++            }
++            drm->osd_plane_mask = (1U << bounds->count) - 1;
++            p->submitted_osd = frame->overlay;
++        } else if (bounds->count) {
++            vo->want_redraw = true;
++        }
++        free_fallback(frame);
++    } else {
++        ret = drmModePageFlip(drm->fd, drm->crtc_id, fb->id,
++                              DRM_MODE_PAGE_FLIP_EVENT, drm);
++    }
+ 
+-    int ret = drmModePageFlip(drm->fd, drm->crtc_id,
+-                              drm->fb->id, DRM_MODE_PAGE_FLIP_EVENT, drm);
+-    if (ret)
+-        MP_WARN(vo, "Failed to queue page flip: %s\n", mp_strerror(errno));
+-    drm->waiting_for_flip = !ret;
++    if (ret) {
++        MP_WARN(vo, "Failed to queue page flip: %s\n", mp_strerror(-ret));
++        return false;
++    }
++    drm->fb = fb;
++    drm->width = fb->width;
++    drm->height = fb->height;
++    drm->waiting_for_flip = true;
++    return true;
+ }
+ 
+ static void flip_page(struct vo *vo)
+@@ -325,17 +2414,18 @@
+ 
+     while (drm->redraw || p->fb_queue_len > vo->opts->swapchain_depth) {
+         if (drm->waiting_for_flip) {
+-            vo_drm_wait_on_flip(vo->drm);
+-            swapchain_step(vo);
++            vo_drm_wait_on_flip(drm);
++            if (drm->waiting_for_flip)
++                return;
++            if (!drm->osd_plane_mask && p->osd_enospc_retry > OSD_RETRY_READY)
++                p->osd_enospc_retry--;
++            remove_queued_frame(p, 0);
++            publish_scanout(vo, &p->fb_queue[0]);
+         }
+         if (p->fb_queue_len <= 1)
+             break;
+-        if (!p->fb_queue[1] || !p->fb_queue[1]->fb) {
+-            MP_ERR(vo, "Hole in swapchain?\n");
+-            swapchain_step(vo);
+-            continue;
+-        }
+-        queue_flip(vo, p->fb_queue[1]);
++        if (!queue_flip(vo, &p->fb_queue[1]))
++            remove_queued_frame(p, 1);
+     }
+     drm->redraw = false;
+ }
+@@ -350,15 +2440,21 @@
+ {
+     struct priv *p = vo->priv;
+ 
+-    vo_drm_uninit(vo);
+-
+-    while (p->fb_queue_len > 0) {
+-        swapchain_step(vo);
++    uninit_scanout(vo);
++    destroy_copy_queue(p->copy);
++    stop_osd_worker(p->osd_worker);
++    leave_async_osd(p);
++    for (unsigned int n = 0; n < p->fb_queue_len; n++) {
++        free_fallback(&p->fb_queue[n]);
++        unref_osd_slot(&p->fb_queue[n].osd_slot);
+     }
++    if (vo->drm && vo->drm->active)
++        vo_drm_wait_on_flip(vo->drm);
++    vo_drm_uninit(vo);
+ 
+-    talloc_free(p->last_input);
++    if (p->flip_request)
++        drmModeAtomicFree(p->flip_request);
+     talloc_free(p->cur_frame);
+-    talloc_free(p->cur_frame_cropped);
+ }
+ 
+ static int preinit(struct vo *vo)
+@@ -369,16 +2465,42 @@
+         goto err;
+ 
+     struct vo_drm_state *drm = vo->drm;
+-    p->buf_count = vo->opts->swapchain_depth + 1;
+-    p->bufs = talloc_zero_array(p, struct framebuffer *, p->buf_count);
++    select_format(vo);
++    p->target_params.imgfmt = p->imgfmt;
++    if (p->drm_format == DRM_FORMAT_YUV420) {
++        if ((drm->mode.mode.hdisplay | drm->mode.mode.vdisplay) & 1) {
++            MP_ERR(vo, "YU12 requires an even DRM mode width and height\n");
++            goto err;
++        }
++        get_yu12_color(vo);
++        p->flip_request = drmModeAtomicAlloc();
++        if (!p->flip_request) {
++            MP_ERR(vo, "Cannot allocate page flip request\n");
++            goto err;
++        }
++    }
+ 
+-    p->front_buf = 0;
+-    for (int i = 0; i < p->buf_count; i++) {
+-        p->bufs[i] = setup_framebuffer(vo);
++    drm->fb_ctx = talloc_new(drm);
++    p->buf_count = vo->opts->swapchain_depth + 1;
++    p->buf_limit = p->buf_count +
++                   (p->drm_format == DRM_FORMAT_YUV420 ? PREFETCH_COUNT : 0);
++    p->bufs = talloc_zero_array(p, struct framebuffer *, p->buf_limit);
++
++    int w = drm->mode.mode.hdisplay, h = drm->mode.mode.vdisplay;
++    int initial_count = p->drm_format == DRM_FORMAT_YUV420 ? 1 : p->buf_count;
++    for (int i = 0; i < initial_count; i++) {
++        p->bufs[i] = setup_framebuffer(vo, drm->fb_ctx, w, h, p->drm_format);
+         if (!p->bufs[i])
+             goto err;
+     }
+     drm->fb = p->bufs[0];
++    struct mp_image initial = framebuffer_image(&p->target_params, drm->fb);
++    if (p->drm_format == DRM_FORMAT_YUV420)
++        mp_image_clear(&initial, 0, 0, w, h);
++    else
++        memset(drm->fb->map, 0, drm->fb->size);
++    // The queue head is scanned out (or retained until the next flip completes).
++    p->fb_queue[p->fb_queue_len++].video = drm->fb;
+ 
+     vo->drm->width = vo->drm->fb->width;
+     vo->drm->height = vo->drm->fb->height;
+@@ -389,10 +2511,21 @@
+         goto err;
+     }
+ 
++    if (p->drm_format == DRM_FORMAT_YUV420) {
++        drmVersionPtr version = drmGetVersion(drm->fd);
++        if (version) {
++            if (strcmp(version->name, "vc4") == 0)
++                select_osd_planes(vo);
++            drmFreeVersion(version);
++        }
++    }
++
+     vo_drm_set_monitor_par(vo);
+     p->sws = mp_sws_alloc(vo);
+     p->sws->log = vo->log;
++    p->sws->use_dst_csp = p->drm_format == DRM_FORMAT_YUV420;
+     mp_sws_enable_cmdline_opts(p->sws, vo->global);
++    init_scanout(vo);
+     return 0;
+ 
+ err:
+@@ -408,10 +2541,26 @@
+ 
+ static int control(struct vo *vo, uint32_t request, void *arg)
+ {
++    struct priv *p = vo->priv;
+     switch (request) {
++    case VOCTRL_RESET:
++        revoke_scanout(vo->drm);
++        // fall through
++    case VOCTRL_PAUSE:
++        // The core can send these notifications after the first paused draw.
++        // Preserve that exact frame's worker job, but not one from a seek.
++        if (!p->startup_osd_frame ||
++            !startup_osd_current(vo, p->startup_osd_frame,
++                                 p->osd_requested_generation))
++            leave_async_osd(p);
++        flush_copy_queue(p->copy);
++        break;
++    case VOCTRL_RESUME:
++        p->startup_osd_frame = 0;
++        break;
+     case VOCTRL_SET_PANSCAN:
+-        if (vo->config_ok)
+-            reconfig(vo, vo->params);
++        if (vo->config_ok && reconfig(vo, vo->params) >= 0)
++            prepare_scanout(vo);
+         return VO_TRUE;
+     }
+ 
+@@ -426,10 +2575,11 @@
+     .description = "Direct Rendering Manager (software scaling)",
+     .preinit = preinit,
+     .query_format = query_format,
+-    .reconfig = reconfig,
++    .reconfig2 = reconfig2,
+     .control = control,
+     .draw_frame = draw_frame,
+     .flip_page = flip_page,
++    .release_decoder_frames = release_decoder_frames,
+     .get_vsync = get_vsync,
+     .uninit = uninit,
+     .wait_events = vo_drm_wait_events,
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -437,6 +437,11 @@
+     void (*wait_events)(struct vo *vo, int64_t until_time_ns);
+ 
++    // Drop queued decoder references without changing the displayed frame.
++    // Return true for a software VO which can redraw from a copy of the
++    // latest input instead of retaining the decoder's buffers.
++    bool (*release_decoder_frames)(struct vo *vo);
++
+     /*
+      * Closes driver. Should restore the original state of the system.
+      */
+     void (*uninit)(struct vo *vo);
+@@ -540,8 +545,10 @@
+ void vo_redraw(struct vo *vo);
+ bool vo_want_redraw(struct vo *vo);
+ void vo_seek_reset(struct vo *vo);
++void vo_release_decoder_frames(struct vo *vo);
+ void vo_destroy(struct vo *vo);
+ void vo_set_paused(struct vo *vo, bool paused);
++bool vo_is_paused_frame(struct vo *vo, uint64_t frame);
+ int64_t vo_get_drop_count(struct vo *vo);
+ void vo_increment_drop_count(struct vo *vo, int64_t n);
+ int64_t vo_get_delayed_count(struct vo *vo);
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -166,3 +166,4 @@
+     struct vo_frame *current_frame; // last frame queued to the VO
++    bool current_frame_detached;
+ 
+     int64_t wakeup_pts;             // time at which to pull frame from decoder
+@@ -932,6 +933,7 @@
+         talloc_free(in->current_frame);
+         in->current_frame = in->frame_queued;
+         in->frame_queued = NULL;
++        in->current_frame_detached = false;
+     } else if (in->paused || !in->current_frame || !in->hasframe ||
+                (in->current_frame->display_synced && in->current_frame->num_vsyncs < 1) ||
+                !in->current_frame->display_synced)
+@@ -1287,5 +1289,48 @@
+ }
+ 
++// Unlike VOCTRL_PAUSE, this observes the pause state before the next draw.
++bool vo_is_paused_frame(struct vo *vo, uint64_t frame)
++{
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    bool paused = in->paused && !in->terminate && in->current_frame_id == frame;
++    mp_mutex_unlock(&in->lock);
++    return paused;
++}
++
++static void release_decoder_frames(void *ptr)
++{
++    struct vo *vo = ptr;
++    if (!vo->driver->release_decoder_frames(vo))
++        return;
++
++    struct vo_internal *in = vo->in;
++    mp_mutex_lock(&in->lock);
++    TA_FREEP(&in->frame_queued);
++    struct vo_frame *frame = in->current_frame;
++    if (frame && frame->current && !in->current_frame_detached) {
++        // V4L2 can return software-format frames backed by its capture
++        // buffers. Keep one independent image for OSD redraws, not an
++        // AVBufferRef that keeps the old decoder and pool alive.
++        struct mp_image *copy = mp_image_new_copy(frame->current);
++        MP_HANDLE_OOM(copy);
++        mp_image_unrefp(&copy->enhancement_layer);
++        for (int n = 0; n < frame->num_frames; n++)
++            mp_image_unrefp(&frame->frames[n]);
++        frame->current = frame->frames[0] = copy;
++        frame->num_frames = 1;
++        frame->num_vsyncs = 0;
++        in->current_frame_detached = true;
++    }
++    mp_mutex_unlock(&in->lock);
++}
++
++void vo_release_decoder_frames(struct vo *vo)
++{
++    if (vo->driver->release_decoder_frames)
++        mp_dispatch_run(vo->in->dispatch, release_decoder_frames, vo);
++}
++
+ // Whether at least 1 frame was queued or rendered since last seek or reconfig.
+ bool vo_has_frame(struct vo *vo)
+ {
+--- a/player/video.c
++++ b/player/video.c
+@@ -163,6 +163,7 @@
+ void uninit_video_chain(struct MPContext *mpctx)
+ {
+     if (mpctx->vo_chain) {
++        vo_release_decoder_frames(mpctx->vo_chain->vo);
+         reset_video_state(mpctx);
+         vo_chain_uninit(mpctx->vo_chain);
+         mpctx->vo_chain = NULL;
+@@ -249,6 +250,7 @@
+     struct vo_chain *vo_c = mpctx->vo_chain;
+     struct track *track = vo_c->track;
+     mp_assert(track && track->dec);
++    vo_release_decoder_frames(vo_c->vo);
+     talloc_free(track->dec->f);
+     track->dec = NULL;
+     vo_c->dec_src = NULL;
+--- a/sub/draw_bmp.c
++++ b/sub/draw_bmp.c
+@@ -322,18 +322,30 @@
+     }
+ }
+ 
+-static void render_ass(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb)
++static struct mp_rect bitmap_rect(const struct sub_bitmap *s)
++{
++    return (struct mp_rect){s->x, s->y, s->x + s->dw, s->y + s->dh};
++}
++
++static void render_ass(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb,
++                       const struct mp_rect *clip)
+ {
+     mp_assert(sb->format == SUBBITMAP_LIBASS);
+ 
+     for (int i = 0; i < sb->num_parts; i++) {
+         struct sub_bitmap *s = &sb->parts[i];
++        struct mp_rect r = bitmap_rect(s);
++        if (clip && !mp_rect_intersection(&r, clip))
++            continue;
+ 
+-        draw_ass_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, s->x, s->y),
+-                      p->rgba_overlay->stride[0], s->bitmap, s->stride,
+-                      s->w, s->h, s->libass.color);
++        uint8_t *src = s->bitmap;
++        src += (ptrdiff_t)(r.y0 - s->y) * s->stride + r.x0 - s->x;
++        draw_ass_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, r.x0, r.y0),
++                      p->rgba_overlay->stride[0], src, s->stride,
++                      mp_rect_w(r), mp_rect_h(r), s->libass.color);
+ 
+-        mark_rect(p, s->x, s->y, s->x + s->w, s->y + s->h);
++        if (!clip)
++            mark_rect(p, r.x0, r.y0, r.x1, r.y1);
+     }
+ }
+ 
+@@ -366,7 +378,7 @@
+ }
+ 
+ static bool render_rgba(struct mp_draw_sub_cache *p, struct part *part,
+-                        struct sub_bitmaps *sb)
++                        struct sub_bitmaps *sb, const struct mp_rect *clip)
+ {
+     mp_assert(sb->format == SUBBITMAP_BGRA);
+ 
+@@ -400,6 +412,10 @@
+         if (dw <= 0 || dh <= 0)
+             continue;
+ 
++        struct mp_rect out = {x0, y0, x1, y1};
++        if (clip && !mp_rect_intersection(&out, clip))
++            continue;
++
+         // We clip the source instead of the scaled image, because that might
+         // avoid excessive memory usage when applying a ridiculous scale factor,
+         // even if that stretches it to up to 1 pixel due to integer rounding.
+@@ -450,25 +466,31 @@
+             s_ptr = scaled->planes[0];
+         }
+ 
+-        draw_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, x0, y0),
+-                  p->rgba_overlay->stride[0], s_ptr, s_stride, dw, dh);
++        // Scale the same source rectangle as an unclipped render, then crop
++        // the result so damage does not change the scaler's sampling grid.
++        s_ptr = (uint8_t *)s_ptr + (out.y0 - y0) * s_stride + (out.x0 - x0) * 4;
++        draw_rgba(mp_image_pixel_ptr(p->rgba_overlay, 0, out.x0, out.y0),
++                  p->rgba_overlay->stride[0], s_ptr, s_stride,
++                  mp_rect_w(out), mp_rect_h(out));
+ 
+-        mark_rect(p, x0, y0, x1, y1);
++        if (!clip)
++            mark_rect(p, x0, y0, x1, y1);
+     }
+ 
+     return true;
+ }
+ 
+-static bool render_sb(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb)
++static bool render_sb(struct mp_draw_sub_cache *p, struct sub_bitmaps *sb,
++                      const struct mp_rect *clip)
+ {
+     struct part *part = &p->parts[sb->render_index];
+ 
+     switch (sb->format) {
+     case SUBBITMAP_LIBASS:
+-        render_ass(p, sb);
++        render_ass(p, sb, clip);
+         return true;
+     case SUBBITMAP_BGRA:
+-        return render_rgba(p, part, sb);
++        return render_rgba(p, part, sb, clip);
+     }
+ 
+     return false;
+@@ -875,7 +897,7 @@
+         clear_rgba_overlay(p);
+ 
+         for (int n = 0; n < sbs_list->num_items; n++) {
+-            if (!render_sb(p, sbs_list->items[n]))
++            if (!render_sb(p, sbs_list->items[n], NULL))
+                 goto done;
+         }
+ 
+@@ -918,8 +940,12 @@
+ static void init_rc_grid(struct rc_grid *gr, struct mp_draw_sub_cache *p,
+                          struct mp_rect *rcs, int max_rcs)
+ {
+-    *gr = (struct rc_grid){ .w = max_rcs ? 1 : 0, .h = max_rcs ? 1 : 0,
+-                            .rcs = rcs, .r_w = p->s_w * SLICE_W, .r_h = p->h, };
++    *gr = (struct rc_grid){0};
++    if (!max_rcs)
++        return;
++
++    *gr = (struct rc_grid){ .w = 1, .h = 1, .rcs = rcs,
++                            .r_w = p->s_w * SLICE_W, .r_h = p->h, };
+ 
+     // Dumb iteration to figure out max. size because I'm stupid.
+     bool more = true;
+@@ -960,6 +986,9 @@
+ // Extend given grid with contents of p->slices.
+ static void mark_rcs(struct mp_draw_sub_cache *p, struct rc_grid *gr)
+ {
++    if (!gr->w)
++        return;
++
+     for (int y = 0; y < p->h; y++) {
+         struct slice *line = &p->slices[y * p->s_w];
+         struct mp_rect *rcs = &gr->rcs[y / gr->r_h * gr->w];
+@@ -1019,7 +1048,7 @@
+         clear_rgba_overlay(p);
+ 
+         for (int n = 0; n < sbs_list->num_items; n++) {
+-            if (!render_sb(p, sbs_list->items[n])) {
++            if (!render_sb(p, sbs_list->items[n], NULL)) {
+                 p->change_id = 0;
+                 return NULL;
+             }
+@@ -1036,4 +1065,202 @@
+     return &p->res_overlay;
+ }
+ 
++struct overlay_damage {
++    struct mp_rect canvas, *rects;
++    int count, capacity;
++};
++
++static void add_damage(struct overlay_damage *d, struct mp_rect r)
++{
++    if (!mp_rect_intersection(&r, &d->canvas))
++        return;
++
++    for (int i = 0; i < d->count;) {
++        struct mp_rect overlap = r;
++        if (mp_rect_intersection(&overlap, &d->rects[i])) {
++            mp_rect_union(&r, &d->rects[i]);
++            d->rects[i] = d->rects[--d->count];
++            i = 0;
++        } else {
++            i++;
++        }
++    }
++
++    if (d->count == d->capacity) {
++        for (int i = 0; i < d->count; i++)
++            mp_rect_union(&r, &d->rects[i]);
++        d->count = 0;
++    }
++    d->rects[d->count++] = r;
++}
++
++static bool same_ass_rect(const struct sub_bitmap *a, const struct sub_bitmap *b)
++{
++    return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
++}
++
++static void diff_ass_masks(struct overlay_damage *d, const struct sub_bitmap *a,
++                           const struct sub_bitmap *b)
++{
++    struct mp_rect r = bitmap_rect(a);
++    if (a->libass.color == b->libass.color) {
++        if (a->bitmap == b->bitmap && a->stride == b->stride)
++            return;
++
++        // Compare only the live A8 mask, never the atlas gaps or BGRA canvas.
++        int first = a->h, end = 0;
++        for (int y = 0; y < a->h; y++) {
++            const uint8_t *ap = (uint8_t *)a->bitmap + (ptrdiff_t)y * a->stride;
++            const uint8_t *bp = (uint8_t *)b->bitmap + (ptrdiff_t)y * b->stride;
++            if (memcmp(ap, bp, a->w)) {
++                first = MPMIN(first, y);
++                end = y + 1;
++            }
++        }
++        if (!end)
++            return;
++        r.y0 = a->y + first;
++        r.y1 = a->y + end;
++    }
++    add_damage(d, r);
++}
++
++static void diff_ass_item(struct overlay_damage *d, const struct sub_bitmaps *a,
++                          const struct sub_bitmaps *b)
++{
++    int i = 0, j = 0;
++    while (i < a->num_parts && j < b->num_parts) {
++        const struct sub_bitmap *ap = &a->parts[i], *bp = &b->parts[j];
++        if (same_ass_rect(ap, bp)) {
++            diff_ass_masks(d, ap, bp);
++            i++;
++            j++;
++            continue;
++        }
++
++        // A glyph or path can add/remove several masks. Recover a matching
++        // sequence without searching every pair, preserving compositing order.
++        enum { LOOKAHEAD = 8 };
++        int da = 1, db = 1;
++        while (da <= LOOKAHEAD && i + da < a->num_parts &&
++               !same_ass_rect(&a->parts[i + da], bp))
++            da++;
++        while (db <= LOOKAHEAD && j + db < b->num_parts &&
++               !same_ass_rect(ap, &b->parts[j + db]))
++            db++;
++        bool skip_a = da <= LOOKAHEAD && i + da < a->num_parts;
++        bool skip_b = db <= LOOKAHEAD && j + db < b->num_parts;
++        if (skip_a && (!skip_b || da <= db)) {
++            while (da--)
++                add_damage(d, bitmap_rect(&a->parts[i++]));
++        } else if (skip_b) {
++            while (db--)
++                add_damage(d, bitmap_rect(&b->parts[j++]));
++        } else {
++            add_damage(d, bitmap_rect(&a->parts[i++]));
++            add_damage(d, bitmap_rect(&b->parts[j++]));
++        }
++    }
++    while (i < a->num_parts)
++        add_damage(d, bitmap_rect(&a->parts[i++]));
++    while (j < b->num_parts)
++        add_damage(d, bitmap_rect(&b->parts[j++]));
++}
++
++static void diff_overlay(struct overlay_damage *d, struct sub_bitmap_list *old,
++                          struct sub_bitmap_list *new)
++{
++    int i = 0, j = 0;
++    while (i < old->num_items || j < new->num_items) {
++        const struct sub_bitmaps *a = i < old->num_items ? old->items[i] : NULL;
++        const struct sub_bitmaps *b = j < new->num_items ? new->items[j] : NULL;
++        if (a && b) {
++            if (a->render_index < b->render_index)
++                b = NULL;
++            else if (a->render_index > b->render_index)
++                a = NULL;
++        }
++        i += !!a;
++        j += !!b;
++        if (a && b && a->format == b->format) {
++            if (a->change_id == b->change_id)
++                continue;
++            if (a->format == SUBBITMAP_LIBASS) {
++                diff_ass_item(d, a, b);
++                continue;
++            }
++        }
++        // BGRA may be scaled. Invalidate its destination rather than reading
++        // or scaling all of its source pixels to identify the damage.
++        if (a) {
++            for (int n = 0; n < a->num_parts; n++)
++                add_damage(d, bitmap_rect(&a->parts[n]));
++        }
++        if (b) {
++            for (int n = 0; n < b->num_parts; n++)
++                add_damage(d, bitmap_rect(&b->parts[n]));
++        }
++    }
++}
++
++struct mp_image *mp_draw_sub_overlay_delta(struct mp_draw_sub_cache *p,
++                                          struct sub_bitmap_list *old,
++                                          struct sub_bitmap_list *list,
++                                          struct mp_rect *act_rcs, int max_act_rcs,
++                                          int *num_act_rcs, struct mp_rect *mod_rcs,
++                                          int max_mod_rcs, int *num_mod_rcs)
++{
++    struct mp_rect canvas = {0, 0, list->w, list->h};
++    if (!old || old->w != list->w || old->h != list->h ||
++        p->change_id != old->change_id)
++    {
++        struct mp_image *image = mp_draw_sub_overlay(p, list, act_rcs, max_act_rcs,
++                                                     num_act_rcs, NULL, 0, num_mod_rcs);
++        mod_rcs[0] = canvas;
++        *num_mod_rcs = 1;
++        return image;
++    }
++
++    struct overlay_damage d = {.canvas = canvas, .rects = mod_rcs,
++                               .capacity = max_mod_rcs};
++    if (p->change_id != list->change_id)
++        diff_overlay(&d, old, list);
++
++    for (int n = 0; n < d.count; n++) {
++        struct mp_rect r = d.rects[n];
++        uint8_t *dst = mp_image_pixel_ptr(p->rgba_overlay, 0, r.x0, r.y0);
++        memset_pic(dst, 0, mp_rect_w(r) * 4, mp_rect_h(r), p->rgba_overlay->stride[0]);
++        for (int i = 0; i < list->num_items; i++) {
++            if (!render_sb(p, list->items[i], &r)) {
++                // Coverage may be incomplete on error; discard this canvas.
++                p->change_id = 0;
++                TA_FREEP(&p->rgba_overlay);
++                return NULL;
++            }
++        }
++    }
++
++    if (p->change_id != list->change_id) {
++        for (size_t n = 0; n < (size_t)p->h * p->s_w; n++)
++            p->slices[n] = (struct slice){SLICE_W, 0};
++        p->any_osd = false;
++        for (int i = 0; i < list->num_items; i++) {
++            const struct sub_bitmaps *item = list->items[i];
++            for (int n = 0; n < item->num_parts; n++) {
++                struct mp_rect r = bitmap_rect(&item->parts[n]);
++                if (mp_rect_intersection(&r, &canvas))
++                    mark_rect(p, r.x0, r.y0, r.x1, r.y1);
++            }
++        }
++        p->change_id = list->change_id;
++    }
++
++    struct rc_grid gr_act;
++    init_rc_grid(&gr_act, p, act_rcs, max_act_rcs);
++    mark_rcs(p, &gr_act);
++    *num_act_rcs = return_rcs(&gr_act);
++    *num_mod_rcs = d.count;
++    return &p->res_overlay;
++}
++
+ // vim: ts=4 sw=4 et tw=80
+--- a/sub/draw_bmp.h
++++ b/sub/draw_bmp.h
+@@ -31,14 +31,14 @@
+ // premultiplied alpha, and the size specified by sbs_list.w/h.
+ // This can return a list of active (act_) and modified (mod_) rectangles.
+ // Active rectangles are regions that contain visible OSD pixels. Modified
+-// rectangles are regions that were changed since the last call. This function
+-// always makes the act region a subset of the mod region. Rectangles within a
+-// list never overlap with rectangles within the same list.
+-// If num_mod_rcs==0 is returned, this function guarantees that the act region
+-// did not change since the last call.
++// rectangles are regions that were changed since the last call and cover the
++// active region when it changes. Rectangles within a list never overlap.
++// If max_mod_rcs > 0 and num_mod_rcs==0 is returned, the active region did
++// not change since the last call.
+ // If the user-provided lists are too small (max_*_rcs too small), multiple
+ // rectangles are merged until they fit in the list.
+-// You can pass max_act_rcs=0, which implies you render the whole overlay.
++// Pass max_act_rcs=0 to skip active rectangles (e.g. to draw the whole
++// overlay), or max_mod_rcs=0 if you do not need to track changes.
+ //  cache: allocated instance; keeps track of changed regions
+ //  sbs_list: source sub-bitmaps
+ //  act_rcs: caller allocated list of non-transparent rectangles
+@@ -56,6 +56,16 @@
+                                      int max_mod_rcs,
+                                      int *num_mod_rcs);
+ 
++// Overlay variant for a cache used solely with retained immutable input
++// snapshots. `previous` is the input from the last successful call (or NULL).
++// At least one modified rectangle must be available.
++struct mp_image *mp_draw_sub_overlay_delta(struct mp_draw_sub_cache *cache,
++                                          struct sub_bitmap_list *previous,
++                                          struct sub_bitmap_list *list,
++                                          struct mp_rect *act_rcs, int max_act_rcs,
++                                          int *num_act_rcs, struct mp_rect *mod_rcs,
++                                          int max_mod_rcs, int *num_mod_rcs);
++
+ extern const bool mp_draw_sub_formats[SUBBITMAP_COUNT];
+ 
+ #endif /* MPLAYER_DRAW_BMP_H */
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -168,6 +168,10 @@
+         .stats = stats_ctx_create(osd, global, "osd"),
+     };
+     mp_mutex_init(&osd->lock);
++    atomic_init(&osd->redraw_generation, 0);
++    atomic_init(&osd->render_subs_in_filter, false);
++    atomic_init(&osd->has_subs, false);
++    atomic_init(&osd->want_redraw_notification, false);
+     osd->opts = osd->opts_cache->opts;
+ 
+     for (int n = 0; n < MAX_OSD_PARTS; n++) {
+@@ -208,7 +212,7 @@
+         talloc_free(osd_obj->text);
+         osd_obj->text = talloc_strdup(osd_obj, text);
+         osd_obj->osd_changed = true;
+-        osd->want_redraw_notification = true;
++        osd_notify_redraw(osd);
+     }
+     mp_mutex_unlock(&osd->lock);
+ }
+@@ -220,30 +224,31 @@
+         struct osd_object *obj = osd->objs[OSDTYPE_SUB + index];
+         obj->sub = dec_sub;
+         obj->vo_change_id += 1;
++        atomic_store_explicit(&osd->has_subs,
++            osd->objs[OSDTYPE_SUB]->sub || osd->objs[OSDTYPE_SUB2]->sub,
++            memory_order_relaxed);
+     }
+-    osd->want_redraw_notification = true;
++    osd_notify_redraw(osd);
+     mp_mutex_unlock(&osd->lock);
+ }
+ 
+ bool osd_get_render_subs_in_filter(struct osd_state *osd)
+ {
+-    mp_mutex_lock(&osd->lock);
+-    bool r = osd->render_subs_in_filter;
+-    mp_mutex_unlock(&osd->lock);
+-    return r;
++    // The filter chain asks once per frame, even without subtitles. Never
++    // wait for a UI worker rasterizing an unrelated external ASS overlay.
++    return atomic_load(&osd->render_subs_in_filter);
+ }
+ 
+ void osd_set_render_subs_in_filter(struct osd_state *osd, bool s)
+ {
+     mp_mutex_lock(&osd->lock);
+-    if (osd->render_subs_in_filter != s) {
+-        osd->render_subs_in_filter = s;
+-
++    if (atomic_load(&osd->render_subs_in_filter) != s) {
+         int change_id = 0;
+         for (int n = 0; n < MAX_OSD_PARTS; n++)
+             change_id = MPMAX(change_id, osd->objs[n]->vo_change_id);
+         for (int n = 0; n < MAX_OSD_PARTS; n++)
+             osd->objs[n]->vo_change_id = change_id + 1;
++        atomic_store(&osd->render_subs_in_filter, s);
+     }
+     mp_mutex_unlock(&osd->lock);
+ }
+@@ -271,7 +276,7 @@
+                sizeof(osd_obj->progbar_state.stops[0]) * s->num_stops);
+     }
+     osd_obj->osd_changed = true;
+-    osd->want_redraw_notification = true;
++    osd_notify_redraw(osd);
+     mp_mutex_unlock(&osd->lock);
+ }
+ 
+@@ -282,7 +287,7 @@
+     talloc_free(obj->image_overlay);
+     obj->image_overlay = sub_bitmaps_copy(NULL, imgs);
+     obj->vo_change_id += 1;
+-    osd->want_redraw_notification = true;
++    osd_notify_redraw(osd);
+     mp_mutex_unlock(&osd->lock);
+ }
+ 
+@@ -386,7 +391,7 @@
+         struct osd_object *obj = osd->objs[n];
+ 
+         // Object is drawn into the video frame itself; don't draw twice
+-        if (osd->render_subs_in_filter && obj->is_sub &&
++        if (obj->is_sub && atomic_load(&osd->render_subs_in_filter) &&
+             !(draw_flags & OSD_DRAW_SUB_FILTER))
+             continue;
+         if ((draw_flags & OSD_DRAW_SUB_ONLY) && !obj->is_sub)
+@@ -508,19 +513,23 @@
+ {
+     mp_mutex_lock(&osd->lock);
+     osd->objs[OSDTYPE_OSD]->osd_changed = true;
+-    osd->want_redraw_notification = true;
++    osd_notify_redraw(osd);
+     // Done here for a lack of a better place.
+     m_config_cache_update(osd->opts_cache);
+     mp_mutex_unlock(&osd->lock);
+ }
+ 
++bool osd_get_ui_generation(struct osd_state *osd, uint64_t *generation)
++{
++    if (atomic_load_explicit(&osd->has_subs, memory_order_relaxed))
++        return false;
++    *generation = atomic_load_explicit(&osd->redraw_generation, memory_order_relaxed);
++    return true;
++}
++
+ bool osd_query_and_reset_want_redraw(struct osd_state *osd)
+ {
+-    mp_mutex_lock(&osd->lock);
+-    bool r = osd->want_redraw_notification;
+-    osd->want_redraw_notification = false;
+-    mp_mutex_unlock(&osd->lock);
+-    return r;
++    return atomic_exchange(&osd->want_redraw_notification, false);
+ }
+ 
+ struct mp_osd_res osd_get_vo_res(struct osd_state *osd)
+--- a/sub/osd.h
++++ b/sub/osd.h
+@@ -202,6 +202,9 @@
+ void osd_free(struct osd_state *osd);
+ 
+ bool osd_query_and_reset_want_redraw(struct osd_state *osd);
++// Lock-free UI invalidation for renderers that don't draw subtitles
++// asynchronously. Returns false if a subtitle decoder is selected.
++bool osd_get_ui_generation(struct osd_state *osd, uint64_t *generation);
+ 
+ void osd_set_text(struct osd_state *osd, const char *text);
+ void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub);
+--- a/sub/osd_state.h
++++ b/sub/osd_state.h
+@@ -72,11 +72,13 @@
+ 
+     struct osd_object *objs[MAX_OSD_PARTS];
+ 
+-    bool render_subs_in_filter;
++    atomic_bool render_subs_in_filter;
+     _Atomic double force_video_pts;
+ 
+     bool want_redraw;
+-    bool want_redraw_notification;
++    atomic_bool want_redraw_notification;
++    atomic_uint_fast64_t redraw_generation;
++    atomic_bool has_subs;
+ 
+     struct m_config_cache *opts_cache;
+     struct mp_osd_render_opts *opts;
+@@ -87,6 +89,13 @@
+     struct mp_draw_sub_cache *draw_cache;
+ };
+ 
++// Caller holds the OSD lock.
++static inline void osd_notify_redraw(struct osd_state *osd)
++{
++    atomic_fetch_add_explicit(&osd->redraw_generation, 1, memory_order_relaxed);
++    atomic_store(&osd->want_redraw_notification, true);
++}
++
+ // defined in osd_libass.c
+ struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
+                                            struct osd_object *obj, int format);
+--- a/sub/osd_libass.c
++++ b/sub/osd_libass.c
+@@ -588,7 +588,7 @@
+     if (!ov->format) {
+         if (!entry->ov.hidden) {
+             obj->changed = true;
+-            osd->want_redraw_notification = true;
++            osd_notify_redraw(osd);
+         }
+         destroy_external(entry);
+         MP_TARRAY_REMOVE_AT(obj->externals, obj->num_externals, index);
+@@ -597,7 +597,7 @@
+ 
+     if (!entry->ov.hidden || !ov->hidden) {
+         obj->changed = true;
+-        osd->want_redraw_notification = true;
++        osd_notify_redraw(osd);
+     }
+ 
+     entry->ov.format = ov->format;
+@@ -654,7 +654,7 @@
+             destroy_external(e);
+             MP_TARRAY_REMOVE_AT(obj->externals, obj->num_externals, n);
+             obj->changed = true;
+-            osd->want_redraw_notification = true;
++            osd_notify_redraw(osd);
+         }
+     }
+     mp_mutex_unlock(&osd->lock);
+@@ -687,6 +687,13 @@
+ struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
+                                            struct osd_object *obj, int format)
+ {
++    struct sub_bitmaps out_imgs;
++    // External OSD ASS is always rendered at time zero. Only its inputs,
++    // rendering resolution, or bitmap format can invalidate this atlas.
++    if (obj->type == OSDTYPE_EXTERNAL && !obj->osd_changed && !obj->changed &&
++        mp_sub_packer_get_cached_ass(obj->sub_packer, format, &out_imgs))
++        return sub_bitmaps_copy(&obj->copy_cache, &out_imgs);
++
+     if (obj->type == OSDTYPE_OSD) {
+         if (obj->osd_changed) {
+             update_osd(osd, obj);
+@@ -712,11 +719,11 @@
+         }
+     }
+ 
+-done:;
+-    struct sub_bitmaps out_imgs = {0};
++done:
+     mp_sub_packer_pack_ass(obj->sub_packer, obj->ass_imgs, obj->num_externals + 1,
+                        obj->changed, false, format, &out_imgs);
+ 
++    obj->osd_changed = false;
+     obj->changed = false;
+ 
+     return sub_bitmaps_copy(&obj->copy_cache, &out_imgs);
+--- a/sub/packer.c
++++ b/sub/packer.c
+@@ -41,6 +41,7 @@
+     struct sub_bitmap *cached_parts; // only for the array memory
+     struct sub_bitmap *cached_subrandr_images;
+     struct mp_image *cached_img;
++    struct mp_image *spare_ass_img;
+     struct sub_bitmaps cached_subs;
+     bool cached_subs_valid;
+     struct sub_bitmap rgba_imgs[MP_SUB_BB_LIST_MAX];
+@@ -72,6 +73,20 @@
+     res->packed_w = bb[1].x;
+     res->packed_h = bb[1].y;
+ 
++    // An incremental consumer can retain the preceding A8 atlas. We replace
++    // every mask and its padding below, so borrow a writable spare rather
++    // than copying the old atlas just to overwrite it. Two atlases normally
++    // suffice; other readers holding refs cannot make either one writable.
++    if (imgfmt == IMGFMT_Y8 && p->cached_img && p->cached_img->imgfmt == imgfmt &&
++        !mp_image_is_writeable(p->cached_img))
++    {
++        struct mp_image *prev = p->cached_img;
++        p->cached_img = p->spare_ass_img;
++        p->spare_ass_img = prev;
++        if (p->cached_img && !mp_image_is_writeable(p->cached_img))
++            TA_FREEP(&p->cached_img);
++    }
++
+     if (!p->cached_img || p->cached_img->w < res->packed_w ||
+                           p->cached_img->h < res->packed_h ||
+                           p->cached_img->imgfmt != imgfmt)
+@@ -264,6 +279,18 @@
+     return true;
+ }
+ 
++bool mp_sub_packer_get_cached_ass(struct mp_sub_packer *p, int preferred_osd_format,
++                                  struct sub_bitmaps *out)
++{
++    int format = preferred_osd_format == SUBBITMAP_BGRA ? SUBBITMAP_BGRA
++                                                        : SUBBITMAP_LIBASS;
++    if (!p || !p->cached_subs_valid || p->cached_subs.format != format)
++        return false;
++
++    *out = p->cached_subs;
++    return true;
++}
++
+ // Pack the contents of image_lists[0] to image_lists[num_image_lists-1] into
+ // a single image, and make *out point to it. *out is completely overwritten.
+ // If libass reported any change, image_lists_changed must be set (it then
+@@ -276,12 +303,8 @@
+     int format = preferred_osd_format == SUBBITMAP_BGRA ? SUBBITMAP_BGRA
+                                                         : SUBBITMAP_LIBASS;
+ 
+-    if (p->cached_subs_valid && !image_lists_changed &&
+-        p->cached_subs.format == format)
+-    {
+-        *out = p->cached_subs;
++    if (!image_lists_changed && mp_sub_packer_get_cached_ass(p, format, out))
+         return;
+-    }
+ 
+     *out = (struct sub_bitmaps){.change_id = 1};
+     p->cached_subs_valid = false;
+--- a/sub/packer.h
++++ b/sub/packer.h
+@@ -30,6 +30,8 @@
+ struct sub_bitmaps;
+ struct mp_sub_packer;
+ struct mp_sub_packer *mp_sub_packer_alloc(void *ta_parent);
++bool mp_sub_packer_get_cached_ass(struct mp_sub_packer *p, int preferred_osd_format,
++                                  struct sub_bitmaps *out);
+ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
+                             int num_image_lists, bool changed, bool video_color_space,
+                             int preferred_osd_format, struct sub_bitmaps *out);
+--- a/video/sws_utils.h
++++ b/video/sws_utils.h
+@@ -33,6 +33,7 @@
+     // mp_sws_scale() will handle the changes transparently.
+     int flags;
+     bool allow_zimg; // use zimg if available (ignores filters and all)
++    bool use_dst_csp; // output must use its own matrix, e.g. for KMS YUV
+     bool force_reload;
+     // These are also implicitly set by mp_sws_scale(), and thus optional.
+     // Setting them before that call makes sense when using mp_sws_reinit().
+--- a/video/sws_utils.c
++++ b/video/sws_utils.c
+@@ -170,6 +170,7 @@
+     return mp_image_params_static_equal(&ctx->src, &old->src) &&
+            mp_image_params_static_equal(&ctx->dst, &old->dst) &&
+            ctx->flags == old->flags &&
++           ctx->use_dst_csp == old->use_dst_csp &&
+            ctx->allow_zimg == old->allow_zimg &&
+            ctx->force_scaler == old->force_scaler &&
+            (!ctx->opts_cache || !m_config_cache_update(ctx->opts_cache));
+@@ -237,6 +238,9 @@
+     if (cache_valid(ctx))
+         return 0;
+ 
++    // The old scaler is freed below. Don't reuse its cache key on failure.
++    ctx->force_reload = true;
++
+     if (ctx->opts_cache)
+         mp_sws_update_from_cmdline(ctx);
+ 
+@@ -291,7 +295,9 @@
+     int s_csp = pl_csp_to_sws_colorspace(src.repr.sys);
+     int s_range = src.repr.levels == PL_COLOR_LEVELS_FULL;
+ 
+-    int d_csp = pl_csp_to_sws_colorspace(src.repr.sys);
++    // Configure both ends before swscale chooses its conversion path.
++    int d_csp = ctx->use_dst_csp ? pl_csp_to_sws_colorspace(dst.repr.sys)
++                                 : s_csp;
+     int d_range = dst.repr.levels == PL_COLOR_LEVELS_FULL;
+ 
+     av_opt_set_int(ctx->sws, "sws_flags", ctx->flags, 0);
+@@ -326,6 +332,8 @@
+                                  sws_getCoefficients(d_csp), d_range,
+                                  0, 1 << 16, 1 << 16);
+     ctx->supports_csp = r >= 0;
++    if (r < 0 && ctx->use_dst_csp)
++        return r;
+ 
+     if (sws_init_context(ctx->sws, ctx->src_filter, ctx->dst_filter) < 0)
+         return -1;
+@@ -415,8 +423,9 @@
+     if (a_src != src)
+         mp_image_copy(a_src, src);
+ 
+-    sws_scale(ctx->sws, (const uint8_t *const *) a_src->planes, a_src->stride,
+-              0, a_src->h, a_dst->planes, a_dst->stride);
++    if (sws_scale(ctx->sws, (const uint8_t *const *) a_src->planes, a_src->stride,
++                  0, a_src->h, a_dst->planes, a_dst->stride) < 0)
++        return -1;
+ 
+     if (a_dst != dst)
+         mp_image_copy(dst, a_dst);
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -28,6 +28,7 @@
+ #include <libavutil/opt.h>
+ #include <libavutil/intreadwrite.h>
+ #include <libavutil/pixdesc.h>
++#include <libplacebo/utils/libav.h>
+ 
+ #include "mpv_talloc.h"
+ #include "common/msg.h"
+@@ -148,6 +149,7 @@
+     char *hwdec_codecs;
+     int hwdec_image_format;
+     int hwdec_extra_frames;
++    bool v4l2_bcm2835_color;
+     int hwdec_threads;
+ };
+ 
+@@ -166,6 +168,8 @@
+             {"no", INT_MAX}, {"yes", 1}), M_RANGE(1, INT_MAX),
+             .flags = UPDATE_HWDEC},
+         {"hwdec-threads", OPT_INT(hwdec_threads), M_RANGE(0, DBL_MAX)},
++        {"hwdec-v4l2-bcm2835-color", OPT_BOOL(v4l2_bcm2835_color),
++            .flags = UPDATE_HWDEC},
+         {"vd-lavc-software-fallback", OPT_REPLACED("hwdec-software-fallback")},
+         {0}
+     },
+@@ -207,6 +211,14 @@
+     AVPacket *avpkt;
+     bool use_hwdec;
+     struct hwdec_info hwdec; // valid only if use_hwdec==true
++    bool bcm2835_h264;
++    bool bcm2835_color_probe;
++    struct {
++        enum pl_color_levels levels;
++        enum pl_color_system sys;
++        enum pl_color_primaries prim;
++        enum pl_color_transfer trc;
++    } bcm2835_color;
+     bstr *attempted_hwdecs;
+     int num_attempted_hwdecs;
+     AVRational codec_timebase;
+@@ -724,6 +736,20 @@
+     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
+ }
+ 
++static void read_bcm2835_color(vd_ffmpeg_ctx *ctx, const AVCodecContext *avctx)
++{
++    const struct mp_codec_params *c = ctx->codec;
++    enum pl_color_levels levels = pl_levels_from_av(avctx->color_range);
++    enum pl_color_system sys = pl_system_from_av(avctx->colorspace);
++    enum pl_color_primaries prim = pl_primaries_from_av(avctx->color_primaries);
++    enum pl_color_transfer trc = pl_transfer_from_av(avctx->color_trc);
++
++    ctx->bcm2835_color.levels = levels ? levels : c->repr.levels;
++    ctx->bcm2835_color.sys = sys ? sys : c->repr.sys;
++    ctx->bcm2835_color.prim = prim ? prim : c->color.primaries;
++    ctx->bcm2835_color.trc = trc ? trc : c->color.transfer;
++}
++
+ static void init_avctx(struct mp_filter *vd)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+@@ -867,6 +893,16 @@
+         goto error;
+     }
+ 
++    ctx->bcm2835_h264 = ctx->use_hwdec && ctx->hwdec_opts->v4l2_bcm2835_color &&
++        strcmp(lavc_codec->name, "h264_v4l2m2m") == 0;
++    ctx->bcm2835_color_probe = false;
++    if (ctx->bcm2835_h264) {
++        read_bcm2835_color(ctx, avctx);
++        ctx->bcm2835_color_probe =
++            ctx->bcm2835_color.levels == PL_COLOR_LEVELS_UNKNOWN ||
++            ctx->bcm2835_color.sys == PL_COLOR_SYSTEM_UNKNOWN;
++    }
++
+ #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+     if (avctx->width > 8192 || avctx->height > 8192) {
+         MP_ERR(vd, "Frame size too big %" PRIu32 "x%" PRIu32 ".\n", avctx->width, avctx->height);
+@@ -1218,6 +1254,45 @@
+     }
+ }
+ 
++static void probe_bcm2835_color(struct mp_filter *vd, const AVPacket *pkt)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++    ctx->bcm2835_color_probe = false;
++
++    // MOV can skip stream-info probing and carry range/matrix only in the
++    // H.264 VUI. Read it with FFmpeg's native decoder using the same keyframe
++    // already submitted to V4L2, never a second read of the stream.
++    const AVCodec *decoder = avcodec_find_decoder_by_name("h264");
++    if (!decoder)
++        return;
++
++    AVCodecContext *probe = avcodec_alloc_context3(decoder);
++    if (!probe)
++        return;
++
++    if (mp_set_avctx_codec_headers(probe, ctx->codec) >= 0) {
++        probe->thread_count = 1;
++        probe->max_pixels = ctx->avctx->max_pixels;
++        probe->skip_frame = AVDISCARD_NONKEY;
++        probe->skip_loop_filter = AVDISCARD_ALL;
++        probe->flags2 |= AV_CODEC_FLAG2_FAST;
++        if (avcodec_open2(probe, decoder, NULL) >= 0 &&
++            avcodec_send_packet(probe, pkt) >= 0)
++        {
++            int ret = avcodec_receive_frame(probe, ctx->pic);
++            av_frame_unref(ctx->pic);
++            // VUI is available even when frame reordering delays output.
++            if (ret >= 0 || ret == AVERROR(EAGAIN)) {
++                read_bcm2835_color(ctx, probe);
++                MP_VERBOSE(vd, "Broadcom H.264 probe: range=%s matrix=%s\n",
++                           m_opt_choice_str(pl_csp_levels_names, ctx->bcm2835_color.levels),
++                           m_opt_choice_str(pl_csp_names, ctx->bcm2835_color.sys));
++            }
++        }
++    }
++    avcodec_free_context(&probe);
++}
++
+ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+@@ -1251,6 +1326,12 @@
+     int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
+     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+         return ret;
++    if (ret >= 0 && ctx->bcm2835_color_probe && pkt && pkt->keyframe) {
++        const AVPacket *source = pkt->avpacket;
++        if (!source || source->data != pkt->buffer || source->size != pkt->len)
++            source = ctx->avpkt;
++        probe_bcm2835_color(vd, source);
++    }
+ 
+     if (ctx->hw_probing && ctx->num_sent_packets < 32 &&
+         ctx->hwdec_opts->software_fallback <= 32)
+@@ -1276,6 +1357,24 @@
+     }
+ }
+ 
++static void fix_bcm2835_h264_color(vd_ffmpeg_ctx *ctx, struct mp_image *img)
++{
++    if ((img->fmt.flags & MP_IMGFLAG_COLOR_MASK) != MP_IMGFLAG_COLOR_YUV)
++        return;
++
++    // bcm2835-codec synthesizes YUV range, matrix, primaries and transfer
++    // from firmware defaults. Prefer declared metadata, never a guessed value.
++    if (ctx->bcm2835_color.levels != PL_COLOR_LEVELS_UNKNOWN)
++        img->params.repr.levels = ctx->bcm2835_color.levels;
++    if (ctx->bcm2835_color.sys != PL_COLOR_SYSTEM_UNKNOWN &&
++        ctx->bcm2835_color.sys != PL_COLOR_SYSTEM_RGB)
++        img->params.repr.sys = ctx->bcm2835_color.sys;
++    if (ctx->bcm2835_color.prim != PL_COLOR_PRIM_UNKNOWN)
++        img->params.color.primaries = ctx->bcm2835_color.prim;
++    if (ctx->bcm2835_color.trc != PL_COLOR_TRC_UNKNOWN)
++        img->params.color.transfer = ctx->bcm2835_color.trc;
++}
++
+ // Returns whether decoder is still active (!EOF state).
+ static int decode_frame(struct mp_filter *vd)
+ {
+@@ -1327,6 +1426,9 @@
+         return AVERROR_BUG;
+     }
+ 
++    if (ctx->bcm2835_h264)
++        fix_bcm2835_h264_color(ctx, mpi);
++
+     ctx->hwdec_fail_count = 0;
+ 
+     mpi->pts = mp_pts_from_av(ctx->pic->pts, &ctx->codec_timebase);

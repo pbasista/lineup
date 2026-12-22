@@ -1,0 +1,12 @@
+.confirm-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: .12rem;
+}
+.confirm-action-end { flex-direction: row-reverse; }
+.confirm-action .confirm-accept:hover:not([aria-disabled="true"]) {
+  background: var(--danger-well);
+  border-color: var(--danger);
+}
+.confirm-action [aria-disabled="true"] { opacity: .46; cursor: default; }

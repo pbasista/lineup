@@ -1,0 +1,11 @@
+This is the Preact 10.x + HTM 3.x browser ES module distributed by
+ devicectl-core, copied unchanged from:
+ src/devicectl/web/static/vendor/preact-htm.module.js
+
+Pinned bundle SHA-256:
+68710f7370c1f2a7c1e59c7809a004674ee6f15d7702392348f8f784ab526837
+
+Preact: https://github.com/preactjs/preact
+HTM: https://github.com/developit/htm
+Copyright Jason Miller and contributors; both MIT licensed. The copyright
+notice and full MIT license are at the top of preact-htm.module.js.

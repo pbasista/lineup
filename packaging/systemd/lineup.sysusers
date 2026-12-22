@@ -1,0 +1,5 @@
+g audio -
+g video -
+g render -
+u lineup - "LineUp playback" /var/lib/lineup
+u lineup-update - "LineUp tool updater" /var/lib/lineup-tools

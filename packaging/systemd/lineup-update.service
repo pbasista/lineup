@@ -1,0 +1,25 @@
+[Unit]
+Description=Provision verified tools for LineUp
+
+[Service]
+Type=oneshot
+User=lineup-update
+Group=lineup-update
+EnvironmentFile=-/etc/lineup/update.conf
+ExecStart=/usr/bin/lineup --tools /var/lib/lineup-tools update
+TimeoutStartSec=10min
+StateDirectory=lineup-tools
+StateDirectoryMode=0750
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

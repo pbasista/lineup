@@ -1,0 +1,31 @@
+pkgname=mpv-lineup-yu12
+pkgver=0.42.0
+pkgrel=13
+pkgdesc='Standalone mpv for direct HDMI playback with planar YUV420 scanout'
+arch=('aarch64')
+url='https://mpv.io/'
+license=('GPL-2.0-or-later')
+depends=('alsa-lib' 'ffmpeg' 'glibc' 'libass' 'libdisplay-info' 'libdrm' 'libglvnd'
+         'libjpeg-turbo' 'libplacebo>=7.387.0' 'luajit' 'mesa' 'zlib')
+makedepends=('meson' 'ninja' 'python')
+source=("mpv-$pkgver.tar.gz::https://codeload.github.com/mpv-player/mpv/tar.gz/refs/tags/v$pkgver"
+        'yu12.patch')
+sha256sums=('bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd'
+            'a1169327e28f065caa6158ae59386c420a351f695a506f1b99e7e9583a9c547f')
+
+prepare() {
+  cd "mpv-$pkgver"
+  patch -Np1 -i ../yu12.patch
+}
+
+build() {
+  cd "mpv-$pkgver"
+  meson setup build --buildtype=release -Dauto_features=disabled -Dlibmpv=false \
+    -Dlua=luajit -Dalsa=enabled -Ddrm=enabled -Degl=enabled -Dgbm=enabled \
+    -Degl-drm=enabled -Dgl=enabled -Djpeg=enabled -Dzlib=enabled -Diconv=enabled
+  meson compile -C build mpv:executable
+}
+
+package() {
+  install -Dm755 "mpv-$pkgver/build/mpv" "$pkgdir/usr/bin/$pkgname"
+}

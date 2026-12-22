@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Sync English source messages into translation catalogs, or check them in CI."""
+
+import argparse
+import ast
+import json
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCALES = ROOT / 'web' / 'locales'
+# Integer counts only. English lives at call sites; the plural is shown to translators
+# by --missing. For Polish and Ukrainian integer counts never use 'other'.
+FORMS = {
+    'fr': ('one', 'many', 'other'), 'es': ('one', 'many', 'other'),
+    'sk': ('one', 'few', 'other'), 'cs': ('one', 'few', 'other'),
+    'pl': ('one', 'few', 'many'), 'uk': ('one', 'few', 'many'),
+    'hu': ('one', 'other'), 'de': ('one', 'other'),
+}
+STRING = r'''(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')'''
+CALL = re.compile(rf'\b(t|mark|tr|fmt|n|plural)\(\s*({STRING})(?:\s*,\s*({STRING}))?')
+PARAM = re.compile(r'\{[a-zA-Z_]\w*\}')
+# Server errors and status values stay in English over the wire. Collect complete
+# messages from the modules exposing them, not from foreign media or tests.
+SYSTEM = set('''controller controller/history controller/media controller/power controller/queue
+    controller/tracks controller/slides controller/soundtrack controller/playback server/activity
+    library hardware hardware/benchmark source source/extract source/media source/subtitles
+    live immich player player/events server server/download server/photos server/ratings
+    controller/view cache'''.split())
+
+# These short wire labels are also used as data (not all string literals in
+# hardware discovery or playlist code are labels). Only display sites translate.
+STATUS = {
+    'hardware': ['permission denied', 'busy', 'missing', 'inaccessible', 'accessible', 'available',
+                 'available (not opened)', 'server available', 'available (output not tested)',
+                 'session available (mode not verified)', 'graphical session inaccessible',
+                 'advertised; refresh unknown', 'selected for DRM', 'advertised', 'active',
+                 'mixed', 'software', 'software decoding', 'not verified', 'no real output tested',
+                 'video not verified', 'unknown', 'hardware', 'No CEC adapter',
+                 'raw follower unavailable', 'busy (configured by another client)',
+                 'waiting for HDMI/physical address', 'could not claim a playback address',
+                 'claiming a playback address', 'available (not registered)'],
+    'player/scenes': ['Art', 'Off (no display)', 'Artwork only', 'Artwork (waiting for a scene)',
+                      'Cached scene', 'Storyboard', 'Video clip', 'Video still'],
+    'server/activity': ['playback mode', 'video resolution', 'hardware decoding', 'volume', 'scene previews',
+                        'cache limit', 'cache size', 'audio output', 'audio languages', 'subtitle languages',
+                        'subtitles', 'autoplay', 'remote buttons', 'Play link now', 'Play playlist now',
+                        'Queue link next', 'Queue playlist next', 'Change SponsorBlock'],
+    'updater': ['Current tool installation is incomplete'],
+    'live/onvif': ['Multicast unavailable. Select a saved camera or enter a local IP address.'],
+}
+
+
+def system_strings(text):
+    for key in re.findall(r'"([A-Z][^"{}\\\n_]+)"', text):
+        if ' ' not in key or not any(c.islower() for c in key):
+            continue
+        if key.startswith(('SELECT ', 'UPDATE ', 'INSERT ', 'PRAGMA ', 'Raspberry Pi ', 'Profile 0', 'Samsung Internet', 'IPC reader', 'HDMI probe', 'Using prefetched/', 'Prefetched URL')):
+            continue
+        if key == key.strip():
+            yield key
+
+
+def extract():
+    messages = {}
+    for base, pattern in [('web', '*.js'), ('src', '**/*.rs')]:
+        for path in sorted((ROOT / base).glob(pattern)):
+            text = path.read_text(encoding='utf-8')
+            text = re.sub(r'#\[cfg\(test\)\]\s*mod \w+ \{.*?\n\}', '', text, flags=re.S)
+            text = re.sub(r'^\s*//.*$', '', text, flags=re.M)
+            unit = path.relative_to(ROOT / base).with_suffix('').as_posix()
+            for call, first, second in CALL.findall(text):
+                key = ast.literal_eval(first)
+                plural = call in ('n', 'plural')
+                if plural and not second:
+                    raise ValueError(f'{path}: use literal forms for {key}')
+                other = ast.literal_eval(second) if plural else None
+                if key in messages and messages[key][0] != other:
+                    raise ValueError(f'{path}: ambiguous key {key}, use context|text')
+                messages.setdefault(key, (other, unit))
+            if base == 'src' and unit in SYSTEM:
+                for key in system_strings(text):
+                    messages.setdefault(key, (None, unit))
+    for unit, labels in STATUS.items():
+        for key in labels:
+            messages.setdefault(key, (None, unit))
+    return messages
+
+
+def unique(items):
+    obj = {}
+    for key, value in items:
+        if key in obj:
+            raise ValueError(f'duplicate key: {key}')
+        obj[key] = value
+    return obj
+
+
+def encode(data):
+    def dump(item):
+        return json.dumps(item, ensure_ascii=False)
+    return '{\n' + ',\n'.join(f'  {dump(k)}: {dump(data[k])}' for k in sorted(data)) + '\n}\n'
+
+
+def validate(key, other, value, forms):
+    if other is not None:
+        if not isinstance(value, dict) or set(value) != set(forms):
+            return f'expected forms: {", ".join(forms)}'
+        values = value.values()
+    else:
+        values = [value]
+    params = set(PARAM.findall(key))
+    if other and params != set(PARAM.findall(other)):
+        return 'English plural placeholders differ'
+    for text in values:
+        if not isinstance(text, str) or not text.strip():
+            return 'missing translation'
+        if params != set(PARAM.findall(text)) or re.search('[{}]', PARAM.sub('', text)):
+            return 'placeholder mismatch'
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sync', action='store_true', help='remove obsolete keys and add missing keys with blank translations')
+    parser.add_argument('--missing', choices=FORMS, help='print work list with English plurals and source context')
+    args = parser.parse_args()
+    messages = extract()
+    errors = 0
+    for lang, forms in FORMS.items():
+        if args.missing and lang != args.missing:
+            continue
+        path = LOCALES / f'{lang}.json'
+        old = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique) if path.exists() else {}
+        current = {}
+        for key, (other, unit) in messages.items():
+            value = old.get(key, dict.fromkeys(forms, '') if other else '')
+            current[key] = value
+            problem = validate(key, other, value, forms)
+            if problem:
+                if args.missing:
+                    print(f'{unit}: {key}' + (f' / {other}' if other else ''))
+                else:
+                    print(f'{lang}: {problem}: {unit}: {key}', file=sys.stderr)
+                errors += 1
+        if args.sync:
+            LOCALES.mkdir(exist_ok=True)
+            path.write_text(encode(current), encoding='utf-8')
+        elif not args.missing:
+            for key in old.keys() - messages.keys():
+                print(f'{lang}: obsolete: {key}', file=sys.stderr)
+                errors += 1
+    if not args.missing:
+        print(f'{len(messages)} messages, {len(FORMS)} translations, {errors} issues')
+        return int(errors != 0)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
