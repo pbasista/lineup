@@ -17,6 +17,7 @@ struct Clip {
     epoch: u64,
     item: Value,
     silent: bool,
+    audio_sink: Option<String>,
     paused: bool,
     pending: Option<Job>,
     ready: bool,
@@ -52,6 +53,10 @@ impl Soundtrack {
 
     pub fn using_display_audio(&self) -> bool {
         self.clip.as_ref().is_some_and(|clip| !clip.silent)
+    }
+
+    pub(super) fn display_sink(&self) -> Option<&str> {
+        self.clip.as_ref()?.audio_sink.as_deref()
     }
 }
 
@@ -112,6 +117,23 @@ impl Controller {
         self.send(player::Control::Photo(frame)).await
     }
 
+    pub(super) async fn sync_soundtrack_output(&mut self) -> Result<()> {
+        let Some(audio) = &self.soundtrack.audio else {
+            return Ok(());
+        };
+        // The music player needs the same sink inventory, but must never
+        // open the display already owned by the silent slideshow player.
+        let state = json!({
+            "device": {
+                "display": false,
+                "audio_devices": self.device["audio_devices"],
+                "auto_audio_device": self.device["auto_audio_device"],
+            },
+            "settings": { "audio_device": self.lib.settings["audio_device"] }
+        });
+        deliver(audio, player::Control::View { state, queue: None }).await
+    }
+
     pub(super) async fn play_photo_music(&mut self, playlist: &str, parallel: bool) -> Result<()> {
         let mut incoming = if playlist.is_empty() {
             Vec::new()
@@ -138,8 +160,7 @@ impl Controller {
         self.prefetch_attempted = false;
         self.soundtrack.active = true;
         if parallel {
-            // This session receives no display views, so it remains headless,
-            // starts lazily at the first audio load and exits on sender drop.
+            // Start lazily at the first audio load and exit on sender drop.
             let (tx, rx) = mpsc::channel(16);
             self.soundtrack.audio = Some(tx);
             tokio::spawn(player::run(
@@ -149,6 +170,7 @@ impl Controller {
                 self.cache.clone(),
                 mpsc::channel(1).1,
             ));
+            self.sync_soundtrack_output().await?;
         }
         if !incoming.is_empty() {
             self.soundtrack.bookmark = Some(Bookmark {
@@ -256,6 +278,7 @@ impl Controller {
             epoch,
             item,
             silent,
+            audio_sink: None,
             paused: false,
             pending: Some(Job(task)),
             ready: false,
@@ -332,6 +355,12 @@ impl Controller {
         else {
             return;
         };
+        if !clip.silent && event["event"] == "state" {
+            let sink = event["player"]["audio_sink"].as_str();
+            if clip.audio_sink.as_deref() != sink {
+                clip.audio_sink = sink.map(str::to_owned);
+            }
+        }
         match text(event, "event") {
             "state"
                 if !clip.ready

@@ -174,6 +174,7 @@ struct Controller {
     tool: Option<PathBuf>,
     device: Value,
     probe_device: Value,
+    benchmark_history: Arc<Value>,
     cpu: health::Cpu,
     decoder_check: Option<DecoderCheck>,
     player: PlaybackReport,
@@ -297,7 +298,7 @@ pub async fn run(
     // Keep diagnostics live even while a driver is waiting for a modeset.
     let mut readings = std::pin::pin!(health::readings(MAINTENANCE));
     let mut cpu = health::Cpu::default();
-    let device = loop {
+    let mut device = loop {
         tokio::select! {
             result = &mut discovery => break result.context("Discover playback hardware")?,
             Some(reading) = readings.next() => {
@@ -338,6 +339,7 @@ pub async fn run(
         tools,
         tool,
         probe_device: device.clone(),
+        benchmark_history: take_benchmark_history(&mut device),
         cpu,
         decoder_check: None,
         device,
@@ -863,7 +865,7 @@ impl Controller {
         prefetch: Option<Prefetch>,
     ) -> Result<()> {
         let item = self.current().context("No queue entry selected")?.clone();
-        let refresh_view = self.stop_benchmark();
+        let refresh_view = self.stop_benchmark().await?;
         self.invalidate_load();
         self.cancel_prefetch();
         let no_audio = !self.can_play_audio();
@@ -1523,7 +1525,11 @@ impl Controller {
             || changed_cache_policy
             || (audio_changed && self.current().is_some_and(youtube))
             || old["scenes"] != self.lib.settings["scenes"];
-        let reload = changed_source || old["audio_device"] != self.lib.settings["audio_device"];
+        let changed_output = old["audio_device"] != self.lib.settings["audio_device"];
+        if changed_output {
+            self.sync_soundtrack_output().await?;
+        }
+        let reload = changed_source || changed_output;
         if reload {
             self.cancel_channel_preview();
         }
@@ -2220,24 +2226,29 @@ impl Controller {
             let _ = updates.send(Update::Benchmark(token, result)).await;
         })));
         if let Err(error) = self.send_view(None).await {
-            self.stop_benchmark();
+            self.stop_benchmark().await?;
             return Err(error);
         }
         Ok(())
     }
 
-    fn stop_benchmark(&mut self) -> bool {
-        if self.benchmark.take().is_none() {
-            return false;
-        }
+    async fn stop_benchmark(&mut self) -> Result<bool> {
+        let Some(mut job) = self.benchmark.take() else {
+            return Ok(false);
+        };
         self.benchmark_release = None;
         self.benchmark_token = self.benchmark_token.wrapping_add(1);
         self.message.clear();
-        true
+        // Wait for cancellation to reach the worker before handing the
+        // display back. Aborting its future alone doesn't reap mpv.
+        job.0.abort();
+        let _ = (&mut job.0).await;
+        hardware::benchmark_released().await?;
+        Ok(true)
     }
 
     async fn cancel_benchmark(&mut self) -> Result<()> {
-        if self.stop_benchmark() {
+        if self.stop_benchmark().await? {
             self.send_view(None).await?;
         }
         Ok(())
@@ -2251,7 +2262,7 @@ impl Controller {
                 self.track_result(result).await?;
             }
             Update::Probe {
-                device,
+                mut device,
                 tools,
                 tool,
                 worker_stale,
@@ -2297,10 +2308,14 @@ impl Controller {
                         self.benchmark_error.clear();
                     }
                     self.probe_device = device.clone();
+                    self.benchmark_history = take_benchmark_history(&mut device);
                     if self.device != device {
                         let verification = self.device["h264_verified"].as_bool();
                         let degraded = !changed_host && hardware::h264_degraded(&self.device);
                         self.device = device;
+                        if changed_host {
+                            self.sync_soundtrack_output().await?;
+                        }
                         if degraded {
                             hardware::mark_h264_degraded(&mut self.device);
                         }
@@ -2366,7 +2381,8 @@ impl Controller {
                 self.benchmark = None;
                 self.benchmark_release = None;
                 match result {
-                    Ok(device) => {
+                    Ok(mut device) => {
+                        self.benchmark_history = take_benchmark_history(&mut device);
                         self.device = device;
                         self.refresh_cache().await;
                         self.message = text(&self.device, "reason").into();
@@ -2528,6 +2544,16 @@ fn tool_status(dir: &Path) -> (Value, Option<PathBuf>) {
         .then(|| dir.join("current/yt-dlp").canonicalize().ok())
         .flatten();
     (status, path)
+}
+
+// Keep history out of the media resolver, OSD and per-tick device clones.
+fn take_benchmark_history(device: &mut Value) -> Arc<Value> {
+    Arc::new(
+        device
+            .as_object_mut()
+            .and_then(|fields| fields.remove("benchmark_history"))
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    )
 }
 
 fn same_outputs(a: &Value, b: &Value) -> bool {

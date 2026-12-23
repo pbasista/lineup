@@ -75,22 +75,29 @@ const listActions = [
 ];
 const listKeys = new Map(listActions.map(key => [key.slice(0, -6), key]));
 
+// Quoted names belong to the user, even when they match a catalog key.
+function journalList(value) {
+  if (value === 'playlist') return t('[name unavailable]');
+  return t('“{name}”', { name: value === 'Queue' ? t('Queue') : value.slice(1, -1) });
+}
+
 function journal(text) {
-  const rename = /^Rename (“.*”) to (“.*”)$/.exec(text);
-  if (rename) return t('Rename {from} to {to}', { from: rename[1], to: rename[2] });
-  const transfer = /^(Move|Copy) (\d+) clips? from (“.*”|playlist) to (“.*”|playlist)$/.exec(text);
+  const rename = /^Rename (“.*”|playlist) to (“.*”)$/.exec(text);
+  if (rename) return t('Rename {from} to {to}', { from: journalList(rename[1]), to: journalList(rename[2]) });
+  const transfer = /^(Move|Copy) (\d+) clips? from (“.*”|Queue|playlist) to (“.*”|Queue|playlist)$/.exec(text);
   if (transfer) {
-    const [, op, count, from, to] = transfer;
+    const [, op, count, source, target] = transfer;
+    const from = journalList(source), to = journalList(target);
     return op === 'Move'
       ? n('Move {count} clip from {from} to {to}', 'Move {count} clips from {from} to {to}', +count, { from, to })
       : n('Copy {count} clip from {from} to {to}', 'Copy {count} clips from {from} to {to}', +count, { from, to });
   }
-  const change = /^(Remove|Insert) (\d+) clips? (?:from|in) (“.*”|playlist)$/.exec(text);
+  const change = /^(Remove|Insert) (\d+) clips? (?:from|in) (“.*”|Queue|playlist)$/.exec(text);
   if (change) return change[1] === 'Remove'
-    ? n('Remove {count} clip from {list}', 'Remove {count} clips from {list}', +change[2], { list: change[3] })
-    : n('Insert {count} clip in {list}', 'Insert {count} clips in {list}', +change[2], { list: change[3] });
-  const item = /^([^“]+ )(“.*”|playlist)$/.exec(text);
-  if (item && listKeys.has(item[1])) return t(listKeys.get(item[1]), { list: item[2] === 'playlist' ? t('playlist') : item[2] });
+    ? n('Remove {count} clip from {list}', 'Remove {count} clips from {list}', +change[2], { list: journalList(change[3]) })
+    : n('Insert {count} clip in {list}', 'Insert {count} clips in {list}', +change[2], { list: journalList(change[3]) });
+  const item = /^([^“]+ )(“.*”|Queue|playlist)$/.exec(text);
+  if (item && listKeys.has(item[1])) return t(listKeys.get(item[1]), { list: journalList(item[2]) });
   const undo = /^(Undo|Redo) (\d+) changes?$/.exec(text);
   if (undo) return undo[1] === 'Undo'
     ? n('Undo {count} change', 'Undo {count} changes', +undo[2])
@@ -103,6 +110,8 @@ function journal(text) {
 }
 
 function deviceMessage(text) {
+  const exit = /^(mpv (?:did not report playback data|exited after starting V4L2 hardware decoding)) (\(.+\))$/.exec(text);
+  if (exit) return `${t(exit[1])} ${exit[2]}`;
   const match = /^(.+) passed the muted local playback test \(([^)]+)\)(?:; (.+?): (.*))?$/.exec(text);
   if (match) {
     const [, sample, decoder, label, reason] = match;
@@ -128,7 +137,7 @@ function deviceMessage(text) {
     return `${parts[1]}: ${status}${parts[3] || ''}`;
   }).join('; ');
   const scene = /^(Storyboard|Video clip|Video still)( · \d+ KiB · \d+ ms)$/.exec(text);
-  if (scene) return t(scene[1]) + scene[2];
+  if (scene) return t(scene[1]) + scene[2].replace('KiB', t('unit|KiB'));
   return text;
 }
 

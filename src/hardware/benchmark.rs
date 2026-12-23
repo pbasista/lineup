@@ -12,11 +12,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{process::Command, sync::Mutex, time::timeout};
+use tokio::{process::Command, sync::Mutex};
 
 use crate::player::{AUDIO_PREROLL, V4L2_QUEUE_BYTES, V4L2_QUEUE_FRAMES, v4l2_frame_queue};
 
 use super::{AUTO_SAFE, Codec, V4L2_COPY, V4L2_H264_CANDIDATES, snapshot, stateful_h264_nodes, va};
+
+pub(super) mod process;
 
 static RUNNING: Mutex<()> = Mutex::const_new(());
 const CACHE_VERSION: u32 = 9; // Change when the workload, output path or pass criteria change.
@@ -154,64 +156,310 @@ fn cache_path() -> Option<PathBuf> {
     Some(dir.join("hardware-tests.json"))
 }
 
+const CACHE_BYTES: u64 = 512 * 1024;
+const HISTORY_LIMIT: usize = 6;
+const HISTORY_FIELDS: &[&str] = &[
+    "label",
+    "status",
+    "name",
+    "profile",
+    "bit_depth",
+    "width",
+    "height",
+    "fps",
+    "audio",
+    "audio_device",
+    "vo",
+    "gpu_context",
+    "display_refresh",
+    "renderer",
+    "render_path",
+    "hardware",
+    "hwdec",
+    "decoder",
+    "hwdec_interop",
+    "copy_back",
+    "dropped",
+    "startup_dropped",
+    "total_dropped",
+    "avsync_p95_ms",
+    "realtime_ratio",
+    "cpu_share",
+    "system_busy_share",
+    "wall_seconds",
+    "reason",
+    "failure_kind",
+    "decoder_issue",
+    "decoder_detail",
+    "retry_issue",
+    "retry_detail",
+    "v4l2_unavailable",
+    "software_after_init",
+];
+
 #[derive(Serialize, Deserialize)]
 struct Cache {
     key: String,
     libraries: BTreeMap<PathBuf, Stamp>,
     evidence: BTreeMap<String, Value>,
+    #[serde(default)]
+    history: Vec<Value>,
+    #[serde(default)]
+    retained: bool,
 }
 
 impl Cache {
     fn matching(&self, key: &str) -> bool {
         self.key == key
-            && !self.libraries.is_empty()
+            // A run with no recorded dependencies can be diagnostic-only.
+            && (!self.libraries.is_empty() || self.evidence.is_empty())
             && self
                 .libraries
                 .iter()
                 .all(|(path, old)| stamp(path).as_ref() == Some(old))
     }
+
+    fn load(path: &Path, key: &str) -> Option<Self> {
+        let file = fs::File::open(path).ok()?;
+        if file.metadata().ok()?.len() > CACHE_BYTES {
+            return None;
+        }
+        let input = std::io::BufReader::new(file.take(CACHE_BYTES));
+        let mut cache: Self = serde_json::from_reader(input).ok()?;
+        if !cache.matching(key) {
+            return None;
+        }
+        cache.history.truncate(HISTORY_LIMIT);
+        Some(cache)
+    }
+
+    fn apply_evidence(&mut self, device: &mut Value) {
+        for &field in CACHE_FIELDS {
+            if let Some(value) = self.evidence.remove(field) {
+                device[field] = value;
+            }
+        }
+    }
+
+    fn retains(&self, device: &Value, video: &[Value]) -> bool {
+        let e = &self.evidence;
+        let old_tier = (
+            e.get("max_height").and_then(Value::as_u64).unwrap_or(0),
+            e.get("fps").and_then(Value::as_u64).unwrap_or(0),
+        );
+        let new_tier = (
+            device["max_height"].as_u64().unwrap_or(0),
+            device["fps"].as_u64().unwrap_or(0),
+        );
+        if !e.get("tested").is_some_and(|v| v == true)
+            || !e.get("recommended").is_some_and(|v| v == "video")
+            || !e.get("recommended_codec").is_some_and(|v| v == "h264")
+            || new_tier > old_tier
+        {
+            return false;
+        }
+        let Some(old_pass) = e.get("tests").and_then(Value::as_array).and_then(|rows| {
+            rows.iter()
+                .find(|row| verified_v4l2(row) && tier(row) == old_tier)
+        }) else {
+            return false;
+        };
+        let mut obstructed = false;
+        for row in video.iter().filter(|row| row["name"] == "h264") {
+            let (height, fps) = tier(row);
+            // Startup at a lower tier can prevent the run from even trying
+            // the previously verified tier with V4L2.
+            let relevant = height <= old_tier.0 && fps <= old_tier.1;
+            let init = row["failure_kind"] == "decoder_init"
+                || (row["status"] == "passed" && row["hwdec"] != V4L2_COPY);
+            let transient = init
+                && matches!(
+                    row["decoder_issue"].as_str(),
+                    Some("fallback" | "timeout" | "startup" | "release")
+                );
+            let software_after_init = row["software_after_init"] == true && row["hardware"] != true;
+            if row["decoder_issue"] == "unavailable"
+                || (verified_v4l2(row)
+                    && height >= old_tier.0
+                    && fps >= old_tier.1
+                    && row["width"].as_u64() >= old_pass["width"].as_u64())
+                || (row["status"] == "failed"
+                    && (row["failure_kind"] == "output"
+                        || (!transient && (row["hardware"] == true || row["hwdec"] == V4L2_COPY))
+                        || (relevant
+                            && row["failure_kind"] == "performance"
+                            && !software_after_init)))
+            {
+                return false;
+            }
+            obstructed |= relevant && (transient || software_after_init);
+        }
+        obstructed
+    }
+}
+
+fn tier(row: &Value) -> (u64, u64) {
+    (
+        row["height"].as_u64().unwrap_or(0),
+        row["fps"].as_u64().unwrap_or(0),
+    )
+}
+
+fn real_video_outputs(row: &Value) -> bool {
+    string(row["vo"].as_str()).is_some() && string(row["audio"].as_str()).is_some()
+}
+
+fn verified_v4l2(row: &Value) -> bool {
+    row["name"] == "h264"
+        && row["status"] == "passed"
+        && row["hardware"] == true
+        && row["hwdec"] == V4L2_COPY
+        && row["width"].as_u64().is_some_and(|width| width > 0)
+        && row["height"].as_u64().is_some_and(|height| height > 0)
+        && row["fps"].as_u64().is_some_and(|fps| fps > 0)
+        && real_video_outputs(row)
 }
 
 pub(super) fn restore(device: &mut Value, key: &str) {
-    let Some(file) = cache_path().and_then(|p| fs::File::open(p).ok()) else {
+    let Some(mut cache) = cache_path().and_then(|path| Cache::load(&path, key)) else {
         return;
     };
-    let Ok(mut cache) = serde_json::from_reader::<_, Cache>(file.take(512 * 1024)) else {
-        return;
-    };
-    if !cache.matching(key) {
-        return;
-    }
-    for &field in CACHE_FIELDS {
-        if let Some(value) = cache.evidence.remove(field) {
-            device[field] = value;
-        }
-    }
+    cache.apply_evidence(device);
+    device["benchmark_retained"] = json!(cache.retained);
+    device["benchmark_history"] = Value::Array(cache.history);
 }
 
-fn save(device: &Value, key: String, paths: BTreeSet<PathBuf>) -> Result<()> {
-    let Some(path) = cache_path() else {
+fn history_run(device: &Value, quick: bool, retained: bool) -> Value {
+    let tests: Vec<Value> = device["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            Value::Object(
+                HISTORY_FIELDS
+                    .iter()
+                    .filter_map(|&field| {
+                        let value = match row.get(field)? {
+                            Value::String(text) => {
+                                let end =
+                                    text.char_indices().nth(200).map_or(text.len(), |(i, _)| i);
+                                Value::String(text[..end].into())
+                            }
+                            value @ (Value::Bool(_) | Value::Number(_)) => value.clone(),
+                            _ => return None,
+                        };
+                        Some((field.into(), value))
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut run = json!({
+        "timestamp": std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
+        "quick": quick,
+        "retained": retained,
+        "recommended": device["recommended"],
+        "max_height": device["max_height"],
+        "fps": device["fps"],
+        "recommended_codec": device["recommended_codec"],
+    });
+    run["tests"] = Value::Array(tests);
+    run
+}
+
+fn record(device: &mut Value, key: String, paths: BTreeSet<PathBuf>, quick: bool) -> Result<()> {
+    record_at(device, key, paths, quick, cache_path().as_deref())
+}
+
+fn record_at(
+    device: &mut Value,
+    key: String,
+    paths: BTreeSet<PathBuf>,
+    quick: bool,
+    path: Option<&Path>,
+) -> Result<()> {
+    let Some(path) = path else {
+        let latest = history_run(device, quick, false);
+        device["benchmark_retained"] = json!(false);
+        device["benchmark_history"] = Value::Array(vec![latest]);
         return Ok(());
     };
-    let Some(libraries) = paths
+    let previous = Cache::load(path, &key);
+    let libraries = paths
         .into_iter()
         .map(|path| stamp(&path).map(|s| (path, s)))
-        .collect::<Option<_>>()
-    else {
-        return Ok(());
+        .collect::<Option<BTreeMap<_, _>>>()
+        .unwrap_or_default();
+    let video = device["tests"]
+        .as_array()
+        .and_then(|rows| rows.get(1..))
+        .unwrap_or_default();
+    let measured = device["tested"] == true && !libraries.is_empty();
+    let cacheable = measured && (video.is_empty() || video.iter().any(real_video_outputs));
+    // A decoder may time out before it delivers even one frame. That does
+    // not make the new run a pass, or invalidate a pass on the same outputs.
+    let retained = measured
+        && previous
+            .as_ref()
+            .is_some_and(|cache| cache.retains(device, video));
+    let latest = history_run(device, quick, retained);
+    let mut cache = match previous {
+        // Keep the original stamps: the new run did not verify this decoder.
+        Some(mut previous) if retained => {
+            previous.retained = true;
+            previous
+        }
+        previous => {
+            let (history, previous_libraries) = previous
+                .map(|cache| (cache.history, cache.libraries))
+                .unwrap_or_default();
+            Cache {
+                key,
+                libraries: if libraries.is_empty() {
+                    previous_libraries
+                } else {
+                    libraries
+                },
+                evidence: if cacheable {
+                    CACHE_FIELDS
+                        .iter()
+                        .filter_map(|&field| Some((field.into(), device.get(field)?.clone())))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                },
+                history,
+                retained: false,
+            }
+        }
     };
-    let cache = Cache {
-        key,
-        libraries,
-        evidence: CACHE_FIELDS
-            .iter()
-            .filter_map(|&f| Some((f.into(), device.get(f)?.clone())))
-            .collect(),
-    };
+    cache.history.insert(0, latest);
+    cache.history.truncate(HISTORY_LIMIT);
+
+    let result = save(path, &mut cache);
+    if retained {
+        cache.apply_evidence(device);
+    }
+    device["benchmark_retained"] = json!(retained);
+    device["benchmark_history"] = Value::Array(cache.history);
+    result
+}
+
+fn save(path: &Path, cache: &mut Cache) -> Result<()> {
+    // Keep on-disk and published history in sync if storage is tight.
+    let mut bytes = serde_json::to_vec(cache)?;
+    while bytes.len() as u64 > CACHE_BYTES {
+        cache
+            .history
+            .pop()
+            .context("benchmark evidence exceeds 512 KiB")?;
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, cache)?;
+    }
     let dir = path.parent().context("missing benchmark cache directory")?;
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut file, &cache)?;
+    file.write_all(&bytes)?;
     file.flush()?;
     file.as_file().sync_all()?;
     file.persist(path)?;
@@ -422,6 +670,8 @@ fn renderer<'a>(vo: Option<&str>, gl: Option<&'a str>, yu12: bool) -> (&'a str, 
     }
 }
 
+mod decoder;
+
 fn evaluate(
     m: &Measurement,
     sample: Option<Sample>,
@@ -448,21 +698,33 @@ fn evaluate(
     let hwdec = string(b.hwdec.as_deref());
     let ao = string(b.ao.as_deref());
     let vo = string(b.vo.as_deref());
-    let mut reason = None;
+    let mut failure = None;
     if m.end_reason != "eof" {
-        reason = Some(format!("mpv ended with {}", m.end_reason));
+        let kind = if ao.is_some() && (sample.is_none() || vo.is_some()) {
+            "performance"
+        } else {
+            "incomplete"
+        };
+        failure = Some((kind, "mpv ended before completing playback".into()));
+    } else if b.wall == 0.0 {
+        failure = Some(("incomplete", "mpv did not report playback data".into()));
     } else if ao.is_none() {
-        reason = Some("No real audio output opened".into());
+        failure = Some(("output", "No real audio output opened".into()));
+    } else if sample.is_some() && vo.is_none() {
+        failure = Some(("output", "No real video output opened".into()));
     } else if wall < if sample.is_some() { 3.8 } else { 1.4 }
         || b.position < if sample.is_some() { 5.7 } else { 2.0 }
         || !speed.is_some_and(|s| (0.975..=1.025).contains(&s))
         || !m.max_stall.is_some_and(|s| s <= 0.22)
     {
-        reason = Some("Sample did not sustain real-time playback".into());
+        failure = Some((
+            "performance",
+            "Sample did not sustain real-time playback".into(),
+        ));
     } else if !cpu.is_some_and(|s| (0.0..0.75).contains(&s))
         || !busy.is_some_and(|s| (0.0..0.90).contains(&s))
     {
-        reason = Some("Insufficient measured CPU headroom".into());
+        failure = Some(("performance", "Insufficient measured CPU headroom".into()));
     } else if let Some(s) = sample {
         if b.codec.as_deref() != Some(s.codec)
             || b.width != Some(s.width)
@@ -470,32 +732,45 @@ fn evaluate(
             || !b
                 .fps
                 .is_some_and(|fps| (fps - f64::from(s.fps)).abs() < 0.1)
-            || vo.is_none()
         {
-            reason = Some("Could not observe the expected video format and active output".into());
+            failure = Some((
+                "incomplete",
+                "Could not observe the expected video format and active output".into(),
+            ));
         } else if !s.fits(0, b.refresh.or(refresh))
             || (s.fps > 30 && b.refresh.or(refresh).is_none())
         {
-            reason = Some("Display refresh does not verify this frame rate".into());
+            failure = Some((
+                "output",
+                "Display refresh does not verify this frame rate".into(),
+            ));
         } else if !drops.is_some_and(|n| n as f64 / (played * f64::from(s.fps)) < 0.005) {
-            reason = Some(drops.map_or("Frame drops not reported".into(), |n| {
-                format!("Dropped frames after startup: {n}")
-            }));
+            failure = Some((
+                "performance",
+                drops.map_or("Frame drops not reported".into(), |n| {
+                    format!("Dropped frames after startup: {n}")
+                }),
+            ));
         } else if !m.av_p95.is_some_and(|p95| p95 < 0.080) || m.av_samples.unwrap_or(0) < 20 {
-            reason = Some("A/V sync did not meet the 80 ms limit or could not be measured".into());
+            failure = Some((
+                "performance",
+                "A/V sync did not meet the 80 ms limit or could not be measured".into(),
+            ));
         }
     }
-    (
-        reason,
-        json!({
-            "audio":ao,"audio_device":b.audio_device,"vo":vo,"gpu_context":b.context,
-            "hardware":hwdec.is_some(),"hwdec":hwdec,"decoder":b.decoder,"hwdec_interop":b.interop,
-            "copy_back":hwdec.filter(|s| s.ends_with("-copy")).map(|_| true),"dropped":drops,
-            "startup_dropped":absolute_drops(a),"total_dropped":absolute_drops(b),
-            "avsync_p95_ms":m.av_p95.map(|v| v * 1000.0),"realtime_ratio":speed,"cpu_share":cpu,
-            "system_busy_share":busy,"wall_seconds":wall,"display_refresh":b.refresh.or(refresh),
-        }),
-    )
+    let mut row = json!({
+        "audio":ao,"audio_device":b.audio_device,"vo":vo,"gpu_context":b.context,
+        "hardware":hwdec.is_some(),"hwdec":hwdec,"decoder":b.decoder,"hwdec_interop":b.interop,
+        "copy_back":hwdec.filter(|s| s.ends_with("-copy")).map(|_| true),"dropped":drops,
+        "startup_dropped":absolute_drops(a),"total_dropped":absolute_drops(b),
+        "avsync_p95_ms":m.av_p95.map(|v| v * 1000.0),"realtime_ratio":speed,"cpu_share":cpu,
+        "system_busy_share":busy,"wall_seconds":wall,"display_refresh":b.refresh.or(refresh),
+    });
+    let reason = failure.map(|(kind, reason)| {
+        row["failure_kind"] = json!(kind);
+        reason
+    });
+    (reason, row)
 }
 
 fn option(command: &mut Command, key: &str, value: &std::ffi::OsStr) {
@@ -504,33 +779,23 @@ fn option(command: &mut Command, key: &str, value: &std::ffi::OsStr) {
     command.arg(arg);
 }
 
-fn evidence_log(log: &str) -> Option<String> {
-    log.lines().rev().map(str::trim).find_map(|line| {
-        let (_, msg) = line.split_once("] ")?;
-        // The measurement JSON includes a "busy" counter, not a device error.
-        if msg.contains("LINEUP_MEASURE ") {
-            return None;
-        }
-        let lowercase = msg.to_ascii_lowercase();
-        (lowercase.contains("failed")
-            || lowercase.contains("permission denied")
-            || lowercase.contains("busy")
-            || lowercase.contains("no video")
-            || lowercase.contains("playback open error")
-            || lowercase.contains("not found"))
-        .then(|| msg.chars().take(200).collect())
-    })
+struct Outputs<'a> {
+    device: &'a Value,
+    audio: Option<&'a str>,
 }
 
 async fn trial(
     exe: &Path,
     work: &Path,
-    device: &Value,
+    outputs: &Outputs<'_>,
     sample: Option<Sample>,
     hwdec: &str,
     cores: usize,
     paths: &mut BTreeSet<PathBuf>,
 ) -> Result<Value> {
+    let device = outputs.device;
+    let stateful = sample.is_some_and(|s| s.codec == "h264") && hwdec == V4L2_H264_CANDIDATES;
+    let witness = stateful.then(|| work.join("v4l2-witness"));
     let mut input = work.join("sample.mp4");
     tokio::fs::write(&input, sample.unwrap_or(BASELINE).bytes).await?;
     let mut command = Command::new(exe);
@@ -550,9 +815,15 @@ async fn trial(
         "--idle=yes",
         "--keep-open=no",
         "--really-quiet=no",
-        "--msg-level=all=warn,measure=info,vo=debug,cplayer=info",
         "--msg-color=no",
     ]);
+    if let Some(path) = &witness {
+        command.env("LINEUP_BENCH_V4L2_WITNESS", path);
+        command.arg("--msg-level=all=warn,measure=info,vo=debug,cplayer=info,vd=info");
+    } else {
+        command.env_remove("LINEUP_BENCH_V4L2_WITNESS");
+        command.arg("--msg-level=all=warn,measure=info,vo=debug,cplayer=info");
+    }
     option(
         &mut command,
         "--script=",
@@ -630,6 +901,8 @@ async fn trial(
     }
     if env::var_os("LINEUP_NULL_AUDIO").is_some_and(|v| v == "1") {
         command.arg("--ao=null");
+    } else if let Some(id) = outputs.audio {
+        command.arg(format!("--audio-device={id}"));
     } else if device["output"] == "drm"
         || (device["output"] == "headless"
             && ["WAYLAND_DISPLAY", "DISPLAY"]
@@ -640,91 +913,41 @@ async fn trial(
     }
     command.arg("--").arg(input);
     let label = sample.map_or_else(|| "Audio · AAC-LC".into(), Sample::label);
-    let output = match timeout(Duration::from_secs(seconds + 6), command.output()).await {
-        Ok(result) => result.context("could not execute mpv")?,
-        Err(_) => {
-            return Ok(if hwdec == V4L2_H264_CANDIDATES {
-                json!({"label":label,"status":"failed",
-                    "reason":"V4L2 playback attempt timed out","v4l2_unavailable":true})
-            } else {
-                json!({"label":label,"status":"failed","reason":"mpv timed out"})
-            });
-        }
+    let attempt = decoder::Attempt {
+        stateful,
+        sample,
+        cores,
+        refresh: device["display_refresh"].as_f64(),
+        require_full_size,
+        queued_seconds: queued.then_some(seconds),
+        yu12,
+        label: &label,
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let lines = stdout.lines().chain(stderr.lines());
-    let gl = lines.clone().find_map(|line| {
-        line.split_once("GL_RENDERER='")
-            .and_then(|(_, s)| s.split_once('\''))
-            .map(|(name, _)| name)
-    });
-    let result: Option<Measurement> = lines
-        .filter_map(|line| line.split_once("LINEUP_MEASURE "))
-        .find_map(|(_, data)| serde_json::from_str(data).ok());
-    let output_error = || evidence_log(&stderr).or_else(|| evidence_log(&stdout));
-    let Some(result) = result else {
-        return Ok(json!({
-            "label": label, "status": "failed",
-            "reason": output_error()
-                .unwrap_or_else(|| format!("mpv did not report playback data ({})", output.status)),
-        }));
-    };
-    let (reason, mut row) = evaluate(&result, sample, cores, device["display_refresh"].as_f64());
-    let reason = if row["audio"].is_null() || (sample.is_some() && row["vo"].is_null()) {
-        output_error().or(reason)
-    } else {
-        reason
-    }
-    .or_else(|| {
-        (require_full_size && sample.is_some_and(|s| !result.has_full_size_video(s)))
-            .then(|| "Full-size video output was not observed after startup".into())
-    })
-    .or_else(|| {
-        (queued
-            && (result.last.position < seconds as f64 - 0.3
-                || result.last.wall - result.first.wall < seconds as f64 - 2.2))
-            .then(|| "Did not complete sustained high-frame-rate playback".into())
-    })
-    .or_else(|| {
-        // The extra queue does not verify playback on a fallback path.
-        (queued
-            && [&result.first, &result.last]
-                .iter()
-                .any(|p| p.vo.as_deref() != Some("drm") || p.hwdec.as_deref() != Some(V4L2_COPY)))
-        .then(|| "Queued playback did not use the DRM V4L2 path".into())
-    })
-    .or_else(|| (!output.status.success()).then(|| format!("mpv exited with {}", output.status)));
-    if require_full_size {
-        row["presentation_size"] = json!({
-            "first": result.first.presentation_size,
-            "last": result.last.presentation_size,
-        });
-    }
-    let (name, render_path) = renderer(result.last.vo.as_deref(), gl, yu12);
-    for lib in result.dependencies {
-        if let Some(parent) = lib.parent() {
-            paths.insert(parent.to_path_buf());
+    let mut retry = None;
+    loop {
+        if let Some(path) = &witness {
+            tokio::fs::write(path, b"").await?;
         }
-        paths.insert(lib);
-    }
-    row["label"] = json!(label);
-    row["status"] = json!(if reason.is_none() { "passed" } else { "failed" });
-    row["reason"] = json!(reason);
-    if let Some(s) = sample {
-        if hwdec == V4L2_H264_CANDIDATES
-            && string(result.first.vo.as_deref()).is_some()
-            && result.first.hwdec.as_deref() != Some(V4L2_COPY)
-            && result.last.hwdec.as_deref() != Some(V4L2_COPY)
-        {
-            // mpv presented frames, but had to use another decoder to do so.
-            row["v4l2_unavailable"] = json!(true);
+        let output = process::execute(&mut command, Duration::from_secs(seconds + 6)).await?;
+        let witnessed = if let Some(path) = &witness {
+            tokio::fs::read(path).await?
+        } else {
+            Vec::new()
+        };
+        let (mut row, issue) = attempt.finish(output.as_ref(), &witnessed, paths);
+        if retry.is_none() && issue.is_some_and(decoder::Issue::transient) {
+            retry = issue;
+            // execute has reaped mpv, including after a timeout. Give the
+            // kernel decoder a moment to settle before starting it again.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        } else {
+            if let Some(issue) = retry {
+                row["retry_issue"] = json!(issue.code());
+                row["retry_detail"] = json!(issue.detail);
+            }
+            return Ok(row);
         }
-        row["width"] = json!(s.width);
-        row["renderer"] = json!(name);
-        row["render_path"] = json!(render_path);
     }
-    Ok(row)
 }
 
 fn rank(trial: &ResultRow) -> (u32, u32, bool, bool) {
@@ -873,25 +1096,38 @@ pub(super) async fn run(request: Value) -> Result<Value> {
     let codecs: Vec<Codec> = serde_json::from_value(device["codecs"].take())?;
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let mut libraries = BTreeSet::new();
-    let audio = trial(
-        &player,
-        workspace.path(),
-        &device,
-        None,
-        AUTO_SAFE,
-        cores,
-        &mut libraries,
-    )
-    .await?;
+    let mut outputs = Outputs {
+        device: &device,
+        audio: device["auto_audio_device"].as_str(),
+    };
+    let audio = loop {
+        let row = trial(
+            &player,
+            workspace.path(),
+            &outputs,
+            None,
+            AUTO_SAFE,
+            cores,
+            &mut libraries,
+        )
+        .await?;
+        // A connected HDMI sink can be busy. Test the system default once
+        // instead, then use that same route for all remaining video trials.
+        if outputs.audio.is_some() && row["audio"].is_null() {
+            outputs.audio = None;
+            continue;
+        }
+        break row;
+    };
     // Include VA-API advertisements when selecting the startup tier, without
     // loading vendor libraries on the fast synchronous probe.
     let (codecs, vaapi) = tokio::task::spawn_blocking(move || va::query(codecs)).await?;
-    device["vaapi"] = vaapi;
     let mut results = Vec::new();
     if device["display"] == true {
         let height = device["display_height"].as_u64().unwrap_or_default();
         let mut refresh = device["display_refresh"].as_f64();
         let mut h264_hwdec = super::hwdec_candidates(&device);
+        let mut software_after_init = false;
         let mut candidates = video_candidates(quick, cores, &codecs).iter().copied();
         while let Some(sample) = candidates.find(|s| s.fits(height, refresh)) {
             let hwdec = if sample.codec == "h264" {
@@ -899,10 +1135,10 @@ pub(super) async fn run(request: Value) -> Result<Value> {
             } else {
                 AUTO_SAFE
             };
-            let row = trial(
+            let mut row = trial(
                 &player,
                 workspace.path(),
-                &device,
+                &outputs,
                 Some(sample),
                 hwdec,
                 cores,
@@ -912,9 +1148,13 @@ pub(super) async fn run(request: Value) -> Result<Value> {
             if !row["vo"].is_null() {
                 refresh = row["display_refresh"].as_f64().or(refresh);
             }
+            if sample.codec == "h264" && software_after_init && row["hardware"] != true {
+                row["software_after_init"] = json!(true);
+            }
             if row["v4l2_unavailable"] == true {
-                // Don't retry a non-starting decoder on every tier. A test
-                // that decoded frames but missed timing keeps acceleration eligible.
+                // Bound retries across the run. A subsequent software timing
+                // failure says nothing about the unavailable hardware path.
+                software_after_init = row["decoder_issue"] != "unavailable";
                 h264_hwdec = AUTO_SAFE;
             }
             let result = ResultRow { sample, row };
@@ -932,17 +1172,10 @@ pub(super) async fn run(request: Value) -> Result<Value> {
         key == current_key,
         "Outputs or player changed during testing; run the test again"
     );
+    device["vaapi"] = vaapi;
     verdict(&mut device, codecs, audio, &results);
-    // An output that never opened isn't a measured video limit. A timeout on
-    // one tier, however, shouldn't discard evidence from other measured tiers.
-    let video_measured = results.is_empty()
-        || results
-            .iter()
-            .any(|t| !t.row["vo"].is_null() && !t.row["audio"].is_null());
-    if device["tested"] == true && !libraries.is_empty() && video_measured {
-        if let Err(err) = save(&device, key, libraries) {
-            device["benchmark_cache_error"] = json!(err.to_string());
-        }
+    if let Err(err) = record(&mut device, key, libraries, quick) {
+        device["benchmark_cache_error"] = json!(err.to_string());
     }
     Ok(device)
 }
@@ -1007,14 +1240,6 @@ mod tests {
             drawn: full,
         });
         assert!(m.has_full_size_video(sample));
-    }
-
-    #[test]
-    fn audio_diagnostics_ignore_measurement_counters() {
-        let report = r#"[measure] LINEUP_MEASURE {"first":{"busy":123}}"#;
-        assert_eq!(evidence_log(report), None);
-        let log = format!("[ao/alsa] Device busy\n{report}");
-        assert_eq!(evidence_log(&log).as_deref(), Some("Device busy"));
     }
 
     #[test]
@@ -1202,20 +1427,237 @@ mod tests {
         assert_eq!(device["tests"][1]["hardware"], false);
     }
 
+    fn cache_record(path: &Path, lib: &Path, device: &mut Value, quick: bool) {
+        record_at(
+            device,
+            "session-A".into(),
+            BTreeSet::from([lib.into()]),
+            quick,
+            Some(path),
+        )
+        .unwrap();
+    }
+
+    fn cached_video(fps: u64) -> Value {
+        json!({
+            "tested": true, "recommended": "video", "max_height": 1080, "fps": fps,
+            "recommended_codec": "h264", "reason": "Verified V4L2 playback",
+            "tests": [
+                {"label": "Audio", "status": "passed", "audio": "alsa"},
+                {"name": "h264", "status": "passed", "width": 1920, "height": 1080, "fps": fps,
+                 "hardware": true, "hwdec": V4L2_COPY, "audio": "alsa", "vo": "drm"}
+            ]
+        })
+    }
+
+    fn fallback_video() -> Value {
+        json!({
+            "tested": true, "recommended": "video", "max_height": 1080, "fps": 30,
+            "recommended_codec": "h264", "reason": "Verified software playback",
+            "tests": [
+                {"label": "Audio", "status": "passed", "audio": "alsa"},
+                {"name": "h264", "status": "failed", "width": 1280, "height": 720, "fps": 30,
+                 "audio": "alsa", "vo": "drm", "failure_kind": "decoder_init",
+                 "decoder_issue": "fallback", "decoder_detail": "Decoder did not activate",
+                 "retry_issue": "startup", "dropped": 7, "avsync_p95_ms": 84.2,
+                 "presentation_size": {"last": {"drawn": [1280, 720]}}},
+                {"name": "h264", "status": "passed", "width": 1920, "height": 1080, "fps": 30,
+                 "hardware": false, "audio": "alsa", "vo": "drm", "software_after_init": true},
+                {"name": "h264", "status": "failed", "width": 1920, "height": 1080, "fps": 60,
+                 "failure_kind": "incomplete", "software_after_init": true}
+            ]
+        })
+    }
+
     #[test]
     fn cache_invalidation_checks_output_key_and_loaded_library_builds() {
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware-tests.json");
         let lib = dir.path().join("libavcodec.so.62");
         fs::write(&lib, "old build").unwrap();
-        let cache = Cache {
+        fs::write(
+            &path,
+            json!({
+                "key": "session-A",
+                "libraries": BTreeMap::from([(lib.clone(), stamp(&lib).unwrap())]),
+                "evidence": cached_video(60),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cache = Cache::load(&path, "session-A").expect("valid v9 cache");
+        let mut restored = json!({});
+        cache.apply_evidence(&mut restored);
+        assert_eq!(restored["tests"][1]["hwdec"], V4L2_COPY);
+        assert!(Cache::load(&path, "session-B").is_none());
+        fs::write(&lib, "a different build").unwrap();
+        assert!(Cache::load(&path, "session-A").is_none());
+    }
+
+    #[test]
+    fn transient_decoder_failure_keeps_verified_v4l2_and_records_raw_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware-tests.json");
+        let hwlib = dir.path().join("libavcodec.so");
+        let swlib = dir.path().join("libsoftware.so");
+        fs::write(&hwlib, "hardware build").unwrap();
+        fs::write(&swlib, "software build").unwrap();
+        cache_record(&path, &hwlib, &mut cached_video(60), false);
+
+        let mut device = fallback_video();
+        cache_record(&path, &swlib, &mut device, true);
+        assert_eq!(device["benchmark_retained"], true);
+        assert_eq!(device["fps"], 60);
+        assert_eq!(device["tests"][1]["hwdec"], V4L2_COPY);
+        let latest = &device["benchmark_history"][0];
+        assert_eq!(latest["fps"], 30);
+        assert_eq!(latest["quick"], true);
+        assert_eq!(latest["retained"], true);
+        assert_eq!(latest["tests"][1]["decoder_issue"], "fallback");
+        assert_eq!(latest["tests"][1]["retry_issue"], "startup");
+        assert_eq!(latest["tests"][1]["dropped"], 7);
+        assert_eq!(latest["tests"][1]["avsync_p95_ms"], 84.2);
+        assert!(latest["tests"][1].get("presentation_size").is_none());
+
+        let cache = Cache::load(&path, "session-A").unwrap();
+        assert!(cache.retained);
+        assert_eq!(cache.history[1]["fps"], 60);
+        assert_eq!(
+            cache.libraries,
+            BTreeMap::from([(hwlib.clone(), stamp(&hwlib).unwrap())])
+        );
+        fs::remove_file(hwlib).unwrap();
+        assert!(Cache::load(&path, "session-A").is_none());
+        let mut device = fallback_video();
+        cache_record(&path, &swlib, &mut device, true);
+        assert_eq!(device["benchmark_retained"], false);
+        assert_eq!(device["fps"], 30);
+        assert!(device["benchmark_history"].get(1).is_none());
+    }
+
+    #[test]
+    fn decoder_history_does_not_override_real_failures_or_new_verified_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware-tests.json");
+        let lib = dir.path().join("libavcodec.so");
+        fs::write(&lib, "build").unwrap();
+
+        for (kind, issue, hardware) in [
+            ("decoder_init", "unavailable", false),
+            ("performance", "", true),
+            ("output", "", false),
+        ] {
+            cache_record(&path, &lib, &mut cached_video(60), false);
+            let mut device = fallback_video();
+            let row = &mut device["tests"][1];
+            row["failure_kind"] = json!(kind);
+            row["decoder_issue"] = json!(issue);
+            row["hardware"] = json!(hardware);
+            if hardware {
+                row["hwdec"] = json!(V4L2_COPY);
+            }
+            cache_record(&path, &lib, &mut device, true);
+            assert_eq!(device["benchmark_retained"], false, "{kind}: {issue}");
+            assert_eq!(device["fps"], 30);
+            assert_eq!(Cache::load(&path, "session-A").unwrap().evidence["fps"], 30);
+        }
+
+        cache_record(&path, &lib, &mut cached_video(30), false);
+        let mut better = fallback_video();
+        better["tests"][2] = cached_video(60)["tests"][1].clone();
+        better["fps"] = json!(60);
+        cache_record(&path, &lib, &mut better, true);
+        assert_eq!(better["benchmark_retained"], false);
+        assert_eq!(better["tests"][2]["hwdec"], V4L2_COPY);
+    }
+
+    #[test]
+    fn decoder_timeout_before_first_frame_is_not_a_display_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware-tests.json");
+        let lib = dir.path().join("libavcodec.so");
+        fs::write(&lib, "build").unwrap();
+        cache_record(&path, &lib, &mut cached_video(60), false);
+        let mut device = json!({
+            "tested": true, "recommended": "audio", "max_height": 0, "fps": 0,
+            "tests": [
+                {"label": "Audio", "status": "passed", "audio": "alsa"},
+                {"name": "h264", "height": 720, "fps": 30, "status": "failed",
+                 "failure_kind": "decoder_init", "decoder_issue": "timeout"}
+            ]
+        });
+        let mut timeout = device.clone();
+        cache_record(&path, &lib, &mut timeout, true);
+        assert_eq!(timeout["benchmark_retained"], true);
+        assert_eq!(timeout["fps"], 60);
+        assert_eq!(timeout["benchmark_history"][0]["recommended"], "audio");
+        assert_eq!(
+            timeout["benchmark_history"][0]["tests"][1]["decoder_issue"],
+            "timeout"
+        );
+
+        device["tests"][1]["failure_kind"] = json!("output");
+        device["tests"][1]["decoder_issue"] = Value::Null;
+        cache_record(&path, &lib, &mut device, true);
+        let mut cache = Cache::load(&path, "session-A").unwrap();
+        let mut restored = json!({"tested": false});
+        cache.apply_evidence(&mut restored);
+        assert_eq!(restored["tested"], false);
+        assert_eq!(cache.history[0]["recommended"], "audio");
+        assert_eq!(cache.history[0]["retained"], false);
+        assert_eq!(cache.history[1]["retained"], true);
+        assert_eq!(cache.history[2]["recommended"], "video");
+        assert!(Cache::load(&path, "session-B").is_none());
+    }
+
+    #[test]
+    fn cache_history_keeps_only_the_six_most_recent_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware-tests.json");
+        let lib = dir.path().join("libavcodec.so");
+        fs::write(&lib, "build").unwrap();
+        for dropped in 0..8 {
+            let mut device = cached_video(60);
+            device["tests"][1]["dropped"] = json!(dropped);
+            cache_record(&path, &lib, &mut device, dropped % 2 == 0);
+        }
+        let cache = Cache::load(&path, "session-A").unwrap();
+        let drops: Vec<_> = cache
+            .history
+            .iter()
+            .map(|run| run["tests"][1]["dropped"].as_u64().unwrap())
+            .collect();
+        assert_eq!(drops, [7, 6, 5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn oversized_cache_drops_old_diagnostics_before_newer_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware-tests.json");
+        let lib = dir.path().join("libavcodec.so");
+        fs::write(&lib, "build").unwrap();
+        let mut evidence = BTreeMap::from([("recommended".into(), json!("video"))]);
+        evidence.insert(
+            "reason".into(),
+            Value::String("x".repeat(CACHE_BYTES as usize - 1024)),
+        );
+        let mut cache = Cache {
             key: "session-A".into(),
             libraries: BTreeMap::from([(lib.clone(), stamp(&lib).unwrap())]),
-            evidence: BTreeMap::new(),
+            evidence,
+            history: vec![
+                json!({"timestamp": 2, "recommended": "video"}),
+                json!({"timestamp": 1, "tests": vec![json!({"reason": "x".repeat(200)}); 9]}),
+            ],
+            retained: false,
         };
-        assert!(cache.matching("session-A"));
-        assert!(!cache.matching("session-B"));
-        fs::write(&lib, "a different build").unwrap();
-        assert!(!cache.matching("session-A"));
+        save(&path, &mut cache).unwrap();
+        let restored = Cache::load(&path, "session-A").unwrap();
+        assert_eq!(restored.evidence["recommended"], "video");
+        assert_eq!(
+            restored.history,
+            [json!({"timestamp": 2, "recommended": "video"})]
+        );
     }
 
     #[test]

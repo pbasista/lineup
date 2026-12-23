@@ -198,11 +198,13 @@ export function time(seconds) {
   return value >= 3600 ? `${wholeNumber.format(Math.floor(value / 3600))}:${clockDigits.format(minute)}:${second}` : `${wholeNumber.format(minute)}:${second}`;
 }
 
+const byteUnits = [t('unit|B'), t('unit|KiB'), t('unit|MiB'), t('unit|GiB'), t('unit|TiB')];
+
 export function bytes(size) {
   if (!Number.isFinite(size)) return t('Not reported');
-  if (size < 1024) return `${wholeNumber.format(size)} B`;
-  const unit = Math.min(4, Math.floor(Math.log(size) / Math.log(1024)));
-  return `${fileSize.format(size / 1024 ** unit)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]}`;
+  if (size < 1024) return `${wholeNumber.format(size)} ${byteUnits[0]}`;
+  const unit = Math.min(byteUnits.length - 1, Math.floor(Math.log(size) / Math.log(1024)));
+  return `${fileSize.format(size / 1024 ** unit)} ${byteUnits[unit]}`;
 }
 
 export function Artwork({ item, large = false }) {

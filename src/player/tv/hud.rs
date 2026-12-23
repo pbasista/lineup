@@ -103,10 +103,11 @@ impl<'a, const N: usize> QueueCard<&'a str, N> {
                 p.text,
                 alpha,
             );
+            let hint = lang.tr("Add a clip in the browser.");
             ass.text(
                 Rect(x + 17, y + 99, w - 34, 28),
-                20,
-                lang.tr("Add a clip in the browser."),
+                text_size(hint, w - 34, 20),
+                hint,
                 p.muted,
                 alpha,
             );
@@ -159,10 +160,11 @@ impl<'a, const N: usize> QueueCard<&'a str, N> {
             }
         }
         if self.focus.is_some() {
+            let navigation = lang.tr(CLIP_NAVIGATION);
             ass.text(
                 Rect(x + 17, y + h - 25, w - 34, 24),
-                17,
-                lang.tr(CLIP_NAVIGATION),
+                text_size(navigation, w - 34, 17),
+                navigation,
                 p.accent,
                 alpha,
             );
@@ -305,7 +307,14 @@ impl<'a> Welcome<&'a str> {
         let has_qr = qr.draw(ass, address.qr_url(), (MARGIN + 13, 154), 4);
         let x = if has_qr { 252 } else { MARGIN + 24 };
         let w = 704 - x;
-        ass.fit_text(Rect(x, 156, w, 36), 27, address.heading(lang), p.text, 0);
+        let heading = address.heading(lang);
+        ass.text(
+            Rect(x, 156, w, 36),
+            text_size(heading, w, 27),
+            heading,
+            p.text,
+            0,
+        );
         ass.paragraph(
             Rect(x, 197, w, 46),
             20,
@@ -331,7 +340,14 @@ impl<'a> Welcome<&'a str> {
             0,
         );
         if address.local {
-            ass.fit_text(Rect(x, 282, w, 28), 20, lang.tr(PHONE_SETUP), p.muted, 0);
+            ass.paragraph(
+                Rect(x, 282, w, 46),
+                20,
+                23,
+                lang.tr(PHONE_SETUP),
+                p.muted,
+                0,
+            );
         }
         let details_y = (244 + used + 12).max(335);
         ass.rect(Rect(MARGIN, details_y, 674, 1), p.rail, 0);

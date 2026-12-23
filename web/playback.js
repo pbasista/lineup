@@ -1,7 +1,7 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
 import { cachedMediaFor, command, photoRequest, usePhotoQuery } from './api.js';
 import { Artwork, CachedDownload, Choice, Icon, IconButton, LiveBadge, PlaybackCache, PlaybackModePicker, time } from './ui.js';
-import { codecName, hasPlayback, join, playbackDecoding, playbackVideo, playerStatus, recommendationTitle, videoTier } from './capability.js';
+import { activeAudioOutput, codecName, hasPlayback, join, playbackDecoding, playbackVideo, playerStatus, recommendationTitle, videoTier } from './capability.js';
 import { sponsorLabel } from './sponsorblock.js';
 import { locale, mark, message as systemMessage, n, t } from './i18n.js';
 
@@ -283,6 +283,7 @@ export function NowPlaying({ item, player = {}, settings = {}, device, connected
   const media = cachedMediaFor(item, cacheDownloads);
   const quality = video && videoTier(player.height, player.fps);
   const playback = active && join(codecName(player.codec), playbackDecoding(player, video));
+  const sink = activeAudioOutput(player);
   const title = item?.title || (item ? item.id : t('Nothing playing'));
   const immich = item?.provider === 'immich';
   const liveWarning = live && (player.status === 'playing' || player.status === 'buffering') && player.live_warning;
@@ -311,7 +312,8 @@ export function NowPlaying({ item, player = {}, settings = {}, device, connected
         <h2>${youtubeUrl && !uploadDate ? html`<a class="now-youtube" href=${youtubeUrl} target="_blank" rel="noreferrer"
           aria-label=${t('{title} · Watch on YouTube (opens in a new tab)', { title })} title=${t('Watch on YouTube (opens in a new tab)')}>${title}</a>` : title}</h2>
         <p class="muted now-meta">${item ? join(immich ? t('Immich video') : item.channel, playback) : html`<${PlayerReadiness} ...${{ device, settings, connected }} />`}</p>
-        ${active && player.audio_sink && html`<p class="muted now-meta">${player.audio_sink}</p>`}
+        ${sink && html`<p class="muted now-meta" title=${join(t('Active audio output'), settings.audio_device === 'auto' && t('Automatic'), sink)}>
+          <${Icon} name="speaker" /> ${sink}</p>`}
       </div>
     </div>
     <div class="now-bottom">
@@ -487,6 +489,7 @@ function PlaybackPhotos({ presentation, immich, active, connected, showPhotos, n
       <button type="button" class="home-open-photos" title=${t('Open Photos')} aria-label=${t('Browse Photos')} onClick=${showPhotos}><${Icon} name="photo" />${t('verb|Browse')}</button>
     </div>
     ${live && presentation.title && presentation.title !== title && html`<small class="muted home-photo-title" dir="auto" title=${presentation.title}>${presentation.title}</small>`}
+    ${live && presentation.audio_sink && html`<small class="muted home-photo-title">${t('Active audio output')}: ${presentation.audio_sink}</small>`}
     ${options.length > 1 && html`<form class="home-photo-picker" onSubmit=${play}>
       <${Choice} value=${show?.id ?? ''} label=${t('Saved slideshow')} options=${options} update=${setPicked} disabled=${busy || !connected} />
       <${IconButton} icon="play" className="primary" type="submit" label=${show ? t('Show {name} on TV', { name: show.name }) : t('Show slideshow on TV')} disabled=${!show || busy || !connected} />

@@ -1,8 +1,8 @@
 use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
 
-use tokio::{process::Command, time::timeout};
+use tokio::process::Command;
 
-use super::benchmark::H264_720P30;
+use super::benchmark::{H264_720P30, process};
 
 // A normal mpv EOF or software fallback does not produce this exit status.
 const VERIFIED_EXIT: i32 = 42;
@@ -43,11 +43,9 @@ pub(super) async fn verify(exe: &Path) -> bool {
     }
     let mut script_arg = OsString::from("--script=");
     script_arg.push(script);
-    let Ok(mut child) = Command::new(exe)
-        .kill_on_drop(true)
+    let mut command = Command::new(exe);
+    command
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .args([
             "--no-config",
             "--no-ytdl",
@@ -71,19 +69,10 @@ pub(super) async fn verify(exe: &Path) -> bool {
         ])
         .arg(script_arg)
         .arg("--")
-        .arg(input)
-        .spawn()
-    else {
-        return false;
-    };
-    match timeout(Duration::from_secs(4), child.wait()).await {
-        Ok(result) => result.is_ok_and(|status| status.code() == Some(VERIFIED_EXIT)),
-        Err(_) => {
-            let _ = child.start_kill();
-            // Reap the child when possible without letting a wedged kernel
-            // driver extend the probe indefinitely.
-            let _ = timeout(Duration::from_millis(250), child.wait()).await;
-            false
-        }
-    }
+        .arg(input);
+    // A cancelled smoke check can otherwise overlap the first measured trial.
+    matches!(
+        process::execute(&mut command, Duration::from_secs(4)).await,
+        Ok(Some(output)) if output.status.code() == Some(VERIFIED_EXIT)
+    )
 }

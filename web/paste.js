@@ -314,7 +314,9 @@ export function PasteBox({ playlists, run, notify, active, showPlayback, inLibra
   }
 
   const immediate = pasted && singleClip(links);
-  const heading = (!inLibrary || !targetKey) && html`${headingBefore}<bdi>${destinationName}</bdi>${headingAfter}`;
+  const heading = (!inLibrary || !targetKey) && (target === 'standalone'
+    ? t('Add to queue')
+    : html`${headingBefore}<bdi>${destinationName}</bdi>${headingAfter}`);
 
   return html`<div class=${inLibrary ? 'paste playlist-paste' : 'card paste playback-paste'}>
     ${!inLibrary && html`<div class="paste-head"><h2 title=${destinationName}>${heading}</h2>${!disabledGlobalPaste && html`<span class="keyboard-hint">${t('Paste anywhere')}</span>`}</div>`}

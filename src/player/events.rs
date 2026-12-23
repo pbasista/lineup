@@ -4,9 +4,9 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::Instant};
 
 use super::{
-    AUDIO_PREROLL, Active, AudioHandoff, DIAGNOSTIC_PROPERTIES, LIVE_VIDEO_DECODE_ERROR,
-    LIVE_VIDEO_LIMIT_ERROR, LOAD_PROPERTIES, Mpv, Output, PREFETCH_GUARD_ID, Preroll,
-    START_AT_TIMEOUT, START_FRAME_GRACE, SeekPhase, Session, active_pcm, gl_path,
+    AUDIO_PREROLL, Active, AudioFallback, AudioHandoff, DIAGNOSTIC_PROPERTIES,
+    LIVE_VIDEO_DECODE_ERROR, LIVE_VIDEO_LIMIT_ERROR, LOAD_PROPERTIES, Mpv, Output,
+    PREFETCH_GUARD_ID, Preroll, START_AT_TIMEOUT, START_FRAME_GRACE, SeekPhase, Session, gl_path,
     observed_properties, stateful_v4l2,
 };
 
@@ -123,6 +123,9 @@ impl Session {
         else {
             return Ok(false);
         };
+        if name == "current-ao" && self.probe_audio_fallback(data, mpv).await? {
+            return Ok(false);
+        }
         self.observe_decoder(name, data, mpv);
         if name == "paused-for-cache"
             && let Some(paused) = data.as_bool()
@@ -160,6 +163,22 @@ impl Session {
         ))
     }
 
+    async fn probe_audio_fallback(&mut self, ao: &Value, mpv: &mut Mpv) -> io::Result<bool> {
+        let AudioFallback::Preferred(probe) = mpv.audio_fallback else {
+            return Ok(false);
+        };
+        if ao != "null" || !self.active.as_ref().is_some_and(|a| a.started) {
+            return Ok(false);
+        }
+        // A notification can have been queued by the outgoing file or
+        // device. Confirm that the currently requested route is still null.
+        if probe.is_none() {
+            let request = mpv.send(json!(["get_property", "current-ao"])).await?;
+            mpv.audio_fallback = AudioFallback::Preferred(Some(request));
+        }
+        Ok(true)
+    }
+
     fn observe_decoder(&mut self, name: &str, data: &Value, mpv: &mut Mpv) {
         if name == "hwdec-current" && stateful_v4l2(data) {
             mpv.stateful = true;
@@ -181,6 +200,17 @@ impl Session {
         mpv: &mut Mpv,
         tx: &mpsc::Sender<Value>,
     ) -> io::Result<bool> {
+        if matches!(mpv.audio_fallback, AudioFallback::Preferred(Some(probe)) if probe == request) {
+            mpv.audio_fallback = AudioFallback::Preferred(None);
+            if self.active.as_ref().is_some_and(|a| a.started) {
+                if message["data"] == "null" {
+                    self.fallback_audio(mpv).await?;
+                } else {
+                    self.update_property("current-ao", &message["data"]);
+                }
+            }
+            return Ok(false);
+        }
         let Some(active) = &mut self.active else {
             return Ok(false);
         };
@@ -238,11 +268,17 @@ impl Session {
         mpv: &mut Mpv,
         tx: &mpsc::Sender<Value>,
     ) -> io::Result<bool> {
+        let data = &message["data"];
+        if name == "current-ao"
+            && message["error"] == "success"
+            && self.probe_audio_fallback(data, mpv).await?
+        {
+            return Ok(false);
+        }
         let active = self
             .active
             .as_mut()
             .expect("property refresh belongs to the active file");
-        let data = &message["data"];
         if name == "track-list" {
             active.tracks_checked = true;
             if let Some(error) = track_error(active, mpv, data) {
@@ -296,15 +332,11 @@ impl Session {
             trace.mpv_event(event);
         }
         let mut clock_running = false;
-        if matches!(event, "audio-reconfig" | "playback-restart") {
-            let pcm = mpv
-                .child
-                .id()
-                .and_then(|pid| active_pcm(pid, &self.view["device"]["audio_devices"]));
-            self.audio_sink = pcm.map(|(name, running)| {
-                clock_running = running && matches!(mpv.output, Output::Drm { .. });
-                name
-            });
+        if matches!(event, "audio-reconfig" | "playback-restart")
+            && !mpv.null_audio
+            && self.active.as_ref().is_some_and(|active| active.started)
+        {
+            clock_running = self.observe_pcm(mpv);
         }
         if event == "idle" && self.holding {
             // An error in the retired source can release the VO underneath us.
@@ -436,6 +468,15 @@ impl Session {
                 mpv.stop().await?;
                 self.fail("Media redirected to an unsupported playlist", tx)
                     .await;
+            }
+            _ if matches!(mpv.audio_fallback, AudioFallback::Preferred(_))
+                && message["file_error"] == "audio output initialization failed" =>
+            {
+                // A core without audio-fallback-to-null can lose the audio
+                // chain entirely. Retry the same entry once on the default.
+                self.fallback_audio(mpv).await?;
+                self.load(mpv, tx).await?;
+                return Ok(false);
             }
             _ => {
                 // file_error is an mpv error name, not a URL or a log line.

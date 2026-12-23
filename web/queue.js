@@ -825,7 +825,7 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
         ${search && html`<${IconButton} icon="close" label=${t('Clear clip search')} onClick=${() => { updateSearch(''); searchInput.current.focus(); }} />`}
       </div>
       ${query && html`<span class="count clips-result-count" role="status">
-        <span class="sr-only">${n('{matches} of {count} clip match', '{matches} of {count} clips match', items.length, { matches: integer.format(visible.length) })}</span>
+        <span class="sr-only">${t('Matching clips: {matches} of {count}', { matches: integer.format(visible.length), count: integer.format(items.length) })}</span>
         <span aria-hidden="true">${integer.format(visible.length)}/${integer.format(items.length)}</span>
       </span>`}
     </div>`} />`}

@@ -1,5 +1,12 @@
 # LineUp changelog
 
+## 0.1.1
+
+- Playback tests retry temporary decoder startup failures and distinguish them from performance limits. The Hardware tab shows recent results and when a previous verified recommendation was kept.
+- Automatic audio prefers a connected HDMI output. Settings shows the active output during playback.
+- TV controls keep the same size when playback starts and stops.
+- Updated all eight translations. Long TV instructions fit on screen, and the activity log distinguishes the built-in queue from a playlist named “Queue”.
+
 ## 0.1.0 — Initial release
 
 - Install dependencies and the system service with one Linux installer. It verifies a matching release or builds from source.

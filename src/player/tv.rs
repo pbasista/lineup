@@ -43,6 +43,10 @@ const CONTENT: u32 = WIDTH - 2 * MARGIN;
 const PANEL_RADIUS: u32 = 16;
 const AUDIO_INFO_Y: u32 = 512;
 const TRANSPORT_Y: u32 = 563;
+const CONTROL_Y: u32 = 607;
+const CONTROL_DIAMETER: u32 = 52;
+const CONTROL_RING: u8 = 2;
+const CONTROL_LABEL_Y: u32 = CONTROL_Y + CONTROL_DIAMETER / 2 + 4;
 const VIDEO_CAPTION_Y: u32 = TRANSPORT_Y - 20;
 const BADGE_Y: u32 = 675;
 const BADGE_HEIGHT: u32 = 32;
@@ -143,6 +147,24 @@ impl Theme {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Display {
+    pixels: (u32, u32),
+    aspect: Option<f64>,
+}
+
+impl Display {
+    pub(super) fn new(pixels: (u32, u32), aspect: Option<f64>) -> Self {
+        Self { pixels, aspect }
+    }
+}
+
+impl From<(u32, u32)> for Display {
+    fn from(pixels: (u32, u32)) -> Self {
+        Self::new(pixels, None)
+    }
+}
+
 /// Fit the design canvas inside the display without stretching circles, text,
 /// or QR modules on a screen that is not 16:9.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,13 +177,19 @@ impl Default for Canvas {
 }
 
 impl Canvas {
-    fn for_display((w, h): (u32, u32)) -> Self {
-        let (w, h) = (u64::from(w), u64::from(h));
-        let (width, height) = (u64::from(WIDTH), u64::from(HEIGHT));
-        Self(
-            ((w * height + h / 2) / h).max(width) as u32,
-            ((h * width + w / 2) / w).max(height) as u32,
-        )
+    fn for_display(display: Display) -> Self {
+        // DRM may render into a native video framebuffer and stretch it for
+        // scanout. Lay out ASS in the physical aspect, not that raster's aspect.
+        let aspect = display
+            .aspect
+            .filter(|&value| value > 0.0 && value.is_finite())
+            .unwrap_or_else(|| f64::from(display.pixels.0) / f64::from(display.pixels.1));
+        let width = (aspect * f64::from(HEIGHT)).round() as u32;
+        if width >= WIDTH {
+            Self(width, HEIGHT)
+        } else {
+            Self(WIDTH, (f64::from(WIDTH) / aspect).round() as u32)
+        }
     }
 
     fn position(self, x: u32, y: u32) -> (u32, u32) {
@@ -651,12 +679,12 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
-    fn new(state: &'a Value, queue: &'a [Value], dims: (u32, u32)) -> Self {
+    fn new(state: &'a Value, queue: &'a [Value], display: Display) -> Self {
         let tv = &state["tv"];
         let settings = &state["settings"];
         let theme = Theme::from_settings(settings);
         let lang = Language::from_settings(settings);
-        let canvas = Canvas::for_display(dims);
+        let canvas = Canvas::for_display(display);
         let show = &state["presentation"];
         let presenting = show["active"] == true;
         let picker = if presenting {
@@ -676,7 +704,7 @@ impl<'a> View<'a> {
             tv,
             settings,
             queue,
-            dims,
+            dims: display.pixels,
             canvas,
             theme,
             lang,
@@ -1717,7 +1745,7 @@ impl Tv {
         queue: &[Value],
         active: Option<&Active>,
         play: Playback,
-        dims: (u32, u32),
+        display: Display,
         mpv: &mut Mpv,
         streams: impl FnOnce() -> StreamInfo,
     ) -> io::Result<()> {
@@ -1725,7 +1753,7 @@ impl Tv {
             self.attached = true;
             self.last_activity = Instant::now();
         }
-        let view = View::new(state, queue, dims);
+        let view = View::new(state, queue, display);
         if self.lang != view.lang {
             self.lang = view.lang;
             // Keep the submitted ASS for comparison and retain image/QR caches.
@@ -2250,7 +2278,13 @@ impl PhotoHud<&str> {
                 0,
             );
             let hint = lang.tr("← / →  Change photo     ↑ / ↓  Focus     Back  Hide");
-            ass.fit_text(Rect(630, 666, 596, 28), 18, hint, p.muted, 0);
+            ass.text(
+                Rect(630, 666, 596, 28),
+                text_size(hint, 596, 18),
+                hint,
+                p.muted,
+                0,
+            );
         } else {
             ass.right(
                 Rect(MARGIN, 677, CONTENT, 26),
@@ -3149,7 +3183,7 @@ impl<'a> VideoHud<&'a str> {
                 (Drawer::Closed, None) => VideoTransport::Controls(Buttons::new(
                     tv,
                     play.status,
-                    ControlRow::Video { compact: true },
+                    ControlRow::Video,
                     Mode::target(view.state, true),
                     true,
                     live,
@@ -3484,6 +3518,15 @@ impl ControlIcon {
             self.path,
         );
     }
+
+    fn draw_button(self, ass: &mut Ass, x: u32, y: u32, color: Color, alpha: u8) {
+        // Leave clearance between even the square corners of a glyph
+        // and the ring. Scale the vector rather than rounding its vertices.
+        let (x, y) = ass.1.position(x, y);
+        let _ = write!(ass.0, "{{\\an5\\pos({x},{y})\\fscx75\\fscy75");
+        ass.style(color, alpha, None);
+        let _ = writeln!(ass.0, "\\p1}}{}", self.path);
+    }
 }
 
 const VIDEO_BADGE: ControlIcon = ControlIcon::new(
@@ -3557,7 +3600,7 @@ impl TvPower {
     fn label(self, compact: bool, lang: Language) -> &'static str {
         match self {
             Self::Unavailable => lang.tr("TV power unavailable"),
-            Self::On if compact => lang.tr("Standby"),
+            Self::On if compact => lang.tr("verb|Standby"),
             Self::On => lang.tr("Put TV in standby"),
             Self::Standby => lang.tr("Wake TV"),
             Self::Waking if compact => lang.tr("Waking…"),
@@ -3587,20 +3630,20 @@ impl Mode {
     fn icon(self) -> ControlIcon {
         match self {
             Self::Audio => ControlIcon::new(
-                19,
                 20,
-                "m 11 8 l 36 0 36 27 b 36 31 32 34 27 34 b 24 34 22 32 22 29 \
-                 b 22 25 27 22 32 23 l 32 7 15 13 15 31 b 15 35 11 38 6 38 \
-                 b 2 38 0 36 0 33 b 0 29 5 26 11 27",
+                18,
+                "m 12 8 l 40 0 40 26 b 40 30 36 32 30 32 b 27 32 24 30 24 27 \
+                 b 24 24 30 21 36 22 l 36 7 17 13 17 29 b 17 33 12 36 7 36 \
+                 b 2 36 0 34 0 31 b 0 27 6 25 12 26",
             ),
             Self::Video => ControlIcon::new(
                 20,
-                16,
-                "m 5 0 l 35 0 b 38 0 40 2 40 5 l 40 27 b 40 30 38 32 35 32 \
-                 l 5 32 b 2 32 0 30 0 27 l 0 5 b 0 2 2 0 5 0 \
-                 m 5 4 b 4 4 4 5 4 6 l 4 26 b 4 27 4 28 5 28 \
-                 l 35 28 b 36 28 36 27 36 26 l 36 6 b 36 5 36 4 35 4 l 5 4 \
-                 m 15 8 l 28 16 15 24",
+                18,
+                "m 5 0 l 35 0 b 38 0 40 2 40 5 l 40 31 b 40 34 38 36 35 36 \
+                 l 5 36 b 2 36 0 34 0 31 l 0 5 b 0 2 2 0 5 0 \
+                 m 5 4 b 4 4 4 5 4 6 l 4 30 b 4 31 4 32 5 32 \
+                 l 35 32 b 36 32 36 31 36 30 l 36 6 b 36 5 36 4 35 4 l 5 4 \
+                 m 15 10 l 28 18 15 26",
             ),
         }
     }
@@ -3616,6 +3659,22 @@ impl Control {
         Self::Next,
         Self::Mode,
     ];
+
+    fn slot(self) -> u32 {
+        match self {
+            Self::Playlists => 0,
+            Self::Previous => 1,
+            Self::Rewind => 2,
+            Self::Toggle => 3,
+            Self::Forward => 4,
+            Self::Next => 5,
+            Self::Mode => 6,
+            Self::AudioTrack => 7,
+            Self::SubtitleTrack | Self::Qr => 8,
+            Self::Language => 9,
+            Self::Power => 10,
+        }
+    }
 
     fn focused(tv: &Value, show_focus: bool) -> Option<Self> {
         if !show_focus || tv["focus"] != -1 || !tv["scene_focus"].is_null() {
@@ -3667,18 +3726,18 @@ impl Control {
                  m 24 20 l 24 26 27 26 27 20",
             ),
             Self::Toggle if playing => ControlIcon::new(
-                16,
+                17,
                 18,
                 "m 2 0 l 10 0 b 11 0 12 1 12 2 l 12 34 b 12 35 11 36 10 36 \
                  l 2 36 b 1 36 0 35 0 34 l 0 2 b 0 1 1 0 2 0 \
-                 m 22 0 l 30 0 b 31 0 32 1 32 2 l 32 34 b 32 35 31 36 30 36 \
-                 l 22 36 b 21 36 20 35 20 34 l 20 2 b 20 1 21 0 22 0",
+                 m 24 0 l 32 0 b 33 0 34 1 34 2 l 34 34 b 34 35 33 36 32 36 \
+                 l 24 36 b 23 36 22 35 22 34 l 22 2 b 22 1 23 0 24 0",
             ),
             Self::Toggle => ControlIcon::new(
-                14,
-                19,
-                "m 3 0 b 1 0 0 1 0 4 l 0 34 b 0 37 1 38 3 38 \
-                 l 32 22 b 33 21 34 20 34 19 b 34 18 33 17 32 16 l 3 0",
+                17,
+                18,
+                "m 3 0 b 1 0 0 1 0 4 l 0 32 b 0 35 1 36 3 36 \
+                 l 32 21 b 33 20 34 19 34 18 b 34 17 33 16 32 15 l 3 0",
             ),
             Self::Forward => ControlIcon::new(
                 19,
@@ -3782,85 +3841,56 @@ impl Control {
 enum ControlRow {
     Idle,
     Still,
-    Audio { compact: bool },
-    Video { compact: bool },
+    Audio,
+    Video,
 }
 
 impl ControlRow {
-    fn centered(self) -> bool {
-        matches!(self, Self::Idle | Self::Still)
-    }
-
     fn items(
         self,
         [audio_track, subtitle_track]: [bool; 2],
         live: bool,
         power: bool,
-    ) -> impl Iterator<Item = Control> + Clone {
+    ) -> impl Iterator<Item = Control> {
         Control::TRANSPORT
             .into_iter()
             .filter(move |control| !live || !matches!(control, Control::Rewind | Control::Forward))
             .chain(audio_track.then_some(Control::AudioTrack))
             .chain(subtitle_track.then_some(Control::SubtitleTrack))
-            .chain(matches!(self, Self::Audio { .. }).then_some(Control::Qr))
+            .chain((self == Self::Audio).then_some(Control::Qr))
             .chain([Control::Language])
             .chain(power.then_some(Control::Power))
     }
 
-    fn center_y(self) -> u32 {
-        match self {
-            Self::Idle | Self::Still => 600,
-            _ => 607,
-        }
-    }
-
-    fn diameter(self, primary: bool) -> u32 {
-        match (self, primary) {
-            (Self::Idle | Self::Still, true) => 62,
-            (Self::Idle | Self::Still, false) => 54,
-            (_, true) => 72,
-            (Self::Audio { compact: true } | Self::Video { compact: true }, false) => 62,
-            (_, false) => 64,
-        }
-    }
-
-    fn button(self, i: usize, count: usize, control: Control) -> Rect {
-        let gaps = (count - 1) as u32;
-        let center = if self.centered() {
-            // The still drawer shares its row with the preview and notice panels.
-            let (middle, step) = if self == Self::Still {
-                (WIDTH / 2 - 3, 78.min(360 / gaps))
-            } else {
-                (WIDTH / 2 - 1, 78)
-            };
-            middle - gaps * step / 2 + i as u32 * step
+    fn button(self, i: usize, control: Control) -> Rect {
+        let x = if self == Self::Still {
+            // The snapshot drawer has side panels. Fit the live controls
+            // between them without changing the buttons or their glyphs.
+            457 + i as u32 * 60
         } else {
-            let span = 1000;
-            WIDTH / 2 - span / 2 + (i as u32 * span + gaps / 2) / gaps
+            // Reserve slots for the controls that may appear after playback
+            // opens (track selectors, connection details and power).
+            const STEP: u32 = 88;
+            WIDTH / 2 - 5 * STEP + control.slot() * STEP
         };
-        let primary = control == Control::Toggle;
-        let d = if self == Self::Still && gaps >= 6 {
-            if primary { 48 } else { 44 }
-        } else {
-            self.diameter(primary)
-        };
-        Rect(center - d / 2, self.center_y() - d / 2, d, d)
+        let d = CONTROL_DIAMETER;
+        Rect(x - d / 2, CONTROL_Y - d / 2, d, d)
     }
 
-    fn label_y(self) -> u32 {
-        self.center_y() + self.diameter(true) / 2 + 4
-    }
-
-    fn label(self, button: Rect) -> Rect {
-        let y = self.label_y();
+    fn label(self, button: Rect, label: &str) -> Rect {
         if self == Self::Still {
             // Center the action under the row, away from the adjacent drawers.
-            return Rect(438, y, 402, 26);
+            return Rect(438, CONTROL_LABEL_Y, 402, 25);
         }
-        let width = 256;
+        // Only the focused control has a label. Expand into the free space
+        // beside it before abbreviating a translated action.
+        let units: u32 = label.chars().map(glyph_units).sum();
+        let width = (units * 21).div_ceil(16).clamp(256, CONTENT);
         let center = button.0 + button.2 / 2;
-        let x = (center - width / 2).clamp(MARGIN, WIDTH - MARGIN - width);
-        Rect(x, y, width, 26)
+        let x = center
+            .saturating_sub(width / 2)
+            .clamp(MARGIN, WIDTH - MARGIN - width);
+        Rect(x, CONTROL_LABEL_Y, width, 25)
     }
 }
 
@@ -3922,8 +3952,8 @@ impl<'a> Buttons<&'a str> {
         live: bool,
     ) -> Self {
         let tracks = [
-            !row.centered() && tv["audio_track"] == true,
-            matches!(row, ControlRow::Video { .. }) && tv["subtitle_track"] == true,
+            matches!(row, ControlRow::Audio | ControlRow::Video) && tv["audio_track"] == true,
+            row == ControlRow::Video && tv["subtitle_track"] == true,
         ];
         let selected = Control::focused(tv, show_focus);
         Self {
@@ -3946,43 +3976,36 @@ impl<'a> Buttons<&'a str> {
         let Overlay { p, alpha, lang, .. } = overlay;
         let row = self.row;
         let items = row.items(self.tracks, self.live, self.power.available());
-        let count = items.clone().count();
         let power_error = self.selected == Some(Control::Power) && !self.notice.is_empty();
         for (i, control) in items.enumerate() {
             let focused = Some(control) == self.selected;
-            let primary = control == Control::Toggle;
-            let button = row.button(i, count, control);
-            let (fill, ink, ring) = if row.centered() {
-                if focused {
-                    (p.accent_well, p.accent, Some(Stroke(3, p.accent)))
-                } else {
-                    (if primary { p.raised } else { p.panel }, p.text, None)
-                }
-            } else if focused {
-                (p.accent, p.background, Some(Stroke(3, p.accent)))
+            let button = row.button(i, control);
+            let (fill, ink, ring) = if focused {
+                (p.accent, p.background, p.accent)
+            } else if control == Control::Toggle {
+                (p.accent_well, p.accent, p.accent)
             } else {
-                (
-                    if primary { p.accent_well } else { p.background },
-                    p.accent,
-                    Some(Stroke(2, p.accent)),
-                )
+                (p.background, p.accent, p.outline)
             };
-            ass.rounded_outline(button, button.2 / 2, fill, alpha, ring);
-            control.icon(self.playing, self.mode).draw(
+            let Rect(x, y, d, _) = button;
+            // ASS draws the stroke outside the path. Fit the stroke within
+            // the common button bounds instead of expanding when focused.
+            let surface = button.inset(u32::from(CONTROL_RING));
+            ass.rounded_outline(
+                surface,
+                surface.2 / 2,
+                fill,
+                alpha,
+                Some(Stroke(CONTROL_RING, ring)),
+            );
+            control.icon(self.playing, self.mode).draw_button(
                 ass,
-                button.0 + button.2 / 2,
-                row.center_y(),
+                x + d / 2,
+                y + d / 2,
                 ink,
                 alpha,
             );
             if focused && !power_error {
-                let mut area = row.label(button);
-                if control == Control::Language && row != ControlRow::Still {
-                    let center = button.0 + button.2 / 2;
-                    let width = 344;
-                    area.0 = (center - width / 2).clamp(MARGIN, WIDTH - MARGIN - width);
-                    area.2 = width;
-                }
                 let (area, label): (Rect, Cow<'_, str>) = if self.notice.is_empty() {
                     let label = match (row, control, self.playing) {
                         (ControlRow::Still, Control::Toggle, true) => {
@@ -3993,17 +4016,18 @@ impl<'a> Buttons<&'a str> {
                         }
                         _ => control.action(self.playing, self.mode, self.live, self.power, lang),
                     };
-                    (area, label)
+                    (row.label(button, &label), label)
                 } else {
                     (
-                        Rect(MARGIN, area.1, CONTENT, area.3),
+                        Rect(MARGIN, CONTROL_LABEL_Y, CONTENT, 25),
                         lang.message(self.notice).into(),
                     )
                 };
+                let size = text_size(&label, area.2, 21).max(18);
                 ass.aligned_text(
                     area,
-                    21,
-                    &fit(&label, area.2, 21),
+                    size,
+                    &fit(&label, area.2, size),
                     p.text,
                     alpha,
                     Align::Center,
@@ -4014,7 +4038,7 @@ impl<'a> Buttons<&'a str> {
             let y = if row == ControlRow::Still {
                 681
             } else {
-                row.label_y()
+                CONTROL_LABEL_Y
             };
             ass.aligned_text(
                 Rect(MARGIN, y, CONTENT, 26),
@@ -4040,10 +4064,11 @@ fn sparse_queue(ass: &mut Ass, index: usize, count: usize, title: &str, overlay:
         p.muted,
         0,
     );
+    let navigation = overlay.lang.tr(CLIP_NAVIGATION);
     ass.right(
         Rect(x, y + h + 8, w, 26),
-        18,
-        overlay.lang.tr(CLIP_NAVIGATION),
+        text_size(navigation, w, 18),
+        navigation,
         p.text,
         0,
     );
@@ -4755,7 +4780,14 @@ fn pairing(
         p.accent,
         0,
     );
-    ass.fit_text(Rect(x, 196, w, 59), 46, address.heading(lang), p.text, 0);
+    let heading = address.heading(lang);
+    ass.text(
+        Rect(x, 196, w, 59),
+        text_size(heading, w, 46),
+        heading,
+        p.text,
+        0,
+    );
     ass.paragraph(
         Rect(x, 267, w, 81),
         25,
@@ -4777,7 +4809,14 @@ fn pairing(
         );
     }
     if address.local {
-        ass.fit_text(Rect(x, 455, w, 32), 23, lang.tr(PHONE_SETUP), p.muted, 0);
+        ass.paragraph(
+            Rect(x, 455, w, 56),
+            23,
+            28,
+            lang.tr(PHONE_SETUP),
+            p.muted,
+            0,
+        );
     }
     ass.text(
         Rect(x, 535, w, 28),
@@ -4864,7 +4903,7 @@ mod tests {
     #[test]
     fn picture_drawer_clips_raw_rows_instead_of_squeezing_the_photo() {
         let dims = (1920, 1080);
-        let canvas = Canvas::for_display(dims);
+        let canvas = Canvas::for_display(dims.into());
         let cutoff = photo_y(PHOTO_DRAWER_Y, dims, canvas);
         let area = photo_area(Layout::Auto, dims, canvas);
         let (Rect(x, y, w, h), rows) = photo_rows(area, (1280, 720), Some(cutoff)).unwrap();
@@ -4897,7 +4936,7 @@ mod tests {
         queue.push(json!({"key":"focused","title":"Focused media","channel":"Featured channel"}));
         let state = json!({"tv":{"focus":20},"base_url":"http://192.0.2.1:8080"});
         let mut body = Ass::default();
-        let view = View::new(&state, &queue, (WIDTH, HEIGHT));
+        let view = View::new(&state, &queue, (WIDTH, HEIGHT).into());
         hud::QueueCard::<_, 8>::new(&view, None).draw(
             &mut body,
             Rect(752, 67, 474, 492),
@@ -4922,7 +4961,7 @@ mod tests {
             (total - 1, format!("{}–{total} of {total}", total - 4)),
         ] {
             let state = json!({"tv":{"interacting":true,"focus":focus}});
-            let view = View::new(&state, &queue, (WIDTH, HEIGHT));
+            let view = View::new(&state, &queue, (WIDTH, HEIGHT).into());
             let mut body = Ass::default();
             hud::QueueCard::<_, 5>::new(&view, None).draw(
                 &mut body,
@@ -4981,7 +5020,7 @@ mod tests {
             let accent = theme.palette().accent;
             let h = PROGRESS_HEIGHT;
             for dims in [(1280, 720), (640, 480), (2560, 1080)] {
-                let canvas = Canvas::for_display(dims);
+                let canvas = Canvas::for_display(dims.into());
                 let w = canvas.0;
                 let m = w / 2;
                 let black = [0; 3];
@@ -5075,7 +5114,7 @@ mod tests {
                 queue_items(&state),
                 Some(&first),
                 playback(status, video),
-                dims,
+                dims.into(),
                 &mut mpv,
                 StreamInfo::default,
             )
@@ -5092,7 +5131,7 @@ mod tests {
                 queue_items(&state),
                 Some(clip),
                 playing(),
-                dims,
+                dims.into(),
                 &mut mpv,
                 streams,
             )
@@ -5109,7 +5148,7 @@ mod tests {
                 queue_items(&state),
                 Some(clip),
                 playing(),
-                dims,
+                dims.into(),
                 &mut mpv,
                 streams,
             )
@@ -5125,7 +5164,7 @@ mod tests {
             queue_items(&state),
             Some(&next),
             playing(),
-            dims,
+            dims.into(),
             &mut mpv,
             streams,
         )
@@ -5138,7 +5177,7 @@ mod tests {
             queue_items(&state),
             Some(&next),
             playing(),
-            dims,
+            dims.into(),
             &mut mpv,
             streams,
         )
@@ -5178,7 +5217,7 @@ mod tests {
                 &[],
                 Some(&active),
                 playback(status),
-                (1920, 1080),
+                (1920, 1080).into(),
                 &mut mpv,
                 StreamInfo::default,
             )
@@ -5193,7 +5232,7 @@ mod tests {
             &[],
             Some(&active),
             playback("playing"),
-            (1920, 1080),
+            (1920, 1080).into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5260,6 +5299,8 @@ mod tests {
             },
             serial: 0,
             audio_device: "auto".into(),
+            audio_fallback: super::super::AudioFallback::Off,
+            null_audio: false,
             volume: 100.0,
             prefetch_guard: false,
             staged: None,
@@ -5311,7 +5352,7 @@ mod tests {
             &queue,
             None,
             idle_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5328,7 +5369,7 @@ mod tests {
                 &queue,
                 None,
                 idle_playback(),
-                dims,
+                dims.into(),
                 &mut mpv,
                 StreamInfo::default,
             )
@@ -5346,7 +5387,7 @@ mod tests {
             &queue,
             None,
             idle_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5363,7 +5404,7 @@ mod tests {
             &queue,
             None,
             idle_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5377,7 +5418,7 @@ mod tests {
             &queue,
             None,
             idle_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5407,7 +5448,7 @@ mod tests {
             &queue,
             Some(&active),
             audio_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             streams,
         )
@@ -5423,7 +5464,7 @@ mod tests {
             &queue,
             Some(&active),
             audio_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             streams,
         )
@@ -5438,7 +5479,7 @@ mod tests {
             &queue,
             Some(&active),
             audio_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             streams,
         )
@@ -5465,7 +5506,7 @@ mod tests {
             &queue,
             Some(&active),
             audio_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             streams,
         )
@@ -5481,7 +5522,7 @@ mod tests {
             &queue,
             Some(&active),
             audio_playback(),
-            (1920, 1080),
+            (1920, 1080).into(),
             &mut mpv,
             streams,
         )
@@ -5506,7 +5547,7 @@ mod tests {
             &[],
             Some(&active),
             audio_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5521,7 +5562,7 @@ mod tests {
                 &[],
                 Some(&active),
                 audio_playback(),
-                dims,
+                dims.into(),
                 &mut mpv,
                 StreamInfo::default
             )
@@ -5535,7 +5576,7 @@ mod tests {
             &[],
             Some(&active),
             audio_playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5630,7 +5671,7 @@ mod tests {
                 &[],
                 None,
                 idle_playback(),
-                (WIDTH, HEIGHT),
+                (WIDTH, HEIGHT).into(),
                 mpv,
                 StreamInfo::default,
             )
@@ -5756,7 +5797,7 @@ mod tests {
                 queue_items(&state),
                 Some(&active),
                 playback(),
-                dims,
+                dims.into(),
                 &mut mpv,
                 streams,
             )
@@ -5775,7 +5816,7 @@ mod tests {
                 queue_items(&state),
                 Some(&active),
                 playback(),
-                dims,
+                dims.into(),
                 &mut mpv,
                 streams,
             )
@@ -5812,7 +5853,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5829,7 +5870,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5847,7 +5888,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5861,7 +5902,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5876,7 +5917,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5910,7 +5951,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5927,7 +5968,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5948,7 +5989,7 @@ mod tests {
                 queue_items(&state),
                 Some(&active),
                 playback(),
-                dims,
+                dims.into(),
                 &mut mpv,
                 StreamInfo::default,
             )
@@ -5970,7 +6011,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -5986,7 +6027,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6002,7 +6043,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6034,7 +6075,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6056,7 +6097,7 @@ mod tests {
         ] {
             let before = mpv.serial;
             let now = u64::MAX - CHANNEL_DELAY_MS + elapsed;
-            let canvas = Canvas::for_display(dims);
+            let canvas = Canvas::for_display(dims.into());
             tv.set_channel_preview(preview, CHANNEL_VIDEO, canvas, Theme::Dark, now, &mut mpv)
                 .await
                 .unwrap();
@@ -6097,7 +6138,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6113,7 +6154,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6157,7 +6198,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback("playing", Video::Ready),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6184,7 +6225,7 @@ mod tests {
             queue_items(&state),
             None,
             playback("idle", Video::None),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6203,7 +6244,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback("paused", Video::Ready),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6247,7 +6288,7 @@ mod tests {
             settled: true,
         };
         let dims = (320, 180);
-        let card = CHANNEL_PHOTO.pixels(Canvas::for_display(dims), dims);
+        let card = CHANNEL_PHOTO.pixels(Canvas::for_display(dims.into()), dims);
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut tick = tokio::time::interval(Duration::from_millis(1));
             while tv.images[0].is_none() {
@@ -6257,7 +6298,7 @@ mod tests {
                     queue_items(&state),
                     Some(&active),
                     playback(),
-                    dims,
+                    dims.into(),
                     &mut mpv,
                     StreamInfo::default,
                 )
@@ -6277,7 +6318,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6294,7 +6335,7 @@ mod tests {
             queue_items(&state),
             Some(&active),
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6338,7 +6379,7 @@ mod tests {
                     queue_items(&state),
                     None,
                     playback(),
-                    dims,
+                    dims.into(),
                     &mut mpv,
                     StreamInfo::default,
                 )
@@ -6363,7 +6404,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6381,7 +6422,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6394,7 +6435,7 @@ mod tests {
         assert!(y + h < card.1, "the still bitmap is above the ASS layer");
 
         let preview = ChannelPreview::new(&state["tv"], queue_items(&state), Language::En).unwrap();
-        let canvas = Canvas::for_display(dims);
+        let canvas = Canvas::for_display(dims.into());
         let at = u64::MAX - 600;
         tv.reading_display.store(true, Ordering::Relaxed);
         tv.set_channel_preview(preview, CHANNEL_STILL, canvas, Theme::Dark, at, &mut mpv)
@@ -6413,7 +6454,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6433,7 +6474,7 @@ mod tests {
             queue_items(&state),
             None,
             playback(),
-            dims,
+            dims.into(),
             &mut mpv,
             StreamInfo::default,
         )
@@ -6447,77 +6488,266 @@ mod tests {
 
     #[test]
     fn language_follows_tracks_and_qr_and_precedes_power() {
-        for compact in [false, true] {
-            for (row, mode, action, audio) in [
-                (
-                    ControlRow::Audio { compact },
-                    Mode::Video,
-                    "Switch to video",
-                    true,
-                ),
-                (
-                    ControlRow::Video { compact },
-                    Mode::Audio,
-                    "Switch to audio only",
-                    false,
-                ),
-            ] {
-                let mut ass = Ass::default();
-                let tv = json!({
-                    "focus": -1, "control": "mode", "interacting": true,
-                    "audio_track": true, "subtitle_track": true, "power": "on"
+        for (row, mode, action, audio) in [
+            (ControlRow::Audio, Mode::Video, "Switch to video", true),
+            (
+                ControlRow::Video,
+                Mode::Audio,
+                "Switch to audio only",
+                false,
+            ),
+        ] {
+            let mut ass = Ass::default();
+            let tv = json!({
+                "focus": -1, "control": "mode", "interacting": true,
+                "audio_track": true, "subtitle_track": true, "power": "on"
+            });
+            let overlay = Overlay {
+                p: Theme::Light.palette(),
+                alpha: 0,
+                video: !audio,
+                lang: Language::En,
+            };
+            controls(&mut ass, &tv, "playing", row, mode, overlay, false);
+            let at = |control: Control| ass.0.find(control.icon(true, mode).path).unwrap();
+            let mode_at = at(Control::Mode);
+            let (circle, glyph) = rendered_button(&ass.0, mode.icon());
+            let (shell, shell_path) = drawing_geometry(circle);
+            let (icon, _) = drawing_geometry(glyph);
+            let (x, y) = drawing_position(shell);
+            let (_, _, w, h) = glyph_bounds(shell_path);
+            assert!(icon.contains(r"\an5"));
+            assert_eq!(drawing_position(icon), (x + w / 2, y + h / 2));
+            assert!(at(Control::Playlists) < at(Control::Previous));
+            assert!(at(Control::Previous) < at(Control::Next) && at(Control::Next) < mode_at);
+            assert!(ass.0.lines().any(|line| line.ends_with(action)));
+            let audio_at = ass
+                .0
+                .find(Control::AudioTrack.icon(true, mode).path)
+                .unwrap();
+            assert!(audio_at > mode_at);
+            let subtitle_at = ass.0.find(Control::SubtitleTrack.icon(true, mode).path);
+            let qr = ass.0.find(Control::Qr.icon(true, mode).path);
+            let language_at = ass.0.find(Control::Language.icon(true, mode).path).unwrap();
+            let power_at = ass.0.find(Control::Power.icon(true, mode).path).unwrap();
+            assert!(language_at < power_at);
+            if audio {
+                assert!((audio_at..language_at).contains(&qr.unwrap()));
+                assert!(subtitle_at.is_none());
+            } else {
+                assert!((audio_at..language_at).contains(&subtitle_at.unwrap()));
+                assert!(qr.is_none());
+            }
+        }
+    }
+
+    fn rendered_button(events: &str, icon: ControlIcon) -> (&str, &str) {
+        let mut matches = events
+            .lines()
+            .zip(events.lines().skip(1))
+            .filter(|&(_, glyph)| {
+                glyph
+                    .split_once(r"\p1}")
+                    .is_some_and(|(_, path)| path == icon.path)
+            });
+        let pair = matches.next().expect("control visible in the composed OSD");
+        assert!(matches.next().is_none(), "control drawn on multiple layers");
+        pair
+    }
+
+    fn drawing_geometry(event: &str) -> (&str, &str) {
+        let (style, path) = event.split_once(r"\p1}").unwrap();
+        (style.split_once(r"\1c").unwrap().0, path)
+    }
+
+    fn drawing_position(tags: &str) -> (i32, i32) {
+        let (_, tag) = tags.split_once(r"\pos(").unwrap();
+        let (position, _) = tag.split_once(')').unwrap();
+        let (x, y) = position.split_once(',').unwrap();
+        (x.parse().unwrap(), y.parse().unwrap())
+    }
+
+    fn fill_color(event: &str) -> &str {
+        let (_, color) = event.split_once(r"\1c").unwrap();
+        color.split_once(r"\3c").unwrap().0
+    }
+
+    fn glyph_bounds(path: &str) -> (i32, i32, i32, i32) {
+        let mut coordinates = path
+            .split_ascii_whitespace()
+            .filter_map(|word| word.parse::<i32>().ok());
+        let (mut left, mut top) = (coordinates.next().unwrap(), coordinates.next().unwrap());
+        let (mut right, mut bottom) = (left, top);
+        while let (Some(x), Some(y)) = (coordinates.next(), coordinates.next()) {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+        (left, top, right, bottom)
+    }
+
+    fn dump_transport_osd(tv: &Tv, name: &str) {
+        let Some(dir) = std::env::var_os("LINEUP_TEST_OSD_DIR").map(PathBuf::from) else {
+            return;
+        };
+        // This fixture has no overlay-add bitmaps. Keep mpv's ASS layer order
+        // and original PlayRes so libass can rasterize the composed events.
+        assert!(tv.images.iter().all(Option::is_none));
+        let Canvas(w, h) = tv.ass[BODY_LAYER].1;
+        let mut script = format!(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\n\
+             ScaledBorderAndShadow: yes\nWrapStyle: 1\n\
+             \n[V4+ Styles]\n\
+             Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, \
+             BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, \
+             BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,sans-serif,30,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,\
+             0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\
+             \n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        );
+        for (layer, Ass(events, Canvas(x, y))) in tv.ass.iter().enumerate() {
+            for event in events.lines() {
+                assert_eq!((*x, *y), (w, h));
+                writeln!(
+                    script,
+                    "Dialogue: {layer},0:00:00.00,0:00:01.00,Default,,0,0,0,,{event}"
+                )
+                .unwrap();
+            }
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.ass")), script).unwrap();
+    }
+
+    #[tokio::test]
+    async fn transport_geometry_survives_start_pause_and_focus_changes() {
+        for (dims, theme, yu12) in [
+            ((1280, 720), "dark", true),
+            ((1280, 720), "light", true),
+            ((640, 480), "dark", false),
+            ((2560, 1080), "light", false),
+        ] {
+            for video in [false, true] {
+                let (_runtime, mut tv, mut mpv, _messages) = tv_with_ipc(yu12).await;
+                let item = json!({"key":"clip","title":"Test clip","duration":40});
+                let active = Active::new(json!({
+                    "item":item, "audio":"clip.ogg", "video":video.then_some("clip.mp4")
+                }));
+                let mut state = json!({
+                    "settings":{"tv_theme":theme,"dim_seconds":0,"scenes":"artwork"},
+                    "current":"clip", "queue":[item], "player":{"status":"idle"},
+                    "tv":{"interacting":true,"focus":-1,"control":"toggle",
+                          "mode_target":"audio","power":"on"}
                 });
-                let overlay = Overlay {
-                    p: Theme::Light.palette(),
-                    alpha: 0,
-                    video: !audio,
-                    lang: Language::En,
+                let case = format!(
+                    "{}x{}-{theme}-{}-{}",
+                    dims.0,
+                    dims.1,
+                    if yu12 { "yu12" } else { "separate" },
+                    if video { "video" } else { "audio" },
+                );
+                let composed = |tv: &Tv| {
+                    tv.ass
+                        .iter()
+                        .map(|Ass(events, _)| events.as_str())
+                        .collect::<String>()
                 };
-                controls(&mut ass, &tv, "playing", row, mode, overlay, false);
-                let playlists = ass
-                    .0
-                    .find(Control::Playlists.icon(true, mode).path)
+
+                tv.update(
+                    &state,
+                    queue_items(&state),
+                    None,
+                    idle_playback(),
+                    dims.into(),
+                    &mut mpv,
+                    StreamInfo::default,
+                )
+                .await
+                .unwrap();
+                let stopped = composed(&tv);
+                assert!(stopped.lines().any(|line| line.ends_with("}Play")));
+                dump_transport_osd(&tv, &format!("{case}-stopped"));
+
+                // Track selectors arrive only once the player opens the clip.
+                // Audio fallback can also change the mode action from Auto's prediction.
+                let mode = if video { Mode::Audio } else { Mode::Video };
+                state["tv"]["mode_target"] = json!(if video { "audio" } else { "video" });
+                for (status, focus, action) in [
+                    ("loading", "toggle", "Pause"),
+                    ("playing", "toggle", "Pause"),
+                    ("paused", "toggle", "Play"),
+                    ("paused", "language", "Language: English · OK"),
+                ] {
+                    state["player"]["status"] = json!(status);
+                    state["tv"]["control"] = json!(focus);
+                    state["tv"]["audio_track"] = json!(status != "loading");
+                    state["tv"]["subtitle_track"] = json!(video && status != "loading");
+                    let play = Playback {
+                        status,
+                        video: match (video, status) {
+                            (true, "loading") => Video::Loading { hint: false },
+                            (true, _) => Video::Ready,
+                            _ => Video::None,
+                        },
+                        settled: status == "playing",
+                        ..audio_playback()
+                    };
+                    let display = if video && yu12 && status == "playing" {
+                        // An anamorphic frame can change the OSD raster, not
+                        // the aspect of the screen where KMS displays it.
+                        Display::new((720, 480), Some(f64::from(dims.0) / f64::from(dims.1)))
+                    } else {
+                        dims.into()
+                    };
+                    tv.update(
+                        &state,
+                        queue_items(&state),
+                        Some(&active),
+                        play,
+                        display,
+                        &mut mpv,
+                        StreamInfo::default,
+                    )
+                    .await
                     .unwrap();
-                let previous = ass.0.find(Control::Previous.icon(true, mode).path).unwrap();
-                let next = ass.0.find(Control::Next.icon(true, mode).path).unwrap();
-                assert!(playlists < previous && previous < next);
-                let icon = mode.icon();
-                let button = row.button(
-                    Control::TRANSPORT.len() - 1,
-                    row.items([true, !audio], false, true).count(),
-                    Control::Mode,
-                );
-                let anchor = format!(
-                    "{{\\an7\\pos({},{})",
-                    button.0 + button.2 / 2 - icon.center_x,
-                    row.center_y() - icon.center_y,
-                );
-                let mode_at = ass.0.find(icon.path).unwrap();
-                assert!(
-                    ass.0[..mode_at]
-                        .rsplit_once('\n')
-                        .unwrap()
-                        .1
-                        .starts_with(&anchor)
-                );
-                assert!(next < mode_at);
-                assert!(ass.0.lines().any(|line| line.ends_with(action)));
-                let audio_at = ass
-                    .0
-                    .find(Control::AudioTrack.icon(true, mode).path)
-                    .unwrap();
-                assert!(audio_at > mode_at);
-                let subtitle_at = ass.0.find(Control::SubtitleTrack.icon(true, mode).path);
-                let qr = ass.0.find(Control::Qr.icon(true, mode).path);
-                let language_at = ass.0.find(Control::Language.icon(true, mode).path).unwrap();
-                let power_at = ass.0.find(Control::Power.icon(true, mode).path).unwrap();
-                assert!(language_at < power_at);
-                if audio {
-                    assert!((audio_at..language_at).contains(&qr.unwrap()));
-                    assert!(subtitle_at.is_none());
-                } else {
-                    assert!((audio_at..language_at).contains(&subtitle_at.unwrap()));
-                    assert!(qr.is_none());
+                    let events = composed(&tv);
+                    assert!(events.lines().any(|line| {
+                        line.rsplit_once('}')
+                            .is_some_and(|(_, text)| text == action)
+                    }));
+                    let playing = status != "paused";
+                    for control in Control::TRANSPORT
+                        .into_iter()
+                        .chain([Control::Language, Control::Power])
+                    {
+                        let (old_circle, old_icon) =
+                            rendered_button(&stopped, control.icon(false, Mode::Audio));
+                        let (circle, icon) = rendered_button(&events, control.icon(playing, mode));
+                        assert_eq!(
+                            drawing_geometry(old_circle),
+                            drawing_geometry(circle),
+                            "{case} {status} {control:?}"
+                        );
+                        let (old_anchor, old_path) = drawing_geometry(old_icon);
+                        let (anchor, path) = drawing_geometry(icon);
+                        assert_eq!(old_anchor, anchor, "{case} {status} {control:?}");
+                        assert_eq!(
+                            glyph_bounds(old_path),
+                            glyph_bounds(path),
+                            "{case} {status} {control:?}"
+                        );
+                    }
+                    if focus == "language" {
+                        let selected =
+                            rendered_button(&stopped, Control::Toggle.icon(false, mode)).0;
+                        let language =
+                            rendered_button(&events, Control::Language.icon(false, mode)).0;
+                        let toggle = rendered_button(&events, Control::Toggle.icon(false, mode)).0;
+                        assert_eq!(fill_color(language), fill_color(selected));
+                        assert_ne!(fill_color(toggle), fill_color(selected));
+                    }
+                    dump_transport_osd(&tv, &format!("{case}-{status}-{focus}"));
                 }
             }
         }
@@ -6557,7 +6787,7 @@ mod tests {
                     queue_items(&state),
                     Some(&active),
                     playback(),
-                    (1280, 720),
+                    (1280, 720).into(),
                     &mut mpv,
                     StreamInfo::default,
                 )
@@ -6566,6 +6796,50 @@ mod tests {
                 let ass = &tv.ass[0].0;
                 assert_eq!(ass.contains(icon), power != "unavailable");
                 assert!(ass.lines().any(|line| line.ends_with(label)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_setup_and_standby_instructions_are_not_abbreviated() {
+        let mut lang = Language::En;
+        loop {
+            let (_runtime, mut tv, mut mpv, _messages) = tv_with_ipc(true).await;
+            let state = json!({
+                "controller_listen":"127.0.0.1:8080",
+                "settings":{"tv_language":lang.code()},
+                "tv":{"interacting":true,"focus":-1,"control":"power","power":"on"}
+            });
+            tv.update(
+                &state,
+                &[],
+                None,
+                idle_playback(),
+                (WIDTH, HEIGHT).into(),
+                &mut mpv,
+                StreamInfo::default,
+            )
+            .await
+            .unwrap();
+            let action = lang.tr("Put TV in standby");
+            assert!(
+                tv.ass[TRANSPORT_LAYER]
+                    .0
+                    .lines()
+                    .any(|line| line.ends_with(action)),
+                "{action}"
+            );
+            let body = tv.ass[BODY_LAYER]
+                .0
+                .lines()
+                .filter_map(|line| line.split_once('}').map(|(_, text)| text))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(body.contains(lang.tr(PHONE_SETUP)), "{}", lang.name());
+            dump_transport_osd(&tv, &format!("standby-{}", lang.code()));
+            lang = lang.next();
+            if lang == Language::En {
+                break;
             }
         }
     }
@@ -6604,7 +6878,7 @@ mod tests {
                 queue_items(&state),
                 None,
                 playback(),
-                (1280, 720),
+                (1280, 720).into(),
                 &mut mpv,
                 StreamInfo::default,
             )
@@ -6665,28 +6939,28 @@ mod tests {
     #[test]
     fn action_circles_and_labels_stay_inside_safe_areas_without_stretching() {
         for dims in [(1280, 720), (640, 480), (2560, 1080)] {
-            let canvas = Canvas::for_display(dims);
+            let canvas = Canvas::for_display(dims.into());
             for row in [
                 ControlRow::Idle,
                 ControlRow::Still,
-                ControlRow::Audio { compact: false },
-                ControlRow::Audio { compact: true },
-                ControlRow::Video { compact: false },
-                ControlRow::Video { compact: true },
+                ControlRow::Audio,
+                ControlRow::Video,
             ] {
-                let tracks = [!row.centered(), matches!(row, ControlRow::Video { .. })];
+                let tracks = [
+                    matches!(row, ControlRow::Audio | ControlRow::Video),
+                    row == ControlRow::Video,
+                ];
                 let items = row.items(tracks, row == ControlRow::Still, true);
-                let count = items.clone().count();
                 let mut last_right = 0;
                 for (i, control) in items.enumerate() {
-                    let button = row.button(i, count, control);
+                    let button = row.button(i, control);
                     let Rect(x, y, w, h) = button.pixels(canvas, dims);
                     assert!(w.abs_diff(h) <= 1);
-                    assert!(x > last_right + 6 && x + w < dims.0 - 20);
+                    assert!(x > last_right + 3 && x + w < dims.0 - 20);
                     assert!(y + h < dims.1 - 20);
                     last_right = x + w;
-                    let label = row.label(button);
-                    if row.centered() {
+                    let label = row.label(button, "Put TV in standby");
+                    if matches!(row, ControlRow::Idle | ControlRow::Still) {
                         assert!(label.1 + label.3 <= 662);
                         if row == ControlRow::Still {
                             assert!(label.0 > MARGIN + 370 && label.0 + label.2 < 848);
@@ -6738,7 +7012,7 @@ mod tests {
     #[test]
     fn segment_marks_keep_short_end_segments_and_disabled_colors_inside_the_rail() {
         let timeline = Timeline::for_view(Theme::Dark, Video::Ready, false, 60.0, 0).unwrap();
-        let canvas = Canvas::for_display((2560, 1080));
+        let canvas = Canvas::for_display((2560, 1080).into());
         let w = canvas.0;
         let h = PROGRESS_HEIGHT;
         let segments = json!([
@@ -6797,7 +7071,7 @@ mod tests {
         };
         let mut welcome_code = Ass::default();
         let state = json!({"base_url": url, "controller_listen": "[2001:db8::1]:8080"});
-        let view = View::new(&state, &[], (WIDTH, HEIGHT));
+        let view = View::new(&state, &[], (WIDTH, HEIGHT).into());
         hud::Welcome::new(&view).draw(&mut welcome_code, &mut cache, p, Language::En);
 
         let mut modal = Ass::default();
@@ -6843,7 +7117,7 @@ mod tests {
             ),
         ] {
             let state = json!({"base_url": advertised, "controller_listen": listen});
-            let view = View::new(&state, &[], (WIDTH, HEIGHT));
+            let view = View::new(&state, &[], (WIDTH, HEIGHT).into());
             let mut welcome = Ass::default();
             hud::Welcome::new(&view).draw(&mut welcome, &mut cache, p, Language::En);
             let mut modal = Ass::default();
@@ -6870,7 +7144,7 @@ mod tests {
         let url = format!("http://{label}.{label}.{label}.{label}:65535");
         let p = Theme::Light.palette();
         let state = json!({"base_url": url});
-        let view = View::new(&state, &[], (WIDTH, HEIGHT));
+        let view = View::new(&state, &[], (WIDTH, HEIGHT).into());
         let mut cache = ConnectionQr::default();
         let mut welcome = Ass::default();
         hud::Welcome::new(&view).draw(&mut welcome, &mut cache, p, Language::En);

@@ -1,9 +1,9 @@
 import { html, useState } from './vendor/preact-htm.module.js';
 import { Details, Icon, PlaybackCache, playbackModeLabels, time } from './ui.js';
 import {
-  audioPath, cecSetupHint, codecName, decodingLabel, displayHelp, displaySummary, frameRate, join,
-  playbackDecoding, playbackVideo, playerStatus, recommendationEvidence, recommendationTitle, recommendedTrial,
-  renderingLabel, videoTier,
+  activeAudioOutput, audioPath, benchmarkResultLabel, cecSetupHint, codecName, decoderIssueLabel, decodingLabel, displayHelp, displaySummary,
+  frameRate, join, playbackDecoding, playbackVideo, playerStatus, recommendationEvidence, recommendationTitle, recommendedTrial,
+  renderingLabel, trialFailureLabel, videoTier,
 } from './capability.js';
 import { locale, message, n, t } from './i18n.js';
 import { sponsorLabel } from './sponsorblock.js';
@@ -16,8 +16,9 @@ const hundredths = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, max
 const compact = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
 const audioRate = new Intl.NumberFormat(locale);
 const percentage = new Intl.NumberFormat(locale, { style: 'percent' });
+const testDate = new Intl.DateTimeFormat(locale, { dateStyle: 'short', timeStyle: 'medium' });
 const count = (value) => measure(value, (value) => integer.format(value));
-const ms = (value) => measure(value, (value) => t('{value} ms', { value: integer.format(value) }));
+const ms = (value, format = integer) => measure(value, (value) => t('{value} ms', { value: format.format(value) }));
 const percent = (value) => measure(value, (value) => percentage.format(value));
 const hz = (value) => value > 0 ? t('{value} Hz', { value: compact.format(value) }) : '';
 const mhz = (value) => measure(value, (value) => t('{value} MHz', { value: integer.format(value) }));
@@ -45,29 +46,94 @@ function CodecTable({ codecs }) {
   </table></div>`;
 }
 
+const v4l2Recovered = (test) => test.retry_issue && !test.decoder_issue && test.hwdec === 'v4l2m2m-copy';
+
 function Trial({ test }) {
   const passed = test.status === 'passed';
   const format = test.name
     ? join(codecName(test.name), videoTier(test.height, test.fps), test.profile, bits(test.bit_depth))
     : message(test.label);
   const decoding = test.name && (passed || test.hwdec || test.decoder) ? decodingLabel(test.hwdec, test.hardware) : '';
+  const rendering = renderingLabel(test.render_path);
+  const avsync = ms(test.avsync_p95_ms, compact);
+  const path = test.name ? join(decoding, rendering) : audioPath(test.audio, test.audio_device);
+  const measurements = join(Number.isFinite(test.dropped) && n('{count} dropped frame after startup', '{count} dropped frames after startup', test.dropped),
+    avsync && t('A/V offset (p95): {time}', { time: avsync }));
+  const issue = decoderIssueLabel(test.decoder_issue);
+  const retry = decoderIssueLabel(test.retry_issue);
+  const status = join(!passed && trialFailureLabel(test.failure_kind), issue,
+    test.software_after_init && t('V4L2 not attempted after an earlier initialization failure'),
+    v4l2Recovered(test) ? t('V4L2 recovered on retry') : retry && t('V4L2 retried'));
   return html`<li><details class="trial">
-    <summary><span class=${`tag ${passed ? 'tag-accent' : 'tag-warn'}`}>${passed ? t('Passed') : t('Failed')}</span> ${format}</summary>
+    <summary>
+      <span class=${`tag ${passed ? 'tag-accent' : 'tag-warn'}`}>${passed ? t('Passed') : t('Failed')}</span> ${format}
+      ${status && html`<span class="test-summary-line">${status}</span>`}
+      ${(path || measurements) && html`<span class="test-summary-line muted">${join(path, measurements)}</span>`}
+    </summary>
     ${test.reason && html`<p>${message(test.reason)}</p>`}
     <${Facts} rows=${[
+      [t('Retry reason'), retry], [t('First attempt detail'), test.retry_detail && message(test.retry_detail)],
+      [t('Decoder issue detail'), test.decoder_detail && message(test.decoder_detail)],
       [t('Video size'), test.width > 0 && test.height > 0 ? `${test.width} × ${test.height}` : ''],
       [t('Video decoding'), decoding], [t('Video decoder'), test.decoder], [t('Decoder interop'), test.hwdec_interop],
-      [t('Copy-back'), test.copy_back], [t('Rendering path'), renderingLabel(test.render_path)], [t('Renderer'), test.renderer && message(test.renderer)],
+      [t('Copy-back'), test.copy_back], [t('Rendering path'), rendering], [t('Renderer'), test.renderer && message(test.renderer)],
       [t('Video output / context'), join(test.vo, test.gpu_context)], [t('Display refresh'), hz(test.display_refresh)],
       [t('Audio output'), audioPath(test.audio, test.audio_device)], [t('Dropped frames after startup'), count(test.dropped)],
-      [t('A/V offset (95th percentile)'), ms(test.avsync_p95_ms)], [t('Playback speed'), measure(test.realtime_ratio, (value) => t('{value}× real time', { value: hundredths.format(value) }))],
+      [t('A/V offset (95th percentile)'), avsync], [t('Playback speed'), measure(test.realtime_ratio, (value) => t('{value}× real time', { value: hundredths.format(value) }))],
       [t('Player CPU share'), percent(test.cpu_share)], [t('System CPU busy'), percent(test.system_busy_share)],
       [t('Measured duration'), measure(test.wall_seconds, (value) => t('{value} s', { value: decimal.format(value) }))],
     ]} />
   </details></li>`;
 }
 
-function CurrentPlayback({ player, cache, active, message: statusMessage, segments }) {
+function TrialList({ tests }) {
+  return html`<ul class="test-trials" role="list">${tests.map((test) => html`<${Trial} key=${test.label} test=${test} />`)}</ul>`;
+}
+
+function testTotals(tests) {
+  let passed = 0;
+  for (const test of tests) if (test.status === 'passed') passed++;
+  return { passed: count(passed), total: count(tests.length) };
+}
+
+function TestRun({ entry, latest, fullTests }) {
+  const [open, setOpen] = useState(false);
+  const issue = entry.tests.find((test) => test.decoder_issue)?.decoder_issue;
+  const decoder = decoderIssueLabel(issue) || (entry.tests.some(v4l2Recovered) ? t('V4L2 recovered on retry')
+    : entry.tests.some((test) => test.retry_issue) ? t('V4L2 retried') : '');
+  const date = new Date(entry.timestamp * 1000);
+  return html`<li><details class="test-run" onToggle=${(event) => setOpen(event.currentTarget.open)}>
+    <summary>
+      ${latest && html`<strong>${t('Latest recorded run')}</strong> `}
+      <time dateTime=${date.toISOString()}>${testDate.format(date)}</time>
+      <span class="test-summary-line">${join(entry.quick ? t('Quick test') : t('Full test'), benchmarkResultLabel(entry),
+        t('{passed} of {total} passed', testTotals(entry.tests)))}</span>
+      ${(entry.retained || decoder) && html`<span class="test-summary-line">${join(entry.retained && t('Earlier hardware recommendation kept'), decoder)}</span>`}
+    </summary>
+    ${open && html`<${TrialList} tests=${fullTests || entry.tests} />`}
+  </details></li>`;
+}
+
+function TestHistory({ history, running, latestTests }) {
+  const tests = history[0].tests;
+  const help = running ? ''
+    : tests.some((test) => test.decoder_issue === 'unavailable')
+      ? t('Check that the LineUp device has a compatible V4L2 decoder, then test again.')
+      : tests.some((test) => test.decoder_issue === 'release')
+        ? t('Wait for playback to stop completely, then test again.')
+        : tests.some((test) => test.decoder_issue)
+          ? t('Run the playback test again to check whether V4L2 starts reliably.') : '';
+  return html`<section class="settings-block" aria-labelledby="test-history-title">
+    <h3 id="test-history-title">${t('Playback test history')}</h3>
+    ${help && html`<p class="test-error">${help}</p>`}
+    <ol class="test-history" role="list">
+      ${history.map((entry, index) => html`<${TestRun} key=${entry.timestamp} entry=${entry} latest=${index === 0}
+        fullTests=${index === 0 && latestTests} />`)}
+    </ol>
+  </section>`;
+}
+
+function CurrentPlayback({ player, cache, active, message: statusMessage, segments, presentation }) {
   const video = playbackVideo(player);
   const decoding = playbackDecoding(player, video);
   const buffer = join(measure(player.buffer_percent, (value) => percentage.format(value / 100)),
@@ -76,12 +142,14 @@ function CurrentPlayback({ player, cache, active, message: statusMessage, segmen
   const still = player.live_still;
   const detail = still ? t('The camera resolution is too high for live video on this device.')
     : player.status === 'error' ? (statusMessage ? message(statusMessage) : t('Press Play to retry.'))
+    : presentation?.audio_sink ? ''
     : !active ? t('Start playback to see the active decoder and outputs.')
     : decoding ? '' : t('Waiting for the player to report the selected tracks.');
   return html`<section class="settings-block stack"><h3>${t('Current playback')}</h3>
     ${detail && html`<p class="muted">${detail}</p>`}
     <${Facts} rows=${[
       [t('Status'), still ? player.status === 'paused' ? t('Snapshots paused') : t('Snapshots (not live)') : playerStatus(player.status)],
+      [t('Active audio output'), presentation?.audio_sink || (active ? join(activeAudioOutput(player), player.audio_sink && player.audio) : '')],
       ...(active && !still ? [
         [t('Video decoding'), decoding], [t('Selected video'), video ? join(codecName(player.codec), player.profile, frameRate(player.fps)) : ''],
         [t('Video size'), video && player.height > 0 ? (player.width > 0 ? `${player.width} × ${player.height}` : `${player.height}p`) : ''],
@@ -90,7 +158,6 @@ function CurrentPlayback({ player, cache, active, message: statusMessage, segmen
         [t('Display rendering'), renderingLabel(player.render_path)], [t('Active renderer'), player.render_path === 'none' ? '' : player.renderer && message(player.renderer)],
         [t('Video output / context'), player.render_path === 'none' ? '' : join(player.vo, player.gpu_context)],
         [t('Audio track'), join(codecName(player.audio_codec), player.audio_channels && n('{count} channel', '{count} channels', player.audio_channels))],
-        [t('Active audio output'), join(player.audio_sink, audioPath(player.audio, player.audio_device))],
         [t('Output format'), join(player.output_channels, player.output_rate && t('{value} kHz', { value: audioRate.format(player.output_rate / 1000) }))],
         [t('Dropped frames'), video ? count(player.dropped) : ''], [t('Decoder drops'), video ? count(player.decoder_dropped) : ''],
         [t('A/V offset'), video && Number.isFinite(player.avsync) ? ms(player.avsync * 1000) : ''],
@@ -131,10 +198,12 @@ function CpuPower({ cpu }) {
   </section>`;
 }
 
-function Recommendation({ device, settings, connected, running, testError, run }) {
+function Recommendation({ device, latestTest, settings, connected, running, testError, run }) {
   const trial = recommendedTrial(device) || device.tests?.find((test) => test.name && test.vo);
   const paths = trial && join(codecName(trial.name), decodingLabel(trial.hwdec, trial.hardware), renderingLabel(trial.render_path));
-  const evidence = running ? t('Testing…') : testError ? t('Latest test incomplete') : recommendationEvidence(device);
+  const retained = device.benchmark_retained;
+  const evidence = running ? t('Testing…') : testError ? t('Latest test incomplete')
+    : retained ? t('Earlier hardware recommendation kept') : recommendationEvidence(device);
   const override = join(settings.mode !== 'auto' && playbackModeLabels[settings.mode],
     settings.max_height > 0 && t('{height}p limit', { height: settings.max_height }), settings.hwdec === false && t('Hardware decoding off'));
   const advertised = device.codecs?.filter((codec) => codec.advertised?.length).map((codec) => codecName(codec.name)).join(', ');
@@ -152,6 +221,8 @@ function Recommendation({ device, settings, connected, running, testError, run }
       </div>
     </div>
     ${nextStep && html`<p>${nextStep}</p>`}
+    ${retained && latestTest && html`<p class="test-error">${t('Latest recorded result: {result}. Auto mode keeps the earlier hardware recommendation because V4L2 did not initialize reliably.',
+      { result: benchmarkResultLabel(latestTest) })}</p>`}
     ${!setup && html`<div class="stack">
       <p class="muted">${override ? t('Current settings: {settings}. Using the recommendation resets these choices.', { settings: override })
         : t('Auto mode follows the device recommendation.')}</p>
@@ -162,7 +233,7 @@ function Recommendation({ device, settings, connected, running, testError, run }
     </div>`}
     ${(device.reason || paths || advertised) && html`<details><summary>${t('Recommendation details')}</summary>
       ${device.reason && html`<p>${message(device.reason)}</p>`}
-      <${Facts} rows=${[[t('Video path tested'), paths], [t('Hardware decoding advertised'), advertised]]} />
+      <${Facts} rows=${[[retained ? t('Retained video path') : t('Video path tested'), paths], [t('Hardware decoding advertised'), advertised]]} />
     </details>`}
   </section>`;
 }
@@ -170,7 +241,7 @@ function Recommendation({ device, settings, connected, running, testError, run }
 export default function Diagnostics({ snapshot, run, captureTV, screenAvailable, connected }) {
   const {
     cpu, device = {}, player = {}, cache, settings = {}, tools = {}, remote, base_url, message: statusMessage = '', segments = [],
-    presentation, tv, playback_active, benchmark_running, benchmark_error,
+    presentation, tv, playback_active, benchmark_running, benchmark_error, benchmark_history: history = [],
   } = snapshot;
   const [pending, setPending] = useState(null);
   const running = benchmark_running || pending === 'benchmark';
@@ -179,11 +250,10 @@ export default function Diagnostics({ snapshot, run, captureTV, screenAvailable,
   const missingPlayer = device.mpv_available === false;
   const tests = device.tests ?? [];
   let testSummary;
-  if (tests.length) {
-    let passed = 0;
-    for (const test of tests) if (test.status === 'passed') passed++;
-    const totals = { passed: count(passed), total: count(tests.length) };
-    testSummary = running ? t('Previous playback tests ({passed} of {total} passed)', totals)
+  if (tests.length && (!history.length || device.benchmark_retained)) {
+    const totals = testTotals(tests);
+    testSummary = device.benchmark_retained ? t('Tests behind retained recommendation ({passed} of {total} passed)', totals)
+      : running ? t('Previous playback tests ({passed} of {total} passed)', totals)
       : t('Recorded playback tests ({passed} of {total} passed)', totals);
   }
   async function test(op) {
@@ -206,7 +276,7 @@ export default function Diagnostics({ snapshot, run, captureTV, screenAvailable,
     <header class="view-heading"><div><p class="eyebrow">${t('Device diagnostics')}</p><h2>${t('Hardware')}</h2><p>${t('Inspect device health and playback, test outputs, and check the TV remote.')}</p></div><span class="view-icon"><${Icon} name="chip" /></span></header>
     <div class="settings-layout">
     <div class="settings-stack">
-    <${Recommendation} ...${{ device, settings, connected, running, run }} testError=${benchmark_error} />
+    <${Recommendation} ...${{ device, settings, connected, running, run }} testError=${benchmark_error} latestTest=${history[0]} />
     <section class="settings-block stack">
       <h3>${t('Outputs & tests')}</h3>
       <div class="actions">
@@ -222,25 +292,28 @@ export default function Diagnostics({ snapshot, run, captureTV, screenAvailable,
         [t('Device'), join(device.model, device.arch)], [t('Display'), displaySummary(device)],
         [t('Display check'), device.display_status !== 'missing' && device.display_status && message(device.display_status)], [t('Refresh rate'), hz(device.display_refresh)],
         [t('Audio outputs'), sinks?.length ? sinks : device.audio ? t('No accessible output detected') : t('Waiting for output check')],
-        [t('Tested audio output'), device.tested ? audioPath(device.audio_active, device.audio_device) : ''],
+        [device.benchmark_retained ? t('Retained audio output') : t('Tested audio output'), device.tested ? audioPath(device.audio_active, device.audio_device) : ''],
       ]} />
       ${displayNote && html`<p class="muted">${displayNote}</p>`}
       ${device.audio?.length === 0 && html`<p class="muted">${t('No accessible audio output was found. Connect speakers or headphones to the LineUp device, or check its sound settings, then check outputs again.')}</p>`}
     </section>
-    <${CurrentPlayback} ...${{ player, cache, segments }} message=${statusMessage} active=${playback_active} />
+    ${history.length > 0 && html`<${TestHistory} history=${history} running=${running}
+      latestTests=${!device.benchmark_retained && tests.length > 0 && tests} />`}
+    <${CurrentPlayback} ...${{ player, cache, segments, presentation }} message=${statusMessage} active=${playback_active} />
     ${cpu && html`<${CpuPower} cpu=${cpu} />`}
     </div>
     <div class="settings-stack">
     <section class="settings-block stack"><h3>${t('Rendering & video decoders')}</h3>
       <p class="muted">${t('Rendering puts frames on the display. Decoding can use the CPU even when rendering uses the GPU.')}</p>
+      ${device.benchmark_retained && html`<p class="muted">${t('The rendering and codec results shown here come from the earlier test used for the recommendation.')}</p>`}
       ${device.render_path ? html`<${Facts} rows=${[
         [t('Tested rendering path'), renderingLabel(device.render_path)], [t('Tested renderer'), device.renderer && message(device.renderer)],
         [t('Tested graphics context'), device.gpu_context],
       ]} />` : html`<p class="muted">${audioOnlyTest ? t('No usable display to test rendering.') : t('No video rendering path has passed the tests yet.')}</p>`}
       ${device.codecs?.length > 0 && html`<${CodecTable} codecs=${device.codecs} />`}
-      ${tests.length ? html`<details class="test-results"><summary>${testSummary}</summary>
-        <ul>${tests.map((test) => html`<${Trial} key=${test.label} test=${test} />`)}</ul></details>`
-        : !running && html`<p class="muted">${t('No playback test results yet.')}</p>`}
+      ${testSummary ? html`<details class="test-results"><summary>${testSummary}</summary>
+        <${TrialList} tests=${tests} /></details>`
+        : !history.length && !running && html`<p class="muted">${t('No playback test results yet.')}</p>`}
     </section>
     <section class="settings-block stack">
       <div><h3>${t('TV remote input')}</h3>

@@ -1,6 +1,6 @@
 import { Component, html, useLayoutEffect, useRef, useState } from './vendor/preact-htm.module.js';
 import { bytes, Choice, Details, Icon, IconButton, OptionButtons, PlaybackCache, PlaybackModePicker, playbackModeLabels } from './ui.js';
-import { cecSetupHint, join, recommendationEvidence, recommendationTitle } from './capability.js';
+import { activeAudioOutput, cecSetupHint, join, recommendationEvidence, recommendationTitle } from './capability.js';
 import { ConfirmAction } from './confirm.js';
 import { ImmichSettings } from './photo-settings.js';
 import { defaultSponsorCategories, sponsorCategories } from './sponsorblock.js';
@@ -255,6 +255,8 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
   for (const { id, name } of device.audio_devices ?? []) {
     if (id) audioSinks.set(id, name);
   }
+  const preferredSink = currentSink === 'auto' && audioSinks.get(device.auto_audio_device);
+  const activeSink = snapshot.presentation?.audio_sink || activeAudioOutput(player);
   const savedSinkUnavailable = !audioSinks.has(currentSink);
   if (savedSinkUnavailable) audioSinks.set(currentSink, t('Saved output (not available)'));
   return html`<div class="view-stack">
@@ -278,8 +280,12 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
           <span>${t('Mode · {mode}', { mode: playbackModeLabels[mode] })}</span>
           <${PlaybackModePicker} value=${mode} update=${(mode) => update({ mode })} />
         </div>
-        <${SelectField} label=${t('Maximum video resolution')} value=${settings.max_height ?? 0} options=${resolutions.map((size) => [size, size ? `${size}p` : t('Automatic (no manual limit)')])} update=${(size) => update({ max_height: Number(size) })} />
-        <${SelectField} label=${t('Audio output')} value=${currentSink} options=${[...audioSinks]} update=${(audio_device) => update({ audio_device })} />
+        <${SelectField} label=${t('Maximum video resolution')} value=${settings.max_height ?? 0} options=${resolutions.map((size) => [size, size ? `${size}p` : t('Automatic')])} update=${(size) => update({ max_height: Number(size) })} />
+        <div class="stack">
+          <${SelectField} label=${t('Audio output')} value=${currentSink} options=${[...audioSinks]} update=${(audio_device) => update({ audio_device })} />
+          ${preferredSink && preferredSink !== activeSink && html`<p class="muted">${t('Preferred audio output')}: ${preferredSink}</p>`}
+          ${activeSink && html`<p role="status">${t('Active audio output')}: <strong>${activeSink}</strong></p>`}
+        </div>
         <${SelectField} label=${t('Show on TV in audio mode')} value=${settings.scenes ?? 'auto'} options=${[['auto', t('Automatic')], ['artwork', t('Artwork only')], ['clips', t('Scene clips')]]} update=${(scenes) => update({ scenes })} />
       </div>
       ${savedSinkUnavailable && html`<p class="muted">${t('Reconnect the saved audio output, or select Automatic or another available output.')}</p>`}

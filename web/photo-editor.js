@@ -9,7 +9,7 @@ export const photoRefKey = ({ album, id }) => id ? `${album}/${id}` : album;
 export const newShow = () => ({ name: '', refs: [], interval: 12, shuffle: false, repeat: true, layout: 'auto', videos: 'skip', music: '', transition: 'cut' });
 
 const layouts = [
-  ['auto', t('Auto'), t('Choose the presentation automatically.')],
+  ['auto', t('Auto'), t('Choose the slide layout automatically.')],
   ['fit', t('Full photo'), t('Show one photo at a time without cropping.')],
   ['pair', t('Side by side'), t('Group two consecutive photos on a slide.')],
   ['mosaic', t('Mosaic'), t('Group up to four consecutive photos on a slide.')],

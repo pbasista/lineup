@@ -415,6 +415,11 @@ fn stateful_v4l2(value: &Value) -> bool {
     matches!(value.as_str(), Some("v4l2m2m" | "v4l2m2m-copy"))
 }
 
+enum AudioFallback {
+    Off,
+    Preferred(Option<u64>),
+}
+
 struct Mpv {
     child: Child,
     // Keep the private IPC socket and display fonts alive with mpv.
@@ -425,6 +430,8 @@ struct Mpv {
     output: Output,
     serial: u64,
     audio_device: String,
+    audio_fallback: AudioFallback,
+    null_audio: bool,
     volume: f64,
     prefetch_guard: bool,
     staged: Option<(u64, String)>,
@@ -532,7 +539,8 @@ impl Mpv {
                 command.args(["--vo=gpu,x11", "--gpu-context=x11egl", "--fullscreen"]);
             }
         }
-        if std::env::var_os("LINEUP_NULL_AUDIO").is_some_and(|v| v == "1") {
+        let null_audio = std::env::var_os("LINEUP_NULL_AUDIO").is_some_and(|v| v == "1");
+        if null_audio {
             command.arg("--ao=null");
         } else if matches!(output, Output::Drm { .. })
             || (output == Output::Headless
@@ -591,6 +599,8 @@ impl Mpv {
             output,
             serial: 0,
             audio_device: "auto".into(),
+            audio_fallback: AudioFallback::Off,
+            null_audio,
             volume: 100.0,
             prefetch_guard: false,
             staged: None,
@@ -792,12 +802,31 @@ impl Mpv {
         Ok(())
     }
 
-    async fn set_audio_device(&mut self, device: &str) -> io::Result<()> {
-        if self.audio_device != device {
+    async fn set_audio_route(&mut self, device: &str, preferred: bool) -> io::Result<bool> {
+        let changed = self.audio_device != device;
+        let old_preferred = matches!(self.audio_fallback, AudioFallback::Preferred(_));
+        if changed || old_preferred != preferred {
+            self.audio_fallback = if preferred {
+                AudioFallback::Preferred(None)
+            } else {
+                AudioFallback::Off
+            };
+        }
+        if old_preferred != preferred {
+            // Keep the track selected if the preferred HDMI PCM won't open.
+            // A null AO then lets us switch to the default without reloading.
+            self.set("audio-fallback-to-null", json!(preferred)).await?;
+        }
+        if changed {
             self.set("audio-device", json!(device)).await?;
             device.clone_into(&mut self.audio_device);
+        } else if old_preferred && !preferred {
+            // Explicitly selecting the same HDMI must not keep an in-flight
+            // automatic attempt's null output.
+            self.send(json!(["ao-reload"])).await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(changed)
     }
 
     async fn set_volume(&mut self, volume: f64) -> io::Result<()> {
@@ -1393,9 +1422,9 @@ fn seconds(value: &Value) -> f64 {
     value.as_f64().unwrap_or_default().max(0.0)
 }
 
-// mpv reports the requested device ("auto"), not the physical sink selected by
-// ALSA. Only attribute a PCM to this player when the kernel confirms ownership.
-fn active_pcm(pid: u32, devices: &Value) -> Option<(String, bool)> {
+// Only attribute a PCM to this player when the kernel confirms ownership.
+// ALSA may record the ID of the mpv thread that opened the device.
+fn active_pcm<'a>(procfs: &Path, pid: u32, devices: &'a Value) -> Option<(&'a str, bool)> {
     for device in devices.as_array()? {
         let Some((card, pcm)) = device["node"]
             .as_str()
@@ -1409,21 +1438,23 @@ fn active_pcm(pid: u32, devices: &Value) -> Option<(String, bool)> {
             continue;
         };
         for sub in 0..device["subdevices"].as_u64().unwrap_or(1) {
-            let path = format!("/proc/asound/card{card}/pcm{pcm}p/sub{sub}/status");
+            let path = procfs.join(format!("asound/card{card}/pcm{pcm}p/sub{sub}/status"));
             let Ok(status) = std::fs::read_to_string(path) else {
                 continue;
             };
-            if status.lines().any(|line| {
-                line.split_once(':').is_some_and(|(key, value)| {
-                    key.trim() == "owner_pid" && value.trim().parse::<u32>() == Ok(pid)
-                })
-            }) {
-                let running = status.lines().any(|line| {
-                    line.split_once(':').is_some_and(|(key, value)| {
-                        key.trim() == "state" && value.trim() == "RUNNING"
-                    })
-                });
-                return device["name"].as_str().map(|name| (name.into(), running));
+            let mut owner = None;
+            let mut running = false;
+            for (key, value) in status.lines().filter_map(|line| line.split_once(':')) {
+                match key.trim() {
+                    "owner_pid" => owner = value.trim().parse::<u32>().ok(),
+                    "state" => running = value.trim() == "RUNNING",
+                    _ => {}
+                }
+            }
+            if owner
+                .is_some_and(|tid| tid == pid || procfs.join(format!("{pid}/task/{tid}")).is_dir())
+            {
+                return Some((device["name"].as_str()?, running));
             }
         }
     }
@@ -1438,6 +1469,7 @@ struct Session {
     status: &'static str,
     volume: f64,
     device: String,
+    failed_hdmi: Option<String>,
     view: Value,
     queue: Option<Arc<Value>>,
     props: HashMap<&'static str, Value>,
@@ -1461,6 +1493,7 @@ impl Session {
             status: "idle",
             volume: 70.0,
             device: "auto".into(),
+            failed_hdmi: None,
             view: Value::Null,
             queue: None,
             props: HashMap::new(),
@@ -1477,6 +1510,60 @@ impl Session {
 
     fn prop(&self, name: &str) -> &Value {
         self.props.get(name).unwrap_or(&Value::Null)
+    }
+
+    fn select_audio(&mut self, device: &str) -> bool {
+        if self.device == device {
+            return false;
+        }
+        device.clone_into(&mut self.device);
+        self.failed_hdmi = None;
+        true
+    }
+
+    fn audio_route(&self, mpv: &Mpv) -> (&str, bool) {
+        if mpv.null_audio {
+            return ("auto", false);
+        }
+        if self.device == "auto"
+            && let Some(hdmi) = crate::hardware::linux::preferred_hdmi(&self.view["device"])
+            && self.failed_hdmi.as_deref() != Some(hdmi)
+        {
+            return (hdmi, true);
+        }
+        (&self.device, false)
+    }
+
+    fn audio_route_changed(&mut self) {
+        self.drained_audio = false;
+        self.audio_sink = None;
+        if let Some(active) = &mut self.active {
+            active.require_full_audio_lead();
+        }
+    }
+
+    async fn fallback_audio(&mut self, mpv: &mut Mpv) -> io::Result<()> {
+        self.failed_hdmi = Some(mpv.audio_device.clone());
+        self.audio_route_changed();
+        self.props.remove("current-ao");
+        mpv.set_audio_route("auto", false).await?;
+        Ok(())
+    }
+
+    fn observe_pcm(&mut self, mpv: &Mpv) -> bool {
+        let pcm = mpv.child.id().and_then(|pid| {
+            active_pcm(
+                Path::new("/proc"),
+                pid,
+                &self.view["device"]["audio_devices"],
+            )
+        });
+        let running = pcm.is_some_and(|(_, running)| running);
+        let name = pcm.map(|(name, _)| name);
+        if self.audio_sink.as_deref() != name {
+            self.audio_sink = name.map(str::to_owned);
+        }
+        running && matches!(mpv.output, Output::Drm { .. })
     }
 
     fn clear_track_props(&mut self) {
@@ -1662,7 +1749,8 @@ impl Session {
             "hwdec":hwdec, "hwdec_interop":self.prop("hwdec-interop"),
             "copy_back":hwdec.as_str().filter(|s| s.ends_with("-copy")).map(|_| true),
             "audio":ao, "audio_device":self.prop("audio-device"),
-            "audio_sink":self.audio_sink,"output_channels":self.prop("audio-out-params")["hr-channels"],
+            "audio_sink":self.audio_sink.as_deref().filter(|_| ao == "alsa"),
+            "output_channels":self.prop("audio-out-params")["hr-channels"],
             "output_rate":self.prop("audio-out-params")["samplerate"],
             "audio_codec":audio["codec"], "audio_channels":audio["audio-channels"],
             "audio_external":audio["external"], "buffer_percent":self.prop("cache-buffering-state"),
@@ -1715,6 +1803,7 @@ impl Session {
         self.holding = false;
         self.drained_audio = false;
         self.props.clear();
+        self.audio_sink = None;
         self.gl_renderer = None;
         self.gpu = false;
         self.tv.detach();
@@ -1803,10 +1892,18 @@ impl Session {
     }
 
     async fn load(&mut self, mpv: &mut Mpv, tx: &mpsc::Sender<Value>) -> io::Result<()> {
-        self.clear_track_props();
-        let Some(active) = &mut self.active else {
+        if self.active.is_none() {
             return Ok(());
+        }
+        let (device, preferred) = self.audio_route(mpv);
+        let same_device = !mpv.set_audio_route(device, preferred).await?;
+        mpv.audio_fallback = if preferred {
+            AudioFallback::Preferred(None)
+        } else {
+            AudioFallback::Off
         };
+        self.clear_track_props();
+        let active = self.active.as_mut().expect("loading an active file");
         if !active.audio_only() && std::mem::take(&mut self.software_after_stop) {
             active.software_recovery = true;
         }
@@ -1840,10 +1937,8 @@ impl Session {
                 watched: require_video || requested_stateful || active.software_recovery,
                 require_video,
             });
-        let preserve_audio = std::mem::take(&mut self.drained_audio)
-            && active.warmed_split_start()
-            && mpv.audio_device == self.device;
-        mpv.set_audio_device(&self.device).await?;
+        let preserve_audio =
+            std::mem::take(&mut self.drained_audio) && active.warmed_split_start() && same_device;
         mpv.set_volume(self.volume).await?;
         active.audio_handoff = if preserve_audio {
             command[4]["gapless-audio"] = json!("weak");
@@ -2183,18 +2278,31 @@ impl Session {
                         || self.view["device"]["reason"] != view["device"]["reason"]
                         || (self.active.is_none()
                             && self.view["player"]["status"] != view["player"]["status"]));
+                let selection_changed = view["settings"]["audio_device"]
+                    .as_str()
+                    .is_some_and(|device| self.select_audio(device));
+                let old_device = &self.view["device"];
+                let new_device = &view["device"];
+                let inventory_changed = old_device["audio_devices"] != new_device["audio_devices"];
+                let preference_changed = self.device == "auto"
+                    && inventory_changed
+                    && crate::hardware::linux::preferred_hdmi(old_device)
+                        != crate::hardware::linux::preferred_hdmi(new_device);
+                if preference_changed {
+                    self.failed_hdmi = None;
+                }
                 self.view = view;
                 self.queue = queue;
-                if let Some(device) = self.view["settings"]["audio_device"].as_str() {
-                    if device != self.device {
-                        self.drained_audio = false;
-                        if let Some(active) = &mut self.active {
-                            active.require_full_audio_lead();
-                        }
-                        device.clone_into(&mut self.device);
-                        if let Some(mpv) = &mut mpv {
-                            mpv.set_audio_device(device).await?;
-                        }
+                if let Some(mpv) = &mut mpv {
+                    let mut route_changed = false;
+                    if selection_changed || preference_changed {
+                        let (device, preferred) = self.audio_route(mpv);
+                        route_changed = mpv.set_audio_route(device, preferred).await?;
+                    }
+                    if route_changed {
+                        self.audio_route_changed();
+                    } else if inventory_changed && self.prop("current-ao") == "alsa" {
+                        self.observe_pcm(mpv);
                     }
                 }
                 if redraw && let Some(mpv) = mpv {
@@ -2244,7 +2352,7 @@ impl Session {
                 self.last = Value::Null;
                 self.volume = volume(&active.load["settings"]["volume"], self.volume);
                 if let Some(device) = active.load["settings"]["audio_device"].as_str() {
-                    device.clone_into(&mut self.device);
+                    self.select_audio(device);
                 }
                 self.active = Some(active);
                 self.clear_track_props();
@@ -2259,6 +2367,9 @@ impl Session {
                     self.generation = generation;
                 }
                 let transition = command["op"] == "transition";
+                if !transition {
+                    self.failed_hdmi = None;
+                }
                 let prepared_title = self.tv.has_prepared_title();
                 // Only finite video can keep its frame across a selection.
                 // A retired live connection must close while the next source opens.
@@ -2388,11 +2499,12 @@ impl Session {
     }
 
     async fn draw(&mut self, mpv: &mut Mpv) -> io::Result<()> {
-        let dims = self.prop("osd-dimensions");
+        let osd = self.prop("osd-dimensions");
         let dims = (
-            dims["w"].as_u64().unwrap_or(0) as u32,
-            dims["h"].as_u64().unwrap_or(0) as u32,
+            osd["w"].as_u64().unwrap_or(0) as u32,
+            osd["h"].as_u64().unwrap_or(0) as u32,
         );
+        let aspect = osd["aspect"].as_f64();
         if mpv.output == Output::Headless {
             self.tv.detach();
             return Ok(());
@@ -2441,7 +2553,7 @@ impl Session {
                         && matches!(self.prop("current-vo").as_str(), Some("gpu" | "gpu-next")),
                     settled,
                 },
-                dims,
+                tv::Display::new(dims, aspect),
                 mpv,
                 || {
                     tv::StreamInfo::for_playback(
@@ -3318,6 +3430,8 @@ mod tests {
             output: Output::X11,
             serial: 0,
             audio_device: "auto".into(),
+            audio_fallback: AudioFallback::Off,
+            null_audio: false,
             volume: 100.0,
             prefetch_guard: false,
             staged: None,
@@ -3615,6 +3729,309 @@ mod tests {
     fn property(name: &str, data: Value) -> Value {
         let id = observed_properties().position(|prop| prop == name).unwrap() + 1;
         json!({"event":"property-change", "id":id, "data":data})
+    }
+
+    const TEST_HDMI: &str = "alsa/plughw:CARD=vc4hdmi,DEV=0";
+    const TEST_HEADPHONES: &str = "alsa/plughw:CARD=Headphones,DEV=0";
+
+    fn audio_test_device() -> Value {
+        json!({"display":false,"audio_devices":[
+            {"id":TEST_HEADPHONES,"name":"Headphones","node":"/dev/snd/pcmC0D0p",
+             "status":"available (not opened)"},
+            {"id":TEST_HDMI,"name":"HDMI TV","node":"/dev/snd/pcmC1D0p",
+             "status":"available (not opened)","hdmi_state":"connected"}
+        ]})
+    }
+
+    fn audio_test_view(device: &Value, selection: &str) -> Control {
+        Control::View {
+            state: json!({"device":device,"settings":{"audio_device":selection}}),
+            queue: None,
+        }
+    }
+
+    #[test]
+    fn audio_sink_requires_ownership_by_the_player_or_one_of_its_threads() {
+        let procfs = tempfile::tempdir().unwrap();
+        let devices = audio_test_device();
+        for (card, owner) in [(0, 29), (1, 42)] {
+            let pcm = procfs.path().join(format!("asound/card{card}/pcm0p/sub0"));
+            std::fs::create_dir_all(&pcm).unwrap();
+            std::fs::write(
+                pcm.join("status"),
+                format!("state: RUNNING\nowner_pid   : {owner}\n"),
+            )
+            .unwrap();
+        }
+        let devices = &devices["audio_devices"];
+        assert_eq!(active_pcm(procfs.path(), 41, devices), None);
+        std::fs::create_dir_all(procfs.path().join("41/task/42")).unwrap();
+        assert_eq!(
+            active_pcm(procfs.path(), 41, devices),
+            Some(("HDMI TV", true))
+        );
+        assert_eq!(
+            active_pcm(procfs.path(), 29, devices),
+            Some(("Headphones", true))
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_route_prefers_hdmi_on_start_and_output_restart() {
+        let runtime = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut session = Session::new(
+            runtime.path().into(),
+            "mpv".into(),
+            test_cache(runtime.path()).await,
+        );
+        let mut device = audio_test_device();
+        session
+            .controls(audio_test_view(&device, "auto"), None, &tx)
+            .await
+            .unwrap();
+        let (mut mpv, mut ipc) = fake_mpv(runtime.path());
+        mpv.output = Output::Headless;
+        session
+            .controls(
+                json!({"op":"load","audio":"song.m4a","start":4.0}),
+                Some(&mut mpv),
+                &tx,
+            )
+            .await
+            .unwrap();
+        let commands = read_mpv_commands(&mut ipc, mpv.serial).await;
+        assert_eq!(
+            commands[0],
+            json!(["set_property", "audio-fallback-to-null", true])
+        );
+        assert_eq!(
+            commands[1],
+            json!(["set_property", "audio-device", TEST_HDMI])
+        );
+        assert_eq!(commands.last().unwrap()[0], "loadfile");
+        assert!(session.player()["audio_sink"].is_null());
+
+        session.reset_output();
+        let (mut mpv, mut ipc) = fake_mpv(runtime.path());
+        session.load(&mut mpv, &tx).await.unwrap();
+        let commands = read_mpv_commands(&mut ipc, mpv.serial).await;
+        assert_eq!(
+            commands[1],
+            json!(["set_property", "audio-device", TEST_HDMI])
+        );
+        assert_eq!(commands.last().unwrap()[4]["start"], "4");
+
+        device["audio_devices"][1]["hdmi_state"] = json!("disconnected");
+        let before = mpv.serial;
+        session
+            .controls(audio_test_view(&device, "auto"), Some(&mut mpv), &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_mpv_commands(&mut ipc, mpv.serial - before).await,
+            [
+                json!(["set_property", "audio-fallback-to-null", false]),
+                json!(["set_property", "audio-device", "auto"]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_route_honors_manual_and_intentional_null_output() {
+        let runtime = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut session = Session::new(
+            runtime.path().into(),
+            "mpv".into(),
+            test_cache(runtime.path()).await,
+        );
+        let device = audio_test_device();
+        session
+            .controls(audio_test_view(&device, "auto"), None, &tx)
+            .await
+            .unwrap();
+        let (mut mpv, mut ipc) = fake_mpv(runtime.path());
+        session
+            .controls(
+                json!({"op":"load","audio":"song.m4a","settings":{"audio_device":TEST_HEADPHONES}}),
+                Some(&mut mpv),
+                &tx,
+            )
+            .await
+            .unwrap();
+        let commands = read_mpv_commands(&mut ipc, mpv.serial).await;
+        assert_eq!(
+            commands[0],
+            json!(["set_property", "audio-device", TEST_HEADPHONES])
+        );
+        let before = mpv.serial;
+        session
+            .controls(audio_test_view(&device, "auto"), Some(&mut mpv), &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_mpv_commands(&mut ipc, mpv.serial - before).await,
+            [
+                json!(["set_property", "audio-fallback-to-null", true]),
+                json!(["set_property", "audio-device", TEST_HDMI]),
+            ]
+        );
+
+        let before = mpv.serial;
+        session
+            .controls(audio_test_view(&device, TEST_HDMI), Some(&mut mpv), &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_mpv_commands(&mut ipc, mpv.serial - before).await,
+            [
+                json!(["set_property", "audio-fallback-to-null", false]),
+                json!(["ao-reload"])
+            ]
+        );
+
+        let (mut mpv, mut ipc) = fake_mpv(runtime.path());
+        mpv.null_audio = true;
+        session.load(&mut mpv, &tx).await.unwrap();
+        let commands = read_mpv_commands(&mut ipc, mpv.serial).await;
+        assert!(!commands.iter().any(|cmd| {
+            matches!(
+                cmd[1].as_str(),
+                Some("audio-device" | "audio-fallback-to-null")
+            )
+        }));
+        file_loaded(&mut session, &mut mpv, &mut ipc, &tx, 1).await;
+        let before = mpv.serial;
+        session
+            .event(&property("current-ao", json!("null")), &mut mpv, &tx)
+            .await
+            .unwrap();
+        assert_eq!(mpv.serial, before);
+        assert_eq!(session.player()["audio"], "null");
+        assert!(session.player()["audio_sink"].is_null());
+    }
+
+    #[tokio::test]
+    async fn audio_route_fallback_keeps_the_current_entry_and_sticks_across_handoffs() {
+        let runtime = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut session = Session::new(
+            runtime.path().into(),
+            "mpv".into(),
+            test_cache(runtime.path()).await,
+        );
+        session.view["device"] = audio_test_device();
+        let (mut mpv, mut ipc) = fake_mpv(runtime.path());
+        mpv.output = Output::Headless;
+        session
+            .controls(
+                json!({"op":"load","generation":1,"audio":"song.m4a","paused":true,"start":5.0}),
+                Some(&mut mpv),
+                &tx,
+            )
+            .await
+            .unwrap();
+        read_mpv_commands(&mut ipc, mpv.serial).await;
+        file_loaded(&mut session, &mut mpv, &mut ipc, &tx, 1).await;
+        session
+            .event(&json!({"event":"playback-restart"}), &mut mpv, &tx)
+            .await
+            .unwrap();
+
+        let ao_null = property("current-ao", json!("null"));
+        for observed in ["alsa", "null"] {
+            let before = mpv.serial;
+            for _ in 0..2 {
+                session.event(&ao_null, &mut mpv, &tx).await.unwrap();
+            }
+            assert_eq!(mpv.serial, before + 1);
+            assert_eq!(
+                read_mpv_commands(&mut ipc, 1).await,
+                [json!(["get_property", "current-ao"])]
+            );
+            let probe = mpv.serial;
+            session
+                .event(&json!({"request_id":probe,"data":observed}), &mut mpv, &tx)
+                .await
+                .unwrap();
+            if observed == "alsa" {
+                assert_eq!(mpv.serial, probe);
+            } else {
+                assert_eq!(
+                    read_mpv_commands(&mut ipc, mpv.serial - probe).await,
+                    [
+                        json!(["set_property", "audio-fallback-to-null", false]),
+                        json!(["set_property", "audio-device", "auto"]),
+                    ]
+                );
+            }
+        }
+        assert_eq!(session.player()["position"], 5.0);
+        assert_eq!(session.player()["status"], "paused");
+        assert!(session.player()["audio_sink"].is_null());
+
+        let before = mpv.serial;
+        session
+            .controls(
+                json!({"op":"load","generation":2,"audio":"next.m4a"}),
+                Some(&mut mpv),
+                &tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(mpv.serial, before + 1);
+        assert_eq!(read_mpv_commands(&mut ipc, 1).await[0][0], "loadfile");
+    }
+
+    #[tokio::test]
+    async fn audio_route_reloads_at_the_playhead_once_if_mpv_ends_on_hdmi_failure() {
+        let runtime = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut session = Session::new(
+            runtime.path().into(),
+            "mpv".into(),
+            test_cache(runtime.path()).await,
+        );
+        session.view["device"] = audio_test_device();
+        let (mut mpv, mut ipc) = fake_mpv(runtime.path());
+        session
+            .controls(
+                json!({"op":"load","generation":1,"audio":"song.m4a","paused":true}),
+                Some(&mut mpv),
+                &tx,
+            )
+            .await
+            .unwrap();
+        read_mpv_commands(&mut ipc, mpv.serial).await;
+        file_loaded(&mut session, &mut mpv, &mut ipc, &tx, 1).await;
+        session
+            .event(&property("time-pos", json!(7.5)), &mut mpv, &tx)
+            .await
+            .unwrap();
+        let error = |entry| {
+            json!({"event":"end-file","reason":"error","playlist_entry_id":entry,
+                                    "file_error":"audio output initialization failed"})
+        };
+        let before = mpv.serial;
+        session.event(&error(1), &mut mpv, &tx).await.unwrap();
+        let commands = read_mpv_commands(&mut ipc, mpv.serial - before).await;
+        assert_eq!(
+            commands[0],
+            json!(["set_property", "audio-fallback-to-null", false])
+        );
+        assert_eq!(commands[1], json!(["set_property", "audio-device", "auto"]));
+        assert_eq!(commands[2][4]["start"], "7.5");
+        assert_eq!(commands[2][4]["pause"], "yes");
+
+        file_loaded(&mut session, &mut mpv, &mut ipc, &tx, 2).await;
+        let before = mpv.serial;
+        session.event(&error(2), &mut mpv, &tx).await.unwrap();
+        assert_eq!(mpv.serial, before);
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|event| { event["event"] == "error" && event["generation"] == 1 })
+        );
     }
 
     async fn file_loaded(
@@ -4337,6 +4754,8 @@ mod tests {
                 "mpv".into(),
                 test_cache(runtime.path()).await,
             );
+
+            session.view["device"] = audio_test_device();
 
             session
                 .controls(

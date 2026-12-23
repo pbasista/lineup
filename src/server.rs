@@ -2383,18 +2383,16 @@ mod tests {
     fn activity_distinguishes_the_active_playlist_from_the_builtin_queue() {
         let snapshot = Snapshot::from_json(json!({
             "active_playlist":"saved",
-            "playlists":[{"key":"saved","name":"Road trip"}]
+            "playlists":[{"key":"saved","name":"Road trip"},{"key":"custom","name":"Queue"}]
         }));
         for (command, label) in [
-            (
-                json!({"op":"clear","playlist":"standalone"}),
-                "Clear “Queue”",
-            ),
+            (json!({"op":"clear","playlist":"standalone"}), "Clear Queue"),
+            (json!({"op":"clear","playlist":"custom"}), "Clear “Queue”"),
             (json!({"op":"clear"}), "Clear “Road trip”"),
-            (json!({"op":"playlist_play","playlist":""}), "Play “Queue”"),
+            (json!({"op":"playlist_play","playlist":""}), "Play Queue"),
             (
                 json!({"op":"reset_position","playlist":"standalone","key":"a"}),
-                "Reset clip position in “Queue”",
+                "Reset clip position in Queue",
             ),
             (
                 json!({"op":"reset_position","playlist":"saved","key":"b"}),
@@ -2518,7 +2516,7 @@ mod tests {
         assert_eq!(first_history[0]["client"]["id"], first_id);
         assert_eq!(
             first_history[0]["text"],
-            "Copy 2 clips from “Queue” to “Road trip”"
+            "Copy 2 clips from Queue to “Road trip”"
         );
         assert_eq!(first_history[0]["error"], false);
 
@@ -2549,7 +2547,7 @@ mod tests {
         assert_eq!(history[0], first_history[0]);
         assert_eq!(history[1]["id"], 2);
         assert_eq!(history[1]["client"]["id"], second_id);
-        assert_eq!(history[1]["text"], "Failed: Add link to “Queue”");
+        assert_eq!(history[1]["text"], "Failed: Add link to Queue");
         assert_eq!(history[1]["error"], true);
         assert_eq!(
             next_named_event(&mut second, &mut second_buffer, "activity").await,

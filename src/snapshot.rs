@@ -194,6 +194,11 @@ impl Snapshot {
         }
     }
 
+    pub(crate) fn with_benchmark_history(mut self, history: Arc<Value>) -> Self {
+        self.fields.insert("benchmark_history".into(), history);
+        self
+    }
+
     pub(crate) fn with_cache(mut self, coverage: Arc<Value>, downloads: Arc<Value>) -> Self {
         self.fields.insert("cache_coverage".into(), coverage);
         self.fields.insert("cache_downloads".into(), downloads);

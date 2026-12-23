@@ -139,6 +139,9 @@ impl Controller {
         snapshot["tools"] = self.tools.clone();
         snapshot["immich"] = self.options.photos.status();
         snapshot["presentation"] = self.slides.view();
+        if let Some(sink) = self.soundtrack.display_sink() {
+            snapshot["presentation"]["audio_sink"] = json!(sink);
+        }
         snapshot["tracks"] = if self.phase.wants_media() {
             self.tracks.snapshot()
         } else {
@@ -150,10 +153,12 @@ impl Controller {
             .map(|job| job.snapshot(&self.lib.active_playlist))
             .collect();
         snapshot["tv"] = self.tv_view(message);
-        Snapshot::new(snapshot, &self.lib, previous).with_cache(
-            self.cache_coverage.snapshot(),
-            self.cache_downloads.snapshot(),
-        )
+        Snapshot::new(snapshot, &self.lib, previous)
+            .with_benchmark_history(self.benchmark_history.clone())
+            .with_cache(
+                self.cache_coverage.snapshot(),
+                self.cache_downloads.snapshot(),
+            )
     }
 
     pub(super) async fn publish(

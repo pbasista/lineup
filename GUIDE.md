@@ -20,9 +20,9 @@ Download `SHA256SUMS` and the matching archive from [Releases](https://github.co
 
 | Linux system | Archive |
 | --- | --- |
-| ARM64 (`arm64`, `aarch64`) | `lineup-0.1.0-linux-aarch64.tar.gz` |
-| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.1.0-linux-x86_64.tar.gz` |
-| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.1.0-linux-armv7.tar.gz` |
+| ARM64 (`arm64`, `aarch64`) | `lineup-0.1.1-linux-aarch64.tar.gz` |
+| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.1.1-linux-x86_64.tar.gz` |
+| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.1.1-linux-armv7.tar.gz` |
 
 For YouTube, LineUp installs and verifies yt-dlp. It uses system Deno 2.3+ or Node.js 22+ if present. On 64-bit ARM and x86 with glibc 2.27+, it can install Deno itself. On 32-bit ARM or musl, install a supported JavaScript runtime system-wide first. The portable yt-dlp fallback on ARM32 also needs system Python 3.11+.
 
@@ -31,7 +31,7 @@ On 32-bit ARM, some distributions provide only an older Node.js. Install a suppo
 Verify and extract the archive, substituting its filename:
 
 ```sh
-archive=lineup-0.1.0-linux-aarch64.tar.gz
+archive=lineup-0.1.1-linux-aarch64.tar.gz
 grep -F "  $archive" SHA256SUMS | sha256sum --check - && tar -xzf "$archive"
 ```
 
@@ -82,7 +82,7 @@ LineUp can start before the network is ready. An address that no longer belongs 
 | --- | --- |
 | The phone cannot open LineUp | Use the full `http://` address and port shown by the player. Check the phone is on the same network, not guest Wi-Fi or mobile data. An address starting with `127.` works only on the player. |
 | The TV is blank | Select the correct HDMI input, stop other players using the display, and check **Hardware** in the browser. A running desktop needs the desktop instructions. |
-| No sound | Check mute and volume on both the TV and LineUp. In **Settings**, select the correct **Audio output**. |
+| No sound | Check mute and volume on both the TV and LineUp. In **Settings → Audio output**, Automatic prefers a connected HDMI output. Check the active output during playback or select another device. |
 | Music plays without video | **Auto** may select audio until video playback is tested. Stop playback, open **Hardware** and run the test with the TV on. **Cancel test** ends it early. Check the recommended quality. |
 | YouTube is not ready | Check internet access and the tool status in **Hardware**. The first download and verification take time. Failed updates retry automatically. |
 | YouTube requests sign-in | Fully cached copies can still play. Try later or use **Watch on YouTube** in the browser. LineUp does not use browser cookies. |
@@ -247,6 +247,8 @@ A system package already includes the user unit. Disable the system player first
 
 **Hardware** distinguishes GPU rendering from hardware decoding. A successful local H.264 decoder check can enable up to 720p30 without testing the display. Run the full playback test for higher limits or after changing drivers. Auto applies the measured limits to fresh and cached streams. A 60 Hz display does not guarantee 60 fps decoding.
 
+If the H.264 hardware decoder fails to start, LineUp retries once. On the same setup, a temporary startup failure can leave the previous verified recommendation in place. A measured performance failure can lower it. Open the test history in **Hardware** to compare the last six runs, including retries, software fallback and dropped frames.
+
 On a Pi 3, hardware decoding requires the BCM2835 V4L2 codec driver. LineUp does not install kernel modules. With VC4 and this decoder, direct HDMI prefers progressive 60 Hz, then 59.94 Hz. The direct 1080p60 test runs for 24 seconds. If the picture freezes, check **Hardware → CPU & power** for recent low voltage and reduced speed. A past alert does not indicate current throttling. A systemd `CPUQuota` can also delay frames; consider `CPUWeight` on a shared device.
 
 The optional Arch Linux ARM package in `packaging/arch/mpv-lineup-yu12` adds planar output for compatible VC4 displays. Build with `makepkg -si` as a regular user. Set `LINEUP_MPV=/usr/bin/mpv-lineup-yu12` in `/etc/lineup/lineup.conf`, restart and retest. Use version 0.42.0-12 or newer for full-range H.264. Remove the setting to return to system mpv. If blacks look gray, check the TV’s HDMI range setting. Try Auto first. A screenshot cannot show processing performed by the TV.
@@ -255,9 +257,9 @@ LineUp can preload the next clip, a pasted clip or a highlighted selection befor
 
 ### Packages and releases
 
-From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.1.0.tar.gz` source archive containing `lineup-0.1.0/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
+From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.1.1.tar.gz` source archive containing `lineup-0.1.1/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
 
-The [Linux workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) builds static archives for all three architectures. Publishing a tag matching the Cargo version, such as `v0.1.0`, publishes archives and `SHA256SUMS` after checks pass. Untagged workflow artifacts have individual `.sha256` files instead.
+The [Linux workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) builds static archives for all three architectures. Publishing a tag matching the Cargo version, such as `v0.1.1`, publishes archives and `SHA256SUMS` after checks pass. Untagged workflow artifacts have individual `.sha256` files instead.
 
 Use media only as authorized. SponsorBlock data has a separate [API and data license](https://github.com/ajayyy/SponsorBlock/wiki/Database-and-API-License). Distribute binaries with corresponding source or a link to it. See [LICENSE](LICENSE).
 

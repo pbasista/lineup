@@ -639,10 +639,14 @@ th, td { padding: .45rem .5rem; border-bottom: 1px solid var(--line); vertical-a
 thead th { color: var(--muted); }
 .codec-evidence td { min-width: 6rem; overflow-wrap: anywhere; }
 .test-error { color: var(--warn); overflow-wrap: anywhere; }
-.test-results ul { display: grid; gap: .35rem; list-style: none; margin: .55rem 0 0; padding: 0; }
+.test-trials, .test-history { display: grid; gap: .35rem; list-style: none; margin: 0; padding: 0; }
+.test-trials { margin-top: .47rem; }
 summary { cursor: pointer; }
-.trial { padding: .48rem .6rem; border: 1px solid var(--line); border-radius: 7px; background: var(--well); overflow-wrap: anywhere; }
+.trial, .test-run { padding: .48rem .6rem; border: 1px solid var(--line); border-radius: 7px; overflow-wrap: anywhere; }
+.trial { background: var(--well); }
 .trial[open] > :not(summary) { margin-top: .47rem; }
+.test-summary-line { display: block; margin-block-start: .17rem; margin-inline-start: 1rem; font-size: .82rem; }
+.test-run time { font-variant-numeric: tabular-nums; }
 progress { width: 100%; }
 
 @media (min-width: 741px) and (max-height: 820px) {
@@ -711,9 +715,9 @@ progress { width: 100%; }
   .keyboard-hint, .home-list-hint { display: none; }
   :is(input:not([type="range"], [type="checkbox"]), textarea, select, .now-choice select) { font-size: 16px; }
   .now-dislike-estimate, .now-ratings-source { min-height: var(--control); }
-  .test-results summary { min-height: 44px; align-content: center; }
-  .trial { padding-block: 0; }
-  .trial[open] { padding-bottom: .5rem; }
+  :is(.test-results, .test-history) summary { min-height: var(--control); padding-block: .3rem; align-content: center; }
+  .trial, .test-run { padding-block: 0; }
+  :is(.trial, .test-run)[open] { padding-bottom: .5rem; }
 }
 @media (max-width: 620px) {
   .transport { grid-template: "play volume" auto "timeline timeline" auto / minmax(0, 1fr) auto; }

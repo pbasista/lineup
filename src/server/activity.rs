@@ -435,7 +435,9 @@ fn destination(snapshot: &Snapshot, key: &str) -> Label {
         _ => key,
     };
     if key.is_empty() {
-        "“Queue”".into()
+        // Only saved names are quoted. A list named “Queue” must remain
+        // verbatim when a controller translates the built-in Queue.
+        "Queue".into()
     } else {
         playlist_label(snapshot, key)
     }

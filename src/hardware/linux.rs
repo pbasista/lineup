@@ -596,7 +596,7 @@ fn hint_value<T>(
     Some(value)
 }
 
-fn alsa_hints(cards: impl Iterator<Item = c_int>) -> Vec<AlsaHint> {
+fn alsa_hints(pcms: &[PlaybackPcm<'_>], cards: &[(u32, &str)]) -> Vec<AlsaHint> {
     use crate::native::{Library, symbol};
     let Some(lib) = Library::open(c"libasound.so.2") else {
         return Vec::new();
@@ -620,7 +620,13 @@ fn alsa_hints(cards: impl Iterator<Item = c_int>) -> Vec<AlsaHint> {
         return Vec::new();
     };
     let mut output = Vec::new();
-    for card in cards {
+    for card in cards.iter().filter_map(|&(index, _)| {
+        if pcms.iter().any(|pcm| pcm.card == index) {
+            c_int::try_from(index).ok()
+        } else {
+            None
+        }
+    }) {
         let mut hints = std::ptr::null_mut();
         // Query each card independently so an inaccessible control device
         // does not hide the routes on other cards.
@@ -666,35 +672,43 @@ fn alsa_route<'a>(
     single_pcm: bool,
     unique_name: bool,
 ) -> Option<&'a str> {
-    hints
-        .iter()
-        .filter_map(|hint| {
-            let (plugin, args) = hint.name.split_once(":CARD=")?;
-            let (hint_card, index) = if let Some((id, index)) = args.split_once(",DEV=") {
-                (id, Some(index.parse::<u32>().ok()?))
-            } else {
-                (args, None)
-            };
-            if hint_card != card {
-                return None;
-            }
-            let named_pcm = unique_name
-                && hint
-                    .description
-                    .strip_suffix(pcm.name)
-                    .is_some_and(|s| s.ends_with(", "));
-            // HDMI DEV is an ALSA configuration index, not the kernel PCM
-            // device number. Match its hint by PCM name, not by DEV.
-            let priority = match plugin {
-                "hdmi" if index.is_some() && (single_pcm || named_pcm) => 0,
-                "default" if index.is_none() && (single_pcm || named_pcm) => 1,
-                "plughw" if index == Some(pcm.device) => 2,
-                _ => return None,
-            };
-            Some((priority, hint.name.as_str()))
-        })
-        .min_by_key(|(priority, _)| *priority)
-        .map(|(_, name)| name)
+    let matches = hints.iter().filter_map(|hint| {
+        let (plugin, args) = hint.name.split_once(":CARD=")?;
+        let (hint_card, index) = if let Some((id, index)) = args.split_once(",DEV=") {
+            (id, Some(index.parse::<u32>().ok()?))
+        } else {
+            (args, None)
+        };
+        if hint_card != card {
+            return None;
+        }
+        let named_pcm = unique_name
+            && hint
+                .description
+                .strip_suffix(pcm.name)
+                .is_some_and(|s| s.ends_with(", "));
+        // HDMI DEV is an ALSA configuration index, not the kernel PCM
+        // device number. Match its hint by PCM name, not by DEV.
+        let priority = match plugin {
+            "hdmi" if index.is_some() && named_pcm => 0,
+            "hdmi" if index.is_some() && single_pcm => 1,
+            "default" if index.is_none() && (single_pcm || named_pcm) => 2,
+            "plughw" if index == Some(pcm.device) => 3,
+            _ => return None,
+        };
+        Some((priority, hint.name.as_str()))
+    });
+    for priority in 0..=3 {
+        let mut routes = matches
+            .clone()
+            .filter_map(|(rank, name)| (rank == priority).then_some(name));
+        if let Some(route) = routes.next() {
+            // Conflicting hints are not a reason to use a less specific
+            // plugin. pcm_output can address this PCM directly.
+            return routes.all(|other| other == route).then_some(route);
+        }
+    }
+    None
 }
 
 fn pcm_output(
@@ -706,13 +720,13 @@ fn pcm_output(
     let (card, device) = (pcm.card, pcm.device);
     let node = snd.join(format!("pcmC{card}D{device}p"));
     let id = device_access(&node).and_then(|()| {
+        // The standard ALSA routes also open the card's control device.
+        device_access(&snd.join(format!("controlC{card}")))?;
         if let Some(hint) = hint {
             return Ok(format!("alsa/{hint}"));
         }
         // Static musl cannot load libasound for its hints, but the external
         // mpv can open the kernel PCM through ALSA's standard plughw route.
-        // Its hw plugin also opens the card's control device.
-        device_access(&snd.join(format!("controlC{card}")))?;
         Ok(match card_id {
             Some(id) => format!("alsa/plughw:CARD={id},DEV={device}"),
             None => format!("alsa/plughw:CARD={card},DEV={device}"),
@@ -721,41 +735,280 @@ fn pcm_output(
     (node, id)
 }
 
-fn eld_label(eld: &str) -> Option<String> {
-    let (mut connection, mut monitor) = (None, None);
-    for line in eld.lines() {
-        let Some((field, value)) = line.split_once(char::is_whitespace) else {
-            continue;
-        };
-        let value = value.trim();
-        match field {
-            "monitor_present" | "eld_valid" if value == "0" => return None,
-            "connection_type" => match value {
-                "HDMI" | "DisplayPort" => connection = Some(value),
-                _ => (),
-            },
-            "monitor_name" if !value.is_empty() => monitor = Some(value),
-            _ => (),
-        }
-    }
-    Some(format!("{} · {}", connection?, monitor?))
+#[derive(Debug, PartialEq, Eq)]
+enum Eld {
+    Missing,
+    Unknown,
+    Disconnected,
+    Hdmi(Option<String>),
+    DisplayPort(Option<String>),
 }
 
-fn card_monitor(card: u32) -> Option<String> {
-    let mut entries = fs::read_dir(format!("/proc/asound/card{card}"))
-        .ok()?
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("eld#"))
-        });
-    let entry = entries.next()?;
-    if entries.next().is_some() {
-        return None;
+impl Eld {
+    fn from_proc(text: &str) -> Self {
+        let (mut connection, mut monitor, mut valid) = (None, None, None);
+        for line in text.lines() {
+            let Some((field, value)) = line.trim_start().split_once(char::is_whitespace) else {
+                continue;
+            };
+            let value = value.trim();
+            match field {
+                "monitor_present" if value == "0" => return Self::Disconnected,
+                "eld_valid" => valid = Some(value == "1"),
+                "connection_type" => connection = Some(value),
+                "monitor_name" if !value.is_empty() => monitor = Some(value),
+                _ => (),
+            }
+        }
+        // SoC codecs can omit the HDA presence/validity flags. A named sink
+        // is positive evidence there; an empty record can still say HDMI.
+        if !valid.unwrap_or(monitor.is_some()) {
+            return Self::Unknown;
+        }
+        match connection {
+            Some("HDMI") => Self::Hdmi(monitor.map(str::to_owned)),
+            Some("DisplayPort") => Self::DisplayPort(monitor.map(str::to_owned)),
+            _ => Self::Unknown,
+        }
     }
-    eld_label(&text(entry.path())?)
+
+    fn from_control(data: &[u8; 512]) -> Self {
+        // The HD-audio and SoC ELD controls return an all-zero buffer if
+        // there is no usable ELD. This is not a missing control.
+        let name_len = usize::from(data[4] & 0x1f);
+        let sad_count = usize::from(data[5] >> 4);
+        let len = 4 + 4 * usize::from(data[2]);
+        if !matches!(data[0] >> 3, 2 | 31)
+            || name_len > 16
+            || 20 + name_len + 3 * sad_count > len
+            || len > data.len()
+        {
+            return Self::Unknown;
+        }
+        let monitor = std::str::from_utf8(&data[20..20 + name_len])
+            .ok()
+            .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        match (data[5] >> 2) & 3 {
+            0 => Self::Hdmi(monitor),
+            1 => Self::DisplayPort(monitor),
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(&self) -> Option<String> {
+        match self {
+            Self::Hdmi(Some(monitor)) => Some(format!("HDMI · {monitor}")),
+            Self::DisplayPort(Some(monitor)) => Some(format!("DisplayPort · {monitor}")),
+            _ => None,
+        }
+    }
+}
+
+// ALSA's snd_ctl_elem_value UAPI. ELD is a PCM control keyed by the
+// kernel device number, unlike HDA's eld#<codec>.<pin> proc filenames.
+#[repr(C)]
+struct ControlId {
+    numid: u32,
+    iface: c_int,
+    device: u32,
+    subdevice: u32,
+    name: [u8; 44],
+    index: u32,
+}
+
+#[repr(C)]
+union ControlData {
+    bytes: [u8; 512],
+    longs: [libc::c_long; 128],
+    long_longs: [i64; 64],
+}
+
+#[repr(C)]
+struct ControlValue {
+    id: ControlId,
+    indirect: u32,
+    data: ControlData,
+    reserved: [u8; 128],
+}
+
+fn control_eld(control: &Path, device: u32) -> Eld {
+    let Ok(fd) = fs::File::open(control) else {
+        return Eld::Unknown;
+    };
+    let mut value = ControlValue {
+        id: ControlId {
+            numid: 0,
+            iface: 3, // SNDRV_CTL_ELEM_IFACE_PCM
+            device,
+            subdevice: 0,
+            name: [0; 44],
+            index: 0,
+        },
+        indirect: 0,
+        data: ControlData { longs: [0; 128] },
+        reserved: [0; 128],
+    };
+    value.id.name[..3].copy_from_slice(b"ELD");
+    match ioctl(&fd, READ | WRITE, b'U', 0x12, &mut value) {
+        Ok(()) => Eld::from_control(unsafe { &value.data.bytes }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Eld::Missing,
+        Err(_) => Eld::Unknown,
+    }
+}
+
+fn card_eld(asound: &Path, card: u32) -> Eld {
+    let entries = match fs::read_dir(asound.join(format!("card{card}"))) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Eld::Missing,
+        Err(_) => return Eld::Unknown,
+    };
+    let mut path = None;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Eld::Unknown;
+        };
+        if entry.file_name().as_bytes().starts_with(b"eld#") {
+            if path.is_some() {
+                return Eld::Unknown;
+            }
+            path = Some(entry.path());
+        }
+    }
+    match path {
+        Some(path) => text(path).map_or(Eld::Unknown, |eld| Eld::from_proc(&eld)),
+        None => Eld::Missing,
+    }
+}
+
+fn pcm_eld(asound: &Path, snd: &Path, pcm: &PlaybackPcm<'_>, single_pcm: bool) -> Eld {
+    // A card-wide record only identifies a PCM if there is exactly one of each.
+    let card = if single_pcm {
+        card_eld(asound, pcm.card)
+    } else {
+        Eld::Missing
+    };
+    if !matches!(card, Eld::Missing | Eld::Unknown) {
+        return card;
+    }
+    match control_eld(&snd.join(format!("controlC{}", pcm.card)), pcm.device) {
+        Eld::Missing => card,
+        eld => eld,
+    }
+}
+
+fn same_av_device(audio: &Path, video: &Path) -> bool {
+    if audio == video {
+        return true;
+    }
+    // A GPU's HDMI audio can be a separate PCI function on the same slot.
+    fn pci_slot(path: &Path) -> Option<&str> {
+        path.file_name()?
+            .to_str()?
+            .rsplit_once('.')
+            .map(|(slot, _)| slot)
+    }
+    audio.parent() == video.parent()
+        && fs::read_link(audio.join("subsystem"))
+            .is_ok_and(|bus| bus.file_name().is_some_and(|name| name == "pci"))
+        && pci_slot(audio).is_some_and(|slot| pci_slot(video) == Some(slot))
+}
+
+fn edid_has_pcm_audio(edid: &[u8]) -> bool {
+    let mut blocks = edid.chunks_exact(128);
+    let Some(base) = blocks.next() else {
+        return false;
+    };
+    if !base.starts_with(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]) {
+        return false;
+    }
+    blocks.take(usize::from(base[126])).any(|block| {
+        if block[0] != 2 || block.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
+            return false;
+        }
+        if block[3] & 0x40 != 0 {
+            return true; // CTA Basic Audio includes stereo LPCM.
+        }
+        let Some(mut data) = block[..127].get(4..usize::from(block[2])) else {
+            return false;
+        };
+        while let Some((&header, payload)) = data.split_first() {
+            let Some((entry, rest)) = payload.split_at_checked(usize::from(header & 31)) else {
+                break;
+            };
+            if header >> 5 == 1 && entry.chunks_exact(3).any(|sad| (sad[0] >> 3) & 15 == 1) {
+                return true;
+            }
+            data = rest;
+        }
+        false
+    })
+}
+
+fn active_hdmi(sysfs: &Path, card: u32) -> bool {
+    let Ok(audio) = sysfs
+        .join(format!("sound/card{card}/device"))
+        .canonicalize()
+    else {
+        return false;
+    };
+    let drm = sysfs.join("drm");
+    let Ok(connectors) = fs::read_dir(&drm) else {
+        return false;
+    };
+    let mut hdmi = None;
+    for entry in connectors {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let Some((gpu, connector)) = name.to_str().and_then(|name| name.split_once('-')) else {
+            continue;
+        };
+        let Some((kind, _)) = connector.rsplit_once('-') else {
+            continue;
+        };
+        if !matches!(
+            kind,
+            "HDMI-A" | "HDMI-B" | "DP" | "eDP" | "DVI-I" | "DVI-D" | "USB"
+        ) {
+            continue;
+        }
+        let Ok(video) = drm.join(gpu).join("device").canonicalize() else {
+            continue;
+        };
+        if !same_av_device(&audio, &video) {
+            continue;
+        }
+        // Even a disconnected second digital connector could be this PCM's
+        // real endpoint. Without ELD, require an unambiguous relationship.
+        if !matches!(kind, "HDMI-A" | "HDMI-B") || hdmi.is_some() {
+            return false;
+        }
+        hdmi = Some(entry.path());
+    }
+    hdmi.is_some_and(|path| {
+        text(path.join("status")).as_deref() == Some("connected")
+            && text(path.join("enabled")).as_deref() == Some("enabled")
+            && fs::read(path.join("edid")).is_ok_and(|edid| edid_has_pcm_audio(&edid))
+    })
+}
+
+const PCM_AVAILABLE: &str = "available (not opened)";
+
+pub(crate) fn preferred_hdmi(device: &Value) -> Option<&str> {
+    let entries = device["audio_devices"].as_array()?;
+    for state in ["connected", "active_display"] {
+        let mut ids = entries
+            .iter()
+            .filter(|entry| entry["hdmi_state"] == state && entry["status"] == PCM_AVAILABLE)
+            .filter_map(|entry| entry["id"].as_str().filter(|id| id.starts_with("alsa/")));
+        if let Some(id) = ids.next() {
+            return ids.next().is_none().then_some(id);
+        }
+    }
+    None
 }
 
 pub(super) fn audio() -> (Vec<String>, Vec<Value>) {
@@ -774,23 +1027,35 @@ pub(super) fn audio() -> (Vec<String>, Vec<Value>) {
             }
         }
     }
-    let Some(pcm) = text("/proc/asound/pcm") else {
-        return (output, devices);
+    alsa_outputs(
+        Path::new("/proc/asound"),
+        Path::new("/sys/class"),
+        Path::new("/dev/snd"),
+        alsa_hints,
+        &mut output,
+        &mut devices,
+    );
+    (output, devices)
+}
+
+fn alsa_outputs(
+    asound: &Path,
+    sysfs: &Path,
+    snd: &Path,
+    hints: impl FnOnce(&[PlaybackPcm<'_>], &[(u32, &str)]) -> Vec<AlsaHint>,
+    output: &mut Vec<String>,
+    devices: &mut Vec<Value>,
+) {
+    let Some(pcm) = text(asound.join("pcm")) else {
+        return;
     };
     let pcms: Vec<_> = pcm.lines().filter_map(playback_pcm).collect();
     if pcms.is_empty() {
-        return (output, devices);
+        return;
     }
-    let cards = text("/proc/asound/cards").unwrap_or_default();
+    let cards = text(asound.join("cards")).unwrap_or_default();
     let cards: Vec<_> = cards.lines().filter_map(sound_card).collect();
-    let hints = alsa_hints(cards.iter().filter_map(|&(index, _)| {
-        if pcms.iter().any(|pcm| pcm.card == index) {
-            c_int::try_from(index).ok()
-        } else {
-            None
-        }
-    }));
-    let snd = Path::new("/dev/snd");
+    let hints = hints(&pcms, &cards);
     for pcm in &pcms {
         let (card, device) = (pcm.card, pcm.device);
         let siblings = || {
@@ -803,28 +1068,50 @@ pub(super) fn audio() -> (Vec<String>, Vec<Value>) {
             .iter()
             .find_map(|&(index, id)| (index == card).then_some(id));
         let route = card_id.and_then(|id| alsa_route(&hints, id, pcm, single_pcm, unique_name));
-        // Don't guess which PCM drives which display on multi-output cards.
-        let monitor = single_pcm.then(|| card_monitor(card)).flatten();
-        let name = monitor.as_deref().unwrap_or_else(|| {
-            if route.is_some_and(|id| id.starts_with("hdmi:")) && !pcm.label.starts_with("HDMI") {
-                "HDMI"
-            } else {
-                pcm.label
-            }
+        let hdmi_hint = route.is_some_and(|id| id.starts_with("hdmi:"));
+        let hdmi_pcm = hdmi_hint
+            || [pcm.label, pcm.name]
+                .iter()
+                .any(|label| label.split_ascii_whitespace().any(|word| word == "HDMI"));
+        let eld = pcm_eld(asound, snd, pcm, single_pcm);
+        let monitor = eld.label();
+        let name = monitor.as_deref().unwrap_or(match eld {
+            Eld::Hdmi(_) => "HDMI",
+            Eld::DisplayPort(_) => "DisplayPort",
+            _ if hdmi_hint && !pcm.label.starts_with("HDMI") => "HDMI",
+            _ => pcm.label,
+        });
+        let drm_hdmi =
+            matches!(eld, Eld::Missing) && hdmi_pcm && single_pcm && active_hdmi(sysfs, card);
+        // A per-card default can be redirected in ALSA configuration and is
+        // not an address for the HDMI PCM identified by the evidence above.
+        let route = route.filter(|route| {
+            !(drm_hdmi || matches!(eld, Eld::Hdmi(_))) || !route.starts_with("default:")
         });
         let (node, id) = pcm_output(snd, pcm, card_id, route);
         let (status, id) = match id {
             Err(err) => (node_status(&err), None),
             Ok(id) => {
                 output.push(name.into());
-                ("available (not opened)", Some(id))
+                (PCM_AVAILABLE, Some(id))
             }
         };
-        devices.push(json!({
+        let hdmi_state = match eld {
+            Eld::Hdmi(_) => Some("connected"),
+            Eld::DisplayPort(_) => Some("displayport"),
+            Eld::Disconnected => Some("disconnected"),
+            Eld::Missing | Eld::Unknown if !hdmi_pcm => None,
+            Eld::Missing if drm_hdmi => Some("active_display"),
+            Eld::Missing | Eld::Unknown => Some("unknown"),
+        };
+        let mut entry = json!({
             "name": name, "id": id, "node": node, "status": status, "subdevices": pcm.subdevices,
-        }));
+        });
+        if let Some(state) = hdmi_state {
+            entry["hdmi_state"] = state.into();
+        }
+        devices.push(entry);
     }
-    (output, devices)
 }
 
 #[repr(C)]
@@ -1185,6 +1472,11 @@ mod tests {
             Some("hdmi:CARD=HDMI,DEV=1")
         );
         assert_eq!(alsa_route(&hints, card.1, &pcm, false, false), None);
+        assert_eq!(
+            alsa_route(&hints, card.1, &pcm, true, true),
+            Some("hdmi:CARD=HDMI,DEV=1")
+        );
+        assert_eq!(alsa_route(&hints, card.1, &pcm, true, false), None);
     }
 
     #[test]
@@ -1264,8 +1556,205 @@ mod tests {
     #[test]
     fn eld_names_the_display_without_using_stale_monitor_data() {
         let eld = "monitor_name\tPanasonic-TV\nconnection_type\tHDMI\nsad0_channels 2";
-        assert_eq!(eld_label(eld).as_deref(), Some("HDMI · Panasonic-TV"));
-        assert_eq!(eld_label(&format!("monitor_present 0\n{eld}")), None);
+        assert_eq!(
+            Eld::from_proc(eld).label().as_deref(),
+            Some("HDMI · Panasonic-TV")
+        );
+        assert_eq!(
+            Eld::from_proc(&format!("eld_valid 0\nmonitor_present 0\n{eld}")),
+            Eld::Disconnected
+        );
+        assert_eq!(
+            Eld::from_proc(&format!("monitor_present 1\neld_valid 0\n{eld}")),
+            Eld::Unknown
+        );
+        assert_eq!(
+            Eld::from_proc("monitor_present 1\neld_valid 1\nconnection_type HDMI"),
+            Eld::Hdmi(None)
+        );
+        assert_eq!(Eld::from_proc("connection_type HDMI"), Eld::Unknown);
+    }
+
+    #[test]
+    fn pcm_eld_distinguishes_hdmi_displayport_and_an_empty_control() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<ControlId>(), 64);
+            assert_eq!(std::mem::offset_of!(ControlValue, data), 72);
+            assert_eq!(size_of::<ControlValue>(), 1224);
+        }
+        let mut data = [0; 512];
+        assert_eq!(Eld::from_control(&data), Eld::Unknown);
+        data[0] = 2 << 3; // CEA-861D version
+        data[2] = 9; // ELD baseline length, excluding the four-byte header
+        data[4] = 12; // monitor name length
+        data[5] = 1 << 4; // one SAD, connection type HDMI
+        data[20..32].copy_from_slice(b"Panasonic-TV");
+        assert_eq!(
+            Eld::from_control(&data),
+            Eld::Hdmi(Some("Panasonic-TV".into()))
+        );
+        data[5] |= 1 << 2;
+        assert_eq!(
+            Eld::from_control(&data),
+            Eld::DisplayPort(Some("Panasonic-TV".into()))
+        );
+    }
+
+    #[test]
+    fn pi_auto_uses_the_connected_pcm_with_or_without_alsa_hints() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let asound = root.path().join("asound");
+        let snd = root.path().join("snd");
+        fs::create_dir_all(asound.join("card1")).unwrap();
+        fs::create_dir(&snd).unwrap();
+        fs::write(
+            asound.join("cards"),
+            " 0 [Headphones     ]: bcm2835_headpho - bcm2835 Headphones\n\
+             1 [vc4hdmi        ]: vc4-hdmi - vc4-hdmi\n",
+        )
+        .unwrap();
+        let headphones = "00-00: bcm2835 Headphones : bcm2835 Headphones : playback 8\n";
+        let hdmi = "01-00: MAI PCM i2s-hifi-0 : MAI PCM i2s-hifi-0 : playback 1\n";
+        for node in ["controlC0", "controlC1", "pcmC0D0p", "pcmC1D0p"] {
+            symlink("/dev/null", snd.join(node)).unwrap();
+        }
+        let scan = |hints| {
+            let (mut output, mut devices) = (Vec::new(), Vec::new());
+            alsa_outputs(
+                &asound,
+                root.path(),
+                &snd,
+                |_, _| hints,
+                &mut output,
+                &mut devices,
+            );
+            json!({"audio_devices": devices})
+        };
+
+        fs::write(asound.join("pcm"), headphones).unwrap();
+        assert_eq!(preferred_hdmi(&scan(Vec::new())), None);
+
+        fs::write(asound.join("pcm"), format!("{headphones}{hdmi}")).unwrap();
+        let eld = asound.join("card1/eld#0");
+        let tv = "monitor_name\tPanasonic-TV\nconnection_type\tHDMI\nsad0_channels 2";
+        fs::write(&eld, tv).unwrap();
+        let fallback = scan(Vec::new());
+        assert_eq!(
+            fallback["audio_devices"][0]["id"],
+            "alsa/plughw:CARD=Headphones,DEV=0"
+        );
+        assert_eq!(fallback["audio_devices"][1]["name"], "HDMI · Panasonic-TV");
+        assert_eq!(
+            preferred_hdmi(&fallback),
+            Some("alsa/plughw:CARD=vc4hdmi,DEV=0")
+        );
+
+        let redirected_default = scan(vec![AlsaHint {
+            name: "default:CARD=vc4hdmi".into(),
+            description: String::new(),
+        }]);
+        assert_eq!(
+            preferred_hdmi(&redirected_default),
+            Some("alsa/plughw:CARD=vc4hdmi,DEV=0")
+        );
+
+        let hints = scan(vec![AlsaHint {
+            name: "hdmi:CARD=vc4hdmi,DEV=0".into(),
+            description: String::new(),
+        }]);
+        assert_eq!(preferred_hdmi(&hints), Some("alsa/hdmi:CARD=vc4hdmi,DEV=0"));
+
+        fs::write(&eld, format!("monitor_present 0\n{tv}")).unwrap();
+        let disconnected = scan(Vec::new());
+        assert_eq!(
+            disconnected["audio_devices"][1]["hdmi_state"],
+            "disconnected"
+        );
+        assert_eq!(preferred_hdmi(&disconnected), None);
+
+        fs::write(&eld, tv.replace("HDMI", "DisplayPort")).unwrap();
+        assert_eq!(preferred_hdmi(&scan(Vec::new())), None);
+        fs::write(&eld, tv).unwrap();
+        fs::remove_file(snd.join("controlC1")).unwrap();
+        assert_eq!(preferred_hdmi(&scan(Vec::new())), None);
+    }
+
+    #[test]
+    fn drm_fallback_needs_a_unique_active_audio_capable_hdmi_on_the_same_gpu() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let sysfs = root.path();
+        let audio = sysfs.join("0000:01:00.1");
+        let video = sysfs.join("0000:01:00.0");
+        let unrelated = sysfs.join("0000:02:00.1");
+        for dir in [&audio, &video, &unrelated, &sysfs.join("bus/pci")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&audio, &unrelated] {
+            symlink(sysfs.join("bus/pci"), dir.join("subsystem")).unwrap();
+        }
+        let sound = sysfs.join("sound/card4/device");
+        let gpu = sysfs.join("drm/card1/device");
+        fs::create_dir_all(sound.parent().unwrap()).unwrap();
+        fs::create_dir_all(gpu.parent().unwrap()).unwrap();
+        symlink(audio, &sound).unwrap();
+        symlink(video, &gpu).unwrap();
+
+        let hdmi = sysfs.join("drm/card1-HDMI-A-1");
+        fs::create_dir(&hdmi).unwrap();
+        fs::write(hdmi.join("status"), "connected").unwrap();
+        fs::write(hdmi.join("enabled"), "enabled").unwrap();
+        let mut edid = [0u8; 256];
+        edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[126] = 1;
+        edid[128..132].copy_from_slice(&[2, 3, 4, 0x40]);
+        edid[255] = 0u8.wrapping_sub(2 + 3 + 4 + 0x40);
+        fs::write(hdmi.join("edid"), edid).unwrap();
+
+        assert!(active_hdmi(sysfs, 4));
+        fs::write(hdmi.join("enabled"), "disabled").unwrap();
+        assert!(!active_hdmi(sysfs, 4));
+        fs::write(hdmi.join("enabled"), "enabled").unwrap();
+        fs::write(hdmi.join("status"), "disconnected").unwrap();
+        assert!(!active_hdmi(sysfs, 4));
+        fs::write(hdmi.join("status"), "connected").unwrap();
+
+        let dp = sysfs.join("drm/card1-DP-1");
+        fs::create_dir(&dp).unwrap();
+        fs::write(dp.join("status"), "disconnected").unwrap();
+        assert!(!active_hdmi(sysfs, 4)); // The PCM could belong to DP instead.
+        fs::remove_dir_all(dp).unwrap();
+
+        fs::remove_file(&sound).unwrap();
+        symlink(unrelated, sound).unwrap();
+        assert!(!active_hdmi(sysfs, 4)); // An unrelated display cannot prove this route.
+    }
+
+    #[test]
+    fn hdmi_preference_prioritizes_eld_and_does_not_break_ties_by_inventory_order() {
+        let available = |id, state| json!({"id": id, "status": PCM_AVAILABLE, "hdmi_state": state});
+        let mut entries = vec![
+            available("alsa/hdmi:CARD=Fallback", "active_display"),
+            available("alsa/hdmi:CARD=TV", "connected"),
+            json!({"id": "alsa/hdmi:CARD=Inaccessible", "status": "permission denied",
+                   "hdmi_state": "connected"}),
+        ];
+        assert_eq!(
+            preferred_hdmi(&json!({"audio_devices": entries})),
+            Some("alsa/hdmi:CARD=TV")
+        );
+        entries.push(available("alsa/hdmi:CARD=OtherTV", "connected"));
+        assert_eq!(preferred_hdmi(&json!({"audio_devices": entries})), None);
+        entries.remove(3);
+        entries.remove(1);
+        assert_eq!(
+            preferred_hdmi(&json!({"audio_devices": entries})),
+            Some("alsa/hdmi:CARD=Fallback")
+        );
     }
 
     #[test]

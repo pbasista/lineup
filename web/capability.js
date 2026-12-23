@@ -47,6 +47,13 @@ export function audioPath(output, device) {
   return join(output, device !== 'auto' && device);
 }
 
+// mpv's audio-device is a request, not proof of which PCM opened.
+export function activeAudioOutput(player) {
+  if (!hasPlayback(player.status) || !player.audio) return '';
+  if (player.audio === 'null') return t('Silent output');
+  return player.audio_sink || join(player.audio, t('Not reported'));
+}
+
 export function recommendationTitle(device) {
   if (device.recommended === 'audio') return t('Audio only');
   if (device.recommended === 'video') {
@@ -66,6 +73,36 @@ export function recommendedTrial(device) {
   if (device.recommended !== 'video') return null;
   return device.tests?.find((test) => test.status === 'passed'
     && test.name === device.recommended_codec && test.height === device.max_height && test.fps === device.fps);
+}
+
+export function benchmarkResultLabel(run) {
+  if (run.recommended === 'video') {
+    const trial = recommendedTrial(run);
+    return join(recommendationTitle(run), codecName(run.recommended_codec), trial && decodingLabel(trial.hwdec, trial.hardware));
+  }
+  if (run.tests.some((test) => !test.name && test.status === 'passed')) return t('Audio verified; no video tier verified');
+  return t('No video tier verified');
+}
+
+export function decoderIssueLabel(issue) {
+  switch (issue) {
+    case 'fallback': return t('Playback fell back from V4L2');
+    case 'timeout': return t('V4L2 decoder initialization timed out');
+    case 'startup': return t('V4L2 decoder could not start');
+    case 'unavailable': return t('V4L2 decoder unavailable');
+    case 'release': return t('Previous decoder could not be released');
+    default: return '';
+  }
+}
+
+export function trialFailureLabel(kind) {
+  switch (kind) {
+    case 'decoder_init': return t('Decoder initialization failed');
+    case 'performance': return t('Playback did not meet performance limits');
+    case 'output': return t('Playback output was not verified');
+    case 'incomplete': return t('Playback measurement incomplete');
+    default: return '';
+  }
 }
 
 export function renderingLabel(path) {

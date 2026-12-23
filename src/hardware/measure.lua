@@ -8,6 +8,45 @@ local preroll = tonumber(os.getenv('LINEUP_BENCH_PREROLL'))
 local first, last, timer, preroll_timer, duration
 local offsets, max_gap = {}, 0
 
+-- A timed-out process cannot emit the final measurement. Leave only bounded,
+-- path-free evidence tokens; selecting/probing a decoder is not a frame.
+local witness = os.getenv('LINEUP_BENCH_V4L2_WITNESS')
+local observed = witness and {}
+local function note(code)
+    if observed[code] then return end
+    local f = io.open(witness, 'a')
+    if not f then return end
+    f:write(code)
+    f:close()
+    observed[code] = true
+end
+
+if witness then
+    mp.enable_messages('info')
+    mp.register_event('log-message', function(e)
+        if e.prefix == 'vd' or e.prefix:match('^vd/') then
+            local message = e.text:match('^%s*(.-)%s*$')
+            local unsupported = message:match('^Unsupported hwdec: (.+)$')
+            if message == 'Using hardware decoding (v4l2m2m-copy).' then
+                note('H')
+            elseif unsupported == 'h264_v4l2m2m-v4l2m2m-copy' or unsupported == 'v4l2m2m-copy' then
+                note('U')
+            end
+        elseif e.prefix == 'cplayer' then
+            if e.text:match('^Error opening/initializing the selected video_out') then
+                note('V')
+            elseif e.text:match('^Could not open/initialize audio device') then
+                note('A')
+            elseif e.text:match('^AO: %[') and not e.text:match('^AO: %[null%]') then
+                note('a')
+            end
+        elseif e.prefix:match('^ffmpeg') and e.text:match('^h264_v4l2m2m: ')
+            and e.text:find('Permission denied', 1, true) then
+            note('D')
+        end
+    end)
+end
+
 local function busy_ticks()
     local f = io.open('/proc/stat', 'r')
     if not f then return end
@@ -35,6 +74,14 @@ local function sample(pos)
     for _, key in ipairs({'current-ao', 'audio-device', 'current-vo', 'current-gpu-context',
                          'hwdec-current', 'hwdec-interop', 'video-codec'}) do
         snap[key] = mp.get_property(key)
+    end
+    if witness and not observed.H then
+        local vo = snap['current-vo']
+        if snap['hwdec-current'] == 'v4l2m2m-copy' then
+            note('H')
+        elseif vo and vo ~= '' and vo ~= 'null' and vo ~= 'no' then
+            note('F')
+        end
     end
     for _, track in ipairs(mp.get_property_native('track-list', {})) do
         if track.selected and track.type == 'video' then snap.codec = track.codec end

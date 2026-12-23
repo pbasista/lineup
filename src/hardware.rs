@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use benchmark::H264_720P30;
+pub(crate) use benchmark::process::released as benchmark_released;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Codec {
@@ -285,7 +286,7 @@ fn snapshot() -> (Value, String, Option<std::path::PathBuf>) {
         key_inputs["drm_yu12"] = Value::Bool(true);
     }
     let key = benchmark::fingerprint(&key_inputs, player.as_deref());
-    let device = json!({
+    let mut device = json!({
         "model": model, "arch": std::env::consts::ARCH,
         "mpv_available": player.is_some(),
         "display": display.usable, "connector": display.connector, "mode": display.mode,
@@ -299,6 +300,9 @@ fn snapshot() -> (Value, String, Option<std::path::PathBuf>) {
         "recommended": if height > 0 { "video" } else { "audio" }, "max_height": height,
         "fps": fps, "reason": reason, "tested": false, "tests": [],
     });
+    if let Some(id) = linux::preferred_hdmi(&device) {
+        device["auto_audio_device"] = json!(id);
+    }
     (device, key, player)
 }
 

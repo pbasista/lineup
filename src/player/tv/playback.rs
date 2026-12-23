@@ -287,11 +287,11 @@ impl Tv {
         } = &mpv.output
             && let Some((size, _)) = mode.split_once('@')
             && let Some((w, h)) = size.split_once('x')
-            && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+            && let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>())
             && w > 0
             && h > 0
         {
-            let view = View::new(state, queue, (w, h));
+            let view = View::new(state, queue, (w, h).into());
             if will_play
                 && !view.presenting
                 && view.drawer.closed()
@@ -491,7 +491,7 @@ impl Tv {
                         Buttons::new(
                             view.tv,
                             media.play.status,
-                            ControlRow::Audio { compact: yu12 },
+                            ControlRow::Audio,
                             Mode::target(view.state, false),
                             true,
                             live,
@@ -971,7 +971,7 @@ impl Tv {
             Buttons::new(
                 view.tv,
                 media.play.status,
-                ControlRow::Video { compact: false },
+                ControlRow::Video,
                 Mode::target(view.state, true),
                 view.tv["interacting"] == true,
                 media.live,

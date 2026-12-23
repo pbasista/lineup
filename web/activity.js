@@ -1,12 +1,14 @@
-import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
+import { html, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
 import { locale, message, n, t } from './i18n.js';
 import { Icon, IconButton, clientIdLabel } from './ui.js';
 
 const timestamp = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'medium' });
 const number = new Intl.NumberFormat(locale);
+const ctrl = t('key|Ctrl');
+const redoShortcuts = t('{first} or {second}', { first: `${ctrl}/⌘+${t('key|Shift')}+Z`, second: `${ctrl}+Y` });
 const directions = [
-  { op: 'undo', verb: t('Undo'), label: t('Undo last change ({shortcut})', { shortcut: 'Ctrl/⌘+Z' }), ariaShortcut: 'Control+Z Meta+Z' },
-  { op: 'redo', verb: t('Redo'), label: t('Redo next change ({shortcut})', { shortcut: t('{first} or {second}', { first: 'Ctrl/⌘+Shift+Z', second: 'Ctrl+Y' }) }), ariaShortcut: 'Control+Shift+Z Meta+Shift+Z Control+Y' },
+  { op: 'undo', verb: t('Undo'), label: t('Undo last change ({shortcut})', { shortcut: `${ctrl}/⌘+Z` }), ariaShortcut: 'Control+Z Meta+Z' },
+  { op: 'redo', verb: t('Redo'), label: t('Redo next change ({shortcut})', { shortcut: redoShortcuts }), ariaShortcut: 'Control+Shift+Z Meta+Shift+Z Control+Y' },
 ];
 
 function timeline(entries, feedback, changes) {
@@ -100,7 +102,7 @@ export function ActivityLog({ open, entries, feedback, selfId, connection, statu
       setFocused(null);
     }
   }, [open]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     function escape(event) {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
