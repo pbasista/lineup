@@ -14,7 +14,7 @@ use super::{
     intent::Target,
     media::{Prefetch, Tier, unavailable},
     playback::Status,
-    playlists::{tv_playlist_action, tv_playlist_entry, tv_playlist_step},
+    playlists::{tv_playlist_action, tv_playlist_entry, tv_playlist_step, visible_index},
     power::hdmi_connector,
     queue::Order,
     tracks::Kind,
@@ -154,7 +154,7 @@ impl Focus {
     }
 
     fn next_in_row(self, mut row: impl Iterator<Item = Self>) -> Self {
-        let first = row.next().expect("transport includes Playlists");
+        let first = row.next().expect("control row is not empty");
         if self == first {
             row.next().unwrap_or(first)
         } else {
@@ -222,17 +222,52 @@ impl Focus {
         }
     }
 
-    fn photo_step(self, down: bool, music: bool, power: bool) -> Self {
-        match (self, down) {
-            (focus @ Self::TvPower(_), true) if power => focus,
-            (Self::TvPower(_), _) => Self::Language,
-            (Self::Language, true) if power => Self::TV_POWER,
-            (Self::Language | Self::PhotoMusic, true) => Self::Language,
-            (Self::Language, false) if music => Self::PhotoMusic,
-            (_, true) if music => Self::PhotoMusic,
-            (_, true) => Self::Language,
+    fn photo_step(self, right: bool, music: bool, power: bool) -> Self {
+        let focus = match self {
+            Self::PhotoMusic if music => Self::PhotoMusic,
+            Self::Language => Self::Language,
+            Self::TvPower(_) if power => Self::TV_POWER,
             _ => Self::default(),
+        };
+        // Follow the left-to-right layout of the slideshow drawer.
+        let row = [Self::default()]
+            .into_iter()
+            .chain(music.then_some(Self::PhotoMusic))
+            .chain([Self::Language])
+            .chain(power.then_some(Self::TV_POWER));
+        if right {
+            focus.next_in_row(row)
+        } else {
+            focus.next_in_row(row.rev())
         }
+    }
+
+    fn slideshow_action(
+        &mut self,
+        key: &str,
+        visible: bool,
+        music: bool,
+        power: bool,
+    ) -> Option<Value> {
+        let music_focused = *self == Self::PhotoMusic && music;
+        let action = match key {
+            "left" | "right" => {
+                *self = std::mem::take(self).photo_step(key == "right", music, power);
+                return None;
+            }
+            "ok" if !visible => return None,
+            "up" | "rewind" => "previous",
+            "down" | "forward" | "fast_forward" => "next",
+            "ok" if music_focused => return Some(json!({"op":"toggle"})),
+            "play" | "pause" | "toggle" if music_focused => return Some(json!({"op":key})),
+            "previous" | "previous_track" | "next" if music => return Some(playback_action(key)),
+            "ok" | "toggle" => "toggle",
+            "play" => "resume",
+            "previous_track" => "previous",
+            "pause" | "previous" | "next" | "stop" => key,
+            _ => return None,
+        };
+        Some(json!({"op":"photo","action":action}))
     }
 
     fn tv_language_action(&self, settings: &Value) -> Option<Value> {
@@ -491,7 +526,7 @@ impl Controller {
             return Ok(());
         }
         if let Some(action) = self.channel_action() {
-            let result = self.command(&action).await;
+            let result = self.command_with_play_wake(&action, false).await;
             self.options
                 .activity
                 .tv_action(&action, result.as_ref().ok());
@@ -507,41 +542,25 @@ impl Controller {
         now: Instant,
         power: bool,
     ) -> Option<Value> {
-        let music = self.current().is_some() || !self.lib.queue.is_empty();
-        let music_focused = self.focus == Focus::PhotoMusic && music;
         if self.focus == Focus::Pairing && matches!(key, "ok" | "menu" | "back") {
             self.focus = Focus::default();
             return None;
         }
-        let action = match key {
+        match key {
             "menu" => {
                 self.focus = Focus::Pairing;
                 self.overlay_until = now + Duration::from_secs(60);
-                return None;
+                None
             }
             "back" => {
                 self.focus = Focus::default();
                 self.overlay_until = now;
-                return None;
+                None
             }
-            "up" | "down" => {
-                self.focus =
-                    std::mem::take(&mut self.focus).photo_step(key == "down", music, power);
-                return None;
-            }
-            "ok" if !visible => return None,
-            "left" | "rewind" => "previous",
-            "right" | "forward" | "fast_forward" => "next",
-            "ok" if music_focused => return Some(json!({"op":"toggle"})),
-            "play" | "pause" | "toggle" if music_focused => return Some(json!({"op":key})),
-            "previous" | "previous_track" | "next" if music => return Some(playback_action(key)),
-            "ok" | "toggle" => "toggle",
-            "play" => "resume",
-            "previous_track" => "previous",
-            "pause" | "previous" | "next" | "stop" => key,
-            _ => return None,
-        };
-        Some(json!({"op":"photo","action":action}))
+            _ => self
+                .focus
+                .slideshow_action(key, visible, !self.lib.queue.is_empty(), power),
+        }
     }
 
     fn remote_controls(&self, live: bool, tracks: (bool, bool)) -> (bool, (bool, bool)) {
@@ -671,11 +690,14 @@ impl Controller {
                     return None;
                 }
                 "right" => return None,
-                "ok" if *key == self.lib.active_playlist && !self.lib.queue.is_empty() => {
-                    self.focus = Focus::Queue(self.lib.index().unwrap_or(0));
-                    return None;
-                }
                 "ok" => {
+                    let key = &self.lib.playlists[visible_index(&self.lib, key)].key;
+                    if *key == self.lib.active_playlist {
+                        if !self.lib.queue.is_empty() {
+                            self.focus = Focus::Queue(self.lib.index().unwrap_or(0));
+                        }
+                        return None;
+                    }
                     let action = tv_playlist_action(&self.lib, key)?;
                     self.focus = Focus::default();
                     return Some(action);
@@ -1237,7 +1259,7 @@ mod tests {
     }
 
     #[test]
-    fn slideshow_focus_always_reaches_language_before_optional_power() {
+    fn slideshow_horizontal_arrows_move_and_wrap_from_the_default_control() {
         for (music, power, controls) in [
             (false, false, &["toggle", "language"][..]),
             (false, true, &["toggle", "language", "power"][..]),
@@ -1245,18 +1267,59 @@ mod tests {
             (true, true, &["toggle", "music", "language", "power"][..]),
         ] {
             let mut focus = Focus::default();
-            for target in controls.iter().chain(controls.last()).skip(1) {
-                focus = focus.photo_step(true, music, power);
+            for (step, target) in controls.iter().skip(1).chain(controls.first()).enumerate() {
+                assert_eq!(
+                    focus.slideshow_action("right", step > 0, music, power),
+                    None
+                );
                 assert_eq!(focus.view().2, *target);
             }
-            for target in controls.iter().rev().chain(controls.first()).skip(1) {
-                focus = focus.photo_step(false, music, power);
+            for (step, target) in controls.iter().rev().enumerate() {
+                assert_eq!(focus.slideshow_action("left", step > 0, music, power), None);
                 assert_eq!(focus.view().2, *target);
             }
         }
         assert_eq!(
-            Focus::TV_POWER.photo_step(true, false, false),
+            Focus::TvPower(Some(Instant::now())).photo_step(false, true, true),
             Focus::Language
+        );
+        assert_eq!(
+            Focus::TV_POWER.photo_step(false, false, false),
+            Focus::Language
+        );
+    }
+
+    #[test]
+    fn slideshow_vertical_arrows_browse_slides_without_changing_focus() {
+        let mut focus = Focus::PhotoMusic;
+        for (key, action) in [
+            ("up", "previous"),
+            ("down", "next"),
+            ("rewind", "previous"),
+            ("forward", "next"),
+            ("fast_forward", "next"),
+            ("stop", "stop"),
+        ] {
+            assert_eq!(
+                focus.slideshow_action(key, true, true, true),
+                Some(json!({"op":"photo","action":action}))
+            );
+            assert_eq!(focus, Focus::PhotoMusic);
+        }
+        assert_eq!(
+            focus.slideshow_action("ok", true, true, true),
+            Some(json!({"op":"toggle"}))
+        );
+        assert_eq!(
+            focus.slideshow_action("previous_track", true, true, true),
+            Some(json!({"op":"previous","skip_restart":true}))
+        );
+
+        let mut focus = Focus::default();
+        assert_eq!(focus.slideshow_action("ok", false, false, false), None);
+        assert_eq!(
+            focus.slideshow_action("ok", true, false, false),
+            Some(json!({"op":"photo","action":"toggle"}))
         );
     }
 

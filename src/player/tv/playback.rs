@@ -12,7 +12,7 @@ use super::{
     Video, VideoHeader, VideoHud, VideoTransport, View, WIDTH, active_playlist,
     audio_display_position, audio_facts, audio_info_strip, fit,
     hud::{Gallery, ImageChanges, QueueCard, Welcome},
-    library, live_warning, pairing, playback_status, playlist_name, queue_focus, reduced, send_ass,
+    library, live_warning, pairing, playback_status, queue_focus, reduced, send_ass,
     source_channel, stream_badges, text, transport_band, video_title_band,
 };
 
@@ -759,7 +759,7 @@ impl Tv {
         let layout = AudioBody {
             canvas: view.canvas,
             theme: view.theme,
-            playlist: (!view.drawer.playlists()).then(|| playlist_name(view.tv, view.lang)),
+            playlist: (!view.drawer.playlists()).then(|| text(view.tv, "playlist_name")),
             heading: AudioHeading {
                 title: item["title"]
                     .as_str()
@@ -836,7 +836,7 @@ impl Tv {
                 .drawer
                 .closed()
                 .then(|| QueueCard::new(view, self.current_index)),
-            playlist: (!view.drawer.playlists()).then(|| playlist_name(view.tv, view.lang)),
+            playlist: (!view.drawer.playlists()).then(|| text(view.tv, "playlist_name")),
             remote_hint: view.drawer.closed().then(|| {
                 let empty = view.queue.is_empty();
                 let y = if empty { 204 } else { 532 };
@@ -1014,7 +1014,7 @@ impl Tv {
                 !view.queue.is_empty() && focus.is_none() && !picker,
                 media.live,
                 live_warning(view.state, media.live, view.lang),
-                playlist_name(view.tv, view.lang),
+                text(view.tv, "playlist_name"),
                 view.lang,
             ),
             queue: (focus.is_some() && view.drawer.closed())

@@ -222,7 +222,6 @@ impl Slot {
 pub(super) struct Import {
     key: String,
     url: String,
-    target: String,
     slot: Slot,
     prefix: Vec<String>,
     first_playable: Option<String>,
@@ -244,20 +243,45 @@ impl Import {
 
     pub(super) fn will_autoplay(&self, active_playlist: &str) -> bool {
         self.error.is_none()
-            && (self.autoplay == Autoplay::Switch
-                || (self.autoplay == Autoplay::Active && self.playlist == active_playlist))
+            && match self.autoplay {
+                Autoplay::Off => false,
+                Autoplay::Switch => true,
+                Autoplay::Active | Autoplay::ActivePlay => self.playlist == active_playlist,
+            }
     }
 
-    pub fn snapshot(&self, active: &str) -> Value {
-        let target = if !self.playlist.is_empty() {
-            &self.playlist
-        } else if active.is_empty() && queue_target(&self.target) {
-            &self.target
-        } else {
-            "standalone"
-        };
-        json!({"key":self.key, "url":self.url, "target":target, "count":self.prefix.len(), "error":self.error,
+    pub(super) fn history_weight(&self) -> usize {
+        1 + self.prefix.len()
+    }
+
+    pub fn snapshot(&self) -> Value {
+        json!({"key":self.key, "url":self.url, "target":self.playlist, "count":self.prefix.len(), "error":self.error,
             "status": if self.error.is_some() {"error"} else if self.task.is_some() {"importing"} else {"waiting"}})
+    }
+
+    pub(super) fn park(
+        imports: &mut Vec<Self>,
+        keys: &HashSet<&str>,
+        playlists: &HashSet<&str>,
+    ) -> Vec<(usize, Self)> {
+        let mut parked = Vec::new();
+        for index in (0..imports.len()).rev() {
+            let job = &imports[index];
+            if keys.contains(job.key.as_str()) || playlists.contains(job.playlist.as_str()) {
+                let mut job = imports.remove(index);
+                job.task = None;
+                job.autoplay = Autoplay::Off;
+                parked.push((index, job));
+            }
+        }
+        parked.reverse();
+        parked
+    }
+
+    pub(super) fn restore(imports: &mut Vec<Self>, parked: Vec<(usize, Self)>) {
+        for (index, job) in parked {
+            imports.insert(index.min(imports.len()), job);
+        }
     }
 }
 
@@ -277,25 +301,32 @@ fn create_import_list(lib: &mut Library, command: &Value) -> Result<(String, Opt
     if !name.is_empty() {
         return Ok((lib.add_list(name, vec![])?, None));
     }
-    let title = source::clean_playlist_title(text(command, "preview_title"));
-    let key = lib.add_list(title.as_deref().unwrap_or("YouTube playlist"), vec![])?;
-    let auto_name = lib.list(&key)?.name.clone();
-    Ok((key, Some(auto_name)))
-}
-
-pub(super) fn list_selector(playlist: &str) -> &str {
-    if playlist.is_empty() {
-        "standalone"
+    let title = source::clean_playlist_title(text(command, "_playlist_title"));
+    let owner = source::clean_playlist_title(text(command, "_playlist_owner"));
+    let complete = title.is_some() && owner.is_some();
+    let name = title.map(|title| source::playlist_import_name(title, owner));
+    let key = lib.add_list(name.as_deref().unwrap_or("YouTube playlist"), vec![])?;
+    let auto_name = if complete {
+        None
     } else {
-        playlist
-    }
+        Some(lib.list(&key)?.name.clone())
+    };
+    Ok((key, auto_name))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Autoplay {
     Off,
     Active,
+    // Legacy "Play now" targets the current playlist, not a saved list.
+    ActivePlay,
     Switch,
+}
+
+impl Autoplay {
+    fn intentional(self) -> bool {
+        matches!(self, Self::ActivePlay | Self::Switch)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +369,7 @@ impl<'a> AddIntent<'a> {
         };
         let autoplay = match command["play"].as_bool() {
             Some(true) => Autoplay::Switch,
+            None if target == "now" => Autoplay::ActivePlay,
             None if legacy_autoplay => Autoplay::Active,
             _ => Autoplay::Off,
         };
@@ -496,7 +528,6 @@ impl KodiAdds {
                     pending.push(Import {
                         key: key.clone(),
                         url,
-                        target: "queue".into(),
                         slot: Slot::at(&lib.queue, at),
                         prefix: Vec::new(),
                         first_playable: None,
@@ -567,10 +598,11 @@ impl Controller {
 
     pub(super) async fn add(&mut self, command: &Value) -> Result<Value> {
         let create = command["op"] == "playlist_import";
-        let target = command["target"].as_str().unwrap_or("queue");
-        ensure!(!target.is_empty(), "Choose a destination");
-        let legacy_autoplay =
-            target == "now" || (matches!(target, "next" | "queue") && self.lib.index().is_none());
+        let target = command["target"]
+            .as_str()
+            .filter(|target| !target.is_empty())
+            .unwrap_or("queue");
+        let legacy_autoplay = matches!(target, "next" | "queue") && self.lib.index().is_none();
         let intent = AddIntent::new(command, target, legacy_autoplay);
         let playlist = create || command["playlist"] == true;
         if !playlist && let Some(url) = crate::live::parse(text(command, "url"))? {
@@ -605,7 +637,7 @@ impl Controller {
                     }
                     self.import_notice = notice("Resuming playlist import".into());
                 }
-                if autoplay == Autoplay::Switch {
+                if autoplay.intentional() {
                     let selector = target_list(target);
                     let first = existing
                         .first_playable
@@ -620,11 +652,11 @@ impl Controller {
                         .cloned();
                     self.disarm_import_autoplay();
                     if let Some(first) = first {
-                        let result = self.play_added(selector, first, false).await;
+                        let result = self.play_added(selector, first, false, true).await;
                         self.structural();
                         result?;
                     } else {
-                        self.imports[index].autoplay = Autoplay::Switch;
+                        self.imports[index].autoplay = autoplay;
                     }
                 }
                 return Ok(json!({"key":key, "list":true}));
@@ -646,14 +678,13 @@ impl Controller {
             let selector = target_list(target);
             let (index, front) = intent.position.resolve(&self.lib, selector)?;
             let slot = Slot::at(self.lib.items_view(selector)?, index);
-            if autoplay == Autoplay::Switch || (target == "now" && autoplay == Autoplay::Active) {
+            if autoplay.intentional() {
                 self.disarm_import_autoplay();
             }
             let key = library::key();
             self.imports.push(Import {
                 key: key.clone(),
                 url: url.into(),
-                target: target.into(),
                 slot,
                 prefix: Vec::new(),
                 first_playable: None,
@@ -687,15 +718,16 @@ impl Controller {
                 && self.options.photos.permits(&scope, album),
             "This Immich video is no longer available"
         );
-        let target = if let Some(playlist) = command["playlist"].as_str() {
-            self.lib.list(playlist)?;
-            playlist
-        } else if command["enqueue"] == true {
-            "queue"
-        } else {
-            "now"
-        };
-        let intent = AddIntent::new(command, target, target == "now");
+        let target =
+            if let Some(playlist) = command["playlist"].as_str().filter(|key| !key.is_empty()) {
+                self.lib.items_view(playlist)?;
+                playlist
+            } else if command["enqueue"] == true {
+                "queue"
+            } else {
+                "now"
+            };
+        let intent = AddIntent::new(command, target, false);
         self.insert_entry(library::immich_item(asset, &scope), &intent)
             .await
     }
@@ -754,7 +786,14 @@ impl Controller {
             item,
         )?;
         if intent.autoplay != Autoplay::Off {
-            let result = self.play_added(selector, key.clone(), direct_video).await;
+            let result = self
+                .play_added(
+                    selector,
+                    key.clone(),
+                    direct_video,
+                    intent.autoplay.intentional(),
+                )
+                .await;
             self.structural();
             result?;
         } else {
@@ -766,7 +805,13 @@ impl Controller {
         Ok(json!({"key":key}))
     }
 
-    async fn play_added(&mut self, selector: &str, key: String, direct_video: bool) -> Result<()> {
+    async fn play_added(
+        &mut self,
+        selector: &str,
+        key: String,
+        direct_video: bool,
+        wake_tv: bool,
+    ) -> Result<()> {
         if self.lib.playlist_key(selector) != self.lib.active_playlist {
             if self.soundtrack.has_playlist() {
                 self.stop_slides().await?;
@@ -784,6 +829,9 @@ impl Controller {
         }
         if direct_video {
             self.direct_video = Some(key.clone());
+        }
+        if wake_tv {
+            self.wake_tv_for_play();
         }
         self.select(key, None, false).await
     }
@@ -895,11 +943,11 @@ impl Controller {
         let queue = job.playlist == self.lib.active_playlist;
         if let Some(Value::String(title)) = item
             .as_object_mut()
-            .and_then(|item| item.remove("playlist_title"))
+            .and_then(|item| item.remove("_playlist_name"))
             && let Some(placeholder) = job.auto_name.take()
         {
             self.lib
-                .apply_import_title(&job.target, &placeholder, &title)?;
+                .apply_import_title(&job.playlist, &placeholder, &title)?;
         }
         let play_next = job.play_next;
         let playable = !media::unavailable(&item);
@@ -907,25 +955,26 @@ impl Controller {
             job.first_playable = Some(entry_key.clone());
         }
         let start = playable && job.will_autoplay(&self.lib.active_playlist);
+        let wake_tv = job.autoplay.intentional();
         if start {
             job.autoplay = Autoplay::Off;
         }
         job.prefix.push(id);
         let playlist = job.playlist.clone();
-        let selector = list_selector(&playlist);
-        let position = (job.slot.index(self.lib.items_view(selector)?), job.front);
+        let position = (job.slot.index(self.lib.items_view(&playlist)?), job.front);
         let boundary = (job.slot.after.clone(), job.slot.before.clone());
         place_item(
             &mut self.lib,
             &mut self.imports,
-            selector,
+            &playlist,
             position,
             Some(index),
             item,
         )?;
         let before = start.then(|| self.history_import_playback(&playlist));
         let selection = if start {
-            self.play_added(selector, entry_key.clone(), false).await
+            self.play_added(&playlist, entry_key.clone(), false, wake_tv)
+                .await
         } else {
             Ok(())
         };
@@ -977,14 +1026,29 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) fn cancel_history_imports(
-        &mut self,
-        keys: &HashSet<&str>,
-        playlists: &HashSet<&str>,
-    ) {
-        self.imports.retain(|job| {
-            !keys.contains(job.key.as_str()) && !playlists.contains(job.playlist.as_str())
-        });
+    pub(super) async fn prepare_playlist_detach(&mut self) -> Result<()> {
+        if self.soundtrack.has_playlist() {
+            self.stop_slides().await?;
+        }
+        self.remember_position();
+        self.unload().await
+    }
+
+    pub(super) fn finish_playlist_detach(&mut self) {
+        self.reset_session();
+        self.message.clear();
+        self.direct_video = None;
+        self.paused = true;
+        let position = self
+            .current()
+            .and_then(|item| item["resume"].as_f64())
+            .unwrap_or_else(|| self.start_offset());
+        let status = if self.current().is_some() {
+            Status::Paused
+        } else {
+            Status::Idle
+        };
+        self.passive(Phase::Selected, status, position);
     }
 
     pub(super) async fn clear_queue(&mut self, selector: &str) -> Result<()> {
@@ -1081,42 +1145,15 @@ impl Controller {
                 json!({})
             }
             "playlist_delete" => {
-                let index = self
-                    .lib
-                    .playlists
-                    .iter()
-                    .position(|p| p.key == key)
-                    .context("Playlist not found")?;
-                if self.lib.active_playlist == key {
-                    if self.soundtrack.has_playlist() {
-                        self.stop_slides().await?;
-                    }
-                    self.unload().await?;
-                    self.lib.switch_playlist("")?;
-                    self.reset_session();
-                    self.paused = true;
-                    let position = self
-                        .current()
-                        .and_then(|i| i["resume"].as_f64())
-                        .unwrap_or_else(|| self.start_offset());
-                    self.passive(
-                        Phase::Selected,
-                        if self.current().is_some() {
-                            Status::Paused
-                        } else {
-                            Status::Idle
-                        },
-                        position,
-                    );
+                let active = self.lib.active_playlist == key;
+                if active {
+                    self.prepare_playlist_detach().await?;
                 }
-                self.lib.playlists.remove(index);
-                self.lib.playback.remove(key);
-                self.imports.retain(|job| job.playlist != key);
+                self.lib.remove_playlist(key)?;
+                if active {
+                    self.finish_playlist_detach();
+                }
                 json!({})
-            }
-            "playlist_create" if command["save_queue"] == true => {
-                let items = portable_copies(&self.lib.queue);
-                json!({"key":self.lib.add_list(text(command,"name"), items)?})
             }
             "playlist_duplicate" => {
                 let list = self.lib.list(key)?;
@@ -1148,6 +1185,17 @@ impl Controller {
                     self.reserve_before_append("", from)?;
                 }
                 json!({})
+            }
+            "playlist_rename" => {
+                let result = self.lib.edit(command)?;
+                if let Some(job) = self
+                    .imports
+                    .iter_mut()
+                    .find(|job| job.playlist == key && job.auto_name.is_some())
+                {
+                    job.auto_name = None;
+                }
+                result
             }
             _ => self.lib.edit(command)?,
         };
@@ -1438,6 +1486,7 @@ mod tests {
         let second = "https://www.youtube.com/watch?v=bcdefghijkl";
         let list = "https://www.youtube.com/playlist?list=PLabcdefghij";
         let mut lib = Library::default();
+        let original_list = lib.active_playlist.clone();
         let saved = lib
             .add_list(
                 "Saved",
@@ -1459,9 +1508,9 @@ mod tests {
             Ok(plan.commit(lib, &mut jobs))
         };
         let original = lib.queue.as_slice().to_vec();
-        lib.standalone = vec![Value::Null; LIMIT - 3].into();
+        *lib.items(&original_list).unwrap() = vec![Value::Null; LIMIT - 3].into();
         assert!(insert(&mut lib, second, "right").is_err());
-        lib.standalone.clear();
+        lib.items(&original_list).unwrap().clear();
         assert!(insert(&mut lib, list, "right").is_err());
         assert!(insert(&mut lib, "http://192.168.0.5/live", "right").is_err());
         assert!(insert(&mut lib, second, "missing").is_err());
@@ -1522,36 +1571,67 @@ mod tests {
     }
 
     #[test]
-    fn preview_titles_name_empty_imports_without_preventing_extractor_renames() {
+    fn preview_owner_and_title_name_empty_imports_with_bounded_unique_names() {
         let mut lib = Library::default();
-        let name = "🎵".repeat(120);
-        lib.add_list(&name, vec![]).unwrap();
+        let owner = "日".repeat(120);
+        let title = "🎵".repeat(120);
+        let prefix = format!("{} - ", "日".repeat(59));
+        lib.add_list(&format!("{prefix}{}", "🎵".repeat(58)), vec![])
+            .unwrap();
         let (key, auto_name) = create_import_list(
             &mut lib,
-            &json!({"preview_title":format!(" {name} extra ")}),
+            &json!({"_playlist_owner":owner,"_playlist_title":title}),
         )
         .unwrap();
         let list = lib.list(&key).unwrap();
-        assert_eq!(list.name, format!("{} (2)", "🎵".repeat(116)));
+        assert_eq!(list.name, format!("{prefix}{} (2)", "🎵".repeat(54)));
         assert!(list.items.is_empty());
+        assert!(auto_name.is_none());
 
-        lib.apply_import_title(&key, &auto_name.unwrap(), "Extracted songs")
+        let owner = "日".repeat(120);
+        let command = json!({"_playlist_owner":owner,"_playlist_title":"音"});
+        create_import_list(&mut lib, &command).unwrap();
+        let (duplicate, _) = create_import_list(&mut lib, &command).unwrap();
+        assert_eq!(
+            lib.list(&duplicate).unwrap().name,
+            format!("{} - 音 (2)", "日".repeat(110))
+        );
+    }
+
+    #[test]
+    fn preview_names_do_not_repeat_the_owner_and_partial_names_can_be_upgraded() {
+        let mut lib = Library::default();
+        let (key, _) = create_import_list(
+            &mut lib,
+            &json!({"_playlist_owner":"Artist","_playlist_title":"Artist - Albums"}),
+        )
+        .unwrap();
+        assert_eq!(lib.list(&key).unwrap().name, "Artist - Albums");
+
+        let (key, auto_name) =
+            create_import_list(&mut lib, &json!({"_playlist_title":"Songs"})).unwrap();
+        assert_eq!(lib.list(&key).unwrap().name, "Songs");
+        lib.apply_import_title(&key, &auto_name.unwrap(), "Artist - Songs")
             .unwrap();
-        assert_eq!(lib.list(&key).unwrap().name, "Extracted songs");
+        assert_eq!(lib.list(&key).unwrap().name, "Artist - Songs");
     }
 
     #[test]
     fn delayed_youtube_titles_are_unique_and_never_replace_a_user_rename() {
         let mut lib = Library::default();
-        lib.add_list("Songs", vec![]).unwrap();
+        lib.add_list("Artist - Songs", vec![]).unwrap();
         let (key, auto_name) = create_import_list(&mut lib, &json!({})).unwrap();
         let auto_name = auto_name.unwrap();
         assert_eq!(lib.list(&key).unwrap().name, "YouTube playlist");
-        lib.apply_import_title(&key, &auto_name, "Songs").unwrap();
-        assert_eq!(lib.list(&key).unwrap().name, "Songs (2)");
+        lib.apply_import_title(&key, &auto_name, "Artist - Songs")
+            .unwrap();
+        assert_eq!(lib.list(&key).unwrap().name, "Artist - Songs (2)");
 
-        let (key, auto_name) =
-            create_import_list(&mut lib, &json!({"preview_title":"\t"})).unwrap();
+        let (key, auto_name) = create_import_list(
+            &mut lib,
+            &json!({"_playlist_title":"\t","_playlist_owner":"Artist"}),
+        )
+        .unwrap();
         assert_eq!(lib.list(&key).unwrap().name, "YouTube playlist");
         lib.list(&key).unwrap().name = "My songs".into();
         lib.apply_import_title(&key, &auto_name.unwrap(), "Later")
@@ -1560,7 +1640,7 @@ mod tests {
 
         let (key, auto_name) = create_import_list(
             &mut lib,
-            &json!({"name":"My label", "preview_title":"Songs"}),
+            &json!({"name":"My label", "_playlist_title":"Songs", "_playlist_owner":"Artist"}),
         )
         .unwrap();
         assert_eq!(lib.list(&key).unwrap().name, "My label");
@@ -1598,19 +1678,15 @@ mod tests {
         let existing = json!({"key":"current","id":"abcdefghijk"});
         let mut lib = Library {
             queue: vec![existing.clone()].into(),
-            playlists: vec![Playlist {
-                key: "saved".into(),
-                name: "Saved".into(),
-                items: original.clone().into(),
-            }],
             current: Some("current".into()),
             ..Library::default()
         };
+        let saved = lib.add_list("Saved", original.clone()).unwrap();
         let request = json!({"keys":["last","first"]});
-        copy_entries(&mut lib, "saved", "", &requested_keys(&request).unwrap()).unwrap();
+        copy_entries(&mut lib, &saved, "", &requested_keys(&request).unwrap()).unwrap();
 
         assert_eq!(lib.current.as_deref(), Some("current"));
-        assert_eq!(lib.playlists[0].items.as_slice(), original);
+        assert_eq!(lib.items_view(&saved).unwrap(), original);
         let mut first = original[0].clone();
         first["key"] = lib.queue[1]["key"].clone();
         first["status"] = json!("queued");
@@ -1681,17 +1757,23 @@ mod tests {
             json!({"key":"c"}),
         ];
         let mut lib = Library {
-            queue: vec![Value::Null; LIMIT - original.len()].into(),
+            queue: original.clone().into(),
+            active_playlist: "from".into(),
             playlists: vec![
                 Playlist {
                     key: "from".into(),
                     name: "From".into(),
-                    items: original.clone().into(),
+                    items: Default::default(),
                 },
                 Playlist {
                     key: "to".into(),
                     name: "To".into(),
                     items: Default::default(),
+                },
+                Playlist {
+                    key: "full".into(),
+                    name: "Full".into(),
+                    items: vec![Value::Null; LIMIT - original.len()].into(),
                 },
             ],
             ..Library::default()
@@ -1708,12 +1790,12 @@ mod tests {
             .is_err()
         );
         assert!(transfer_entries(&mut lib, "from", "missing", &keys, None).is_err());
-        assert_eq!(lib.playlists[0].items.as_slice(), original);
+        assert_eq!(lib.queue.as_slice(), original);
         assert_eq!(
             transfer_entries(&mut lib, "from", "to", &keys, Some(2)).unwrap(),
             1
         );
-        assert_eq!(lib.playlists[0].items.as_slice(), [original[1].clone()]);
+        assert_eq!(lib.queue.as_slice(), [original[1].clone()]);
         assert_eq!(
             lib.playlists[1].items.as_slice(),
             [original[0].clone(), original[2].clone()]
@@ -1725,22 +1807,18 @@ mod tests {
         let original = vec![json!({"key":"video"}), json!({"key":"local","local":true})];
         let mut lib = Library {
             queue: original.clone().into(),
-            playlists: vec![Playlist {
-                key: "saved".into(),
-                name: "Saved".into(),
-                items: Default::default(),
-            }],
             ..Library::default()
         };
+        let saved = lib.add_list("Saved", vec![]).unwrap();
         for (request, destination, message) in [
             (
                 json!({"keys":["video","missing"]}),
-                "saved",
+                saved.as_str(),
                 "Entry missing",
             ),
             (
                 json!({"keys":["video","local"]}),
-                "saved",
+                saved.as_str(),
                 "Local entries cannot be copied",
             ),
             (json!({"keys":["video"]}), "missing", "Playlist not found"),
@@ -1752,7 +1830,7 @@ mod tests {
                     .to_string(),
                 message
             );
-            assert!(lib.playlists[0].items.is_empty());
+            assert!(lib.items_view(&saved).unwrap().is_empty());
             assert_eq!(lib.queue.as_slice(), original);
         }
 
@@ -1762,15 +1840,15 @@ mod tests {
         let request = json!({"keys":["video","second"]});
         let keys = requested_keys(&request).unwrap();
         assert_eq!(
-            copy_entries(&mut lib, "", "saved", &keys)
+            copy_entries(&mut lib, "", &saved, &keys)
                 .unwrap_err()
                 .to_string(),
             "Library is full"
         );
         assert_eq!(lib.queue.len(), LIMIT - 1);
-        assert!(lib.playlists[0].items.is_empty());
+        assert!(lib.items_view(&saved).unwrap().is_empty());
         let request = json!({"keys":["video"]});
-        copy_entries(&mut lib, "", "saved", &requested_keys(&request).unwrap()).unwrap();
+        copy_entries(&mut lib, "", &saved, &requested_keys(&request).unwrap()).unwrap();
         assert_eq!(lib.size(), LIMIT);
     }
 
@@ -1782,13 +1860,9 @@ mod tests {
         let mut lib = Library {
             queue: vec![json!({"key":"a"})].into(),
             current: Some("a".into()),
-            playlists: vec![Playlist {
-                key: "saved".into(),
-                name: "Saved".into(),
-                items: original.clone().into(),
-            }],
             ..Library::default()
         };
+        let saved = lib.add_list("Saved", original.clone()).unwrap();
         let duplicated = json!({"keys":["a","a"]});
         assert_eq!(
             requested_keys(&duplicated).unwrap_err().to_string(),
@@ -1797,19 +1871,19 @@ mod tests {
         let missing = json!({"keys":["a","missing"]});
         let keys = requested_keys(&missing).unwrap();
         assert_eq!(
-            remove_entries(&mut lib, "saved", &keys)
+            remove_entries(&mut lib, &saved, &keys)
                 .unwrap_err()
                 .to_string(),
             "Entry missing"
         );
-        assert_eq!(lib.playlists[0].items.as_slice(), original);
+        assert_eq!(lib.items_view(&saved).unwrap(), original);
 
         let selected = json!({"keys":["e","b","a"]});
         let keys = requested_keys(&selected).unwrap();
-        let removed = remove_entries(&mut lib, "saved", &keys).unwrap();
+        let removed = remove_entries(&mut lib, &saved, &keys).unwrap();
         assert_eq!(lib.current.as_deref(), Some("a"));
         assert_eq!(lib.queue.as_slice(), &original[..1]);
-        assert_eq!(lib.playlists[0].items.as_slice(), &original[2..4]);
+        assert_eq!(lib.items_view(&saved).unwrap(), &original[2..4]);
         assert_eq!(removed.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 1, 4]);
     }
 
@@ -1818,7 +1892,6 @@ mod tests {
         Import {
             key: String::new(),
             url: String::new(),
-            target: selector.into(),
             slot: Slot::at(lib.items_view(selector).unwrap(), at),
             prefix: Vec::new(),
             first_playable: None,
@@ -1835,13 +1908,12 @@ mod tests {
 
     fn import_clip(lib: &mut Library, jobs: &mut [Import], index: usize, key: &str) {
         let playlist = jobs[index].playlist.clone();
-        let selector = list_selector(&playlist);
-        let at = jobs[index].slot.index(lib.items_view(selector).unwrap());
+        let at = jobs[index].slot.index(lib.items_view(&playlist).unwrap());
         let front = jobs[index].front;
         place_item(
             lib,
             jobs,
-            selector,
+            &playlist,
             (at, front),
             Some(index),
             json!({"key":key}),
@@ -1860,7 +1932,6 @@ mod tests {
             active_playlist: "playing".into(),
             current: Some("a".into()),
             queue: clips(&["a", "b"]).into(),
-            standalone: clips(&["c", "d", "e"]).into(),
             playlists: vec![Playlist {
                 key: "playing".into(),
                 name: "Playing".into(),
@@ -1868,8 +1939,9 @@ mod tests {
             }],
             ..Library::default()
         };
+        let other = lib.add_list("Other", clips(&["c", "d", "e"])).unwrap();
         let saved = lib.add_list("Saved", clips(&["f", "g"])).unwrap();
-        lib.playback.entry(String::new()).or_default().current = Some("d".into());
+        lib.playback.entry(other.clone()).or_default().current = Some("d".into());
         lib.playback.entry(saved.clone()).or_default().current = Some("missing".into());
 
         let position = |lib: &Library, target| {
@@ -1878,11 +1950,11 @@ mod tests {
             intent.position.resolve(lib, target).unwrap().0
         };
         assert_eq!(position(&lib, "playing"), 1);
-        assert_eq!(position(&lib, "standalone"), 2);
+        assert_eq!(position(&lib, &other), 2);
         assert_eq!(position(&lib, &saved), 2);
 
-        lib.switch_playlist("").unwrap();
-        assert_eq!(position(&lib, "standalone"), 2);
+        lib.switch_playlist(&other).unwrap();
+        assert_eq!(position(&lib, &other), 2);
         let explicit = AddIntent::new(&json!({"play":true}), &saved, false);
         assert!(explicit.autoplay == Autoplay::Switch);
         assert_eq!(explicit.position.resolve(&lib, &saved).unwrap().0, 2);
@@ -1893,17 +1965,75 @@ mod tests {
     }
 
     #[test]
+    fn add_intent_distinguishes_play_now_from_legacy_empty_queue_autoplay() {
+        for (command, target, legacy, explicit) in [
+            (json!({}), "queue", true, false),
+            (json!({}), "next", true, false),
+            (json!({}), "now", false, true),
+            (json!({"play":false}), "now", true, false),
+            (json!({"play":true,"position":"end"}), "saved", false, true),
+        ] {
+            let intent = AddIntent::new(&command, target, legacy);
+            assert_eq!(
+                intent.autoplay.intentional(),
+                explicit,
+                "{target}: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn parked_imports_restore_their_original_keys_and_insertion_boundaries() {
+        let mut lib = Library::default();
+        let original = lib.active_playlist.clone();
+        lib.queue
+            .extend([json!({"key":"already-imported"}), json!({"key":"later"})]);
+        lib.current = Some("already-imported".into());
+        let other = lib
+            .add_list("Other", vec![json!({"key":"other-clip"})])
+            .unwrap();
+        let mut first = reserve_import(&lib, "", InsertPosition::Next);
+        first.prefix.push("abcdefghijk".into());
+        first.attempt = 2;
+        first.error = Some("interrupted".into());
+        let mut jobs = vec![first, reserve_import(&lib, &other, InsertPosition::End)];
+
+        let parked = Import::park(
+            &mut jobs,
+            &HashSet::new(),
+            &HashSet::from([original.as_str()]),
+        );
+        lib.switch_playlist(&other).unwrap();
+        assert_eq!(jobs[0].snapshot()["target"], other);
+        Import::restore(&mut jobs, parked);
+        assert_eq!(jobs[0].snapshot()["target"], original);
+        assert_eq!(jobs[0].snapshot()["count"], 1);
+        assert_eq!(jobs[0].snapshot()["status"], "error");
+        assert_eq!(jobs[0].attempt, 2);
+        import_clip(&mut lib, &mut jobs, 0, "resumed");
+        assert_eq!(lib.queue[0]["key"], "other-clip");
+        assert_eq!(
+            lib.items_view(&original)
+                .unwrap()
+                .iter()
+                .map(|item| text(item, "key"))
+                .collect::<Vec<_>>(),
+            ["already-imported", "resumed", "later"]
+        );
+    }
+
+    #[test]
     fn incremental_end_imports_keep_reserved_order_and_precede_later_appends() {
         let mut lib = Library::default();
         lib.queue.push(json!({"key":"initial"}));
         let mut jobs = [
-            reserve_import(&lib, "standalone", InsertPosition::End),
-            reserve_import(&lib, "standalone", InsertPosition::End),
+            reserve_import(&lib, "", InsertPosition::End),
+            reserve_import(&lib, "", InsertPosition::End),
         ];
         place_item(
             &mut lib,
             &mut jobs,
-            "standalone",
+            "",
             (1, false),
             None,
             json!({"key":"later"}),
@@ -1928,13 +2058,13 @@ mod tests {
             ..Library::default()
         };
         let mut jobs = [
-            reserve_import(&lib, "standalone", InsertPosition::Next),
-            reserve_import(&lib, "standalone", InsertPosition::Next),
+            reserve_import(&lib, "", InsertPosition::Next),
+            reserve_import(&lib, "", InsertPosition::Next),
         ];
         place_item(
             &mut lib,
             &mut jobs,
-            "standalone",
+            "",
             (1, true),
             None,
             json!({"key":"clip"}),

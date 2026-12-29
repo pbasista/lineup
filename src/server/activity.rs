@@ -166,8 +166,7 @@ impl Action {
         snapshot: &crate::snapshot::Snapshot,
     ) -> Self {
         use crate::controller::{KodiEdit, KodiPosition};
-        let list =
-            |key: &str| destination(snapshot, if key.is_empty() { "standalone" } else { key });
+        let list = |key: &str| playlist_label(snapshot, key);
         Self::plain(match &request.edit {
             KodiEdit::Add {
                 position: KodiPosition::Append,
@@ -203,13 +202,8 @@ impl Action {
         let key = text(command, "key");
         let playlist = text(command, "playlist");
         let count = || command["keys"].as_array().map_or(0, Vec::len) as u64;
-        let target = || destination(snapshot, text(command, "target"));
-        // An explicit empty key in playback commands always means Queue.
-        // Item edits without a playlist apply to whichever list is active.
-        let list = || match command["playlist"].as_str() {
-            Some("") => destination(snapshot, "standalone"),
-            _ => destination(snapshot, playlist),
-        };
+        let target = text(command, "target");
+        let list = || destination(snapshot, playlist);
         let saved = || playlist_label(snapshot, key);
         let action = match text(command, "op") {
             "prime" | "preview" | "preload" | "ratings" => return None,
@@ -220,7 +214,16 @@ impl Action {
             }),
             "photo" => Self::plain(match text(command, "action") {
                 "stop" => "Stop presentation",
+                "stop_music" => "Stop slideshow music",
+                "videos" => match text(command, "videos") {
+                    "play" => "Play with sound",
+                    "silent" => "Play muted",
+                    "poster" => "Show video stills",
+                    "skip" => "Skip videos",
+                    _ => return None,
+                },
                 "next" => "Next photograph",
+                "next_video" => "Next video",
                 "previous" => "Previous photograph",
                 "pause" => "Pause presentation",
                 "resume" => "Resume presentation",
@@ -237,14 +240,20 @@ impl Action {
                 } else {
                     "link"
                 };
-                Self::plain(match text(command, "target") {
+                Self::plain(match target {
                     "now" => format!("Play {item} now"),
                     "next" => format!("Queue {item} next"),
-                    _ if command["play"] == true => format!("Play {item} in {}", target()),
-                    _ if command["position"] == "next" => {
-                        format!("Add {item} next in {}", target())
+                    _ => {
+                        let list =
+                            destination(snapshot, if target == "queue" { "" } else { target });
+                        if command["play"] == true {
+                            format!("Play {item} in {list}")
+                        } else if command["position"] == "next" {
+                            format!("Add {item} next in {list}")
+                        } else {
+                            format!("Add {item} to {list}")
+                        }
                     }
-                    _ => format!("Add {item} to {}", target()),
                 })
             }
             "tracks" => Self::plain("Find audio and subtitle tracks"),
@@ -272,7 +281,7 @@ impl Action {
                     "{verb} {} from {} to {}",
                     clips(count()),
                     list(),
-                    target()
+                    destination(snapshot, if target == "queue" { "" } else { target })
                 ))
             }
             "move" => Self::plain(format!("Reorder {}", list())),
@@ -305,12 +314,7 @@ impl Action {
                 detail: Detail::CreatedPlaylist("playlist_key"),
             },
             "playlist_create" => Self {
-                text: if command["save_queue"] == true {
-                    "Save queue as playlist"
-                } else {
-                    "Create playlist"
-                }
-                .into(),
+                text: "Create playlist".into(),
                 detail: Detail::CreatedPlaylist("key"),
             },
             "stream_edit" => Self::plain("Edit live stream"),
@@ -325,11 +329,14 @@ impl Action {
             },
             "playlist_delete" => Self::plain(format!("Delete {}", saved())),
             "playlist_duplicate" => Self::plain(format!("Duplicate {}", saved())),
-            "playlist_enqueue" => Self::plain(if command["replace"] == true {
-                format!("Replace queue with {}", saved())
-            } else {
-                format!("Queue {}", saved())
-            }),
+            "playlist_enqueue" => {
+                let active = playlist_label(snapshot, snapshot.active_playlist());
+                Self::plain(if command["replace"] == true {
+                    format!("Replace {active} with {}", saved())
+                } else {
+                    format!("Queue {} in {active}", saved())
+                })
+            }
             "import" if command["confirm"] == true => Self {
                 text: "Import playlist file".into(),
                 detail: Detail::Imported,
@@ -429,18 +436,12 @@ fn playlist_label(snapshot: &Snapshot, key: &str) -> Label {
 }
 
 fn destination(snapshot: &Snapshot, key: &str) -> Label {
-    let key = match key {
-        "" | "queue" | "next" | "now" => snapshot.active_playlist(),
-        "standalone" => "",
-        _ => key,
-    };
-    if key.is_empty() {
-        // Only saved names are quoted. A list named “Queue” must remain
-        // verbatim when a controller translates the built-in Queue.
-        "Queue".into()
+    let key = if key.is_empty() {
+        snapshot.active_playlist()
     } else {
-        playlist_label(snapshot, key)
-    }
+        key
+    };
+    playlist_label(snapshot, key)
 }
 
 fn clips(count: u64) -> String {
@@ -481,6 +482,7 @@ fn settings_label(patch: &Value) -> Option<Label> {
         ("subtitle_preferences", "subtitle languages"),
         ("subtitles_enabled", "subtitles"),
         ("autoplay", "autoplay"),
+        ("wake_on_play", "TV wake on play"),
         ("dim_seconds", "TV dimming"),
         ("sleep_seconds", "TV standby timer"),
         ("remote_map", "remote buttons"),
@@ -508,6 +510,8 @@ fn settings_label(patch: &Value) -> Option<Label> {
         ("mode", Some("video"), _) => "Playback mode: video",
         ("autoplay", _, Some(true)) => "Enable autoplay",
         ("autoplay", _, Some(false)) => "Disable autoplay",
+        ("wake_on_play", _, Some(true)) => "Enable TV wake on play",
+        ("wake_on_play", _, Some(false)) => "Disable TV wake on play",
         ("tv_theme", Some("dark"), _) => "TV theme: dark",
         ("tv_theme", Some("light"), _) => "TV theme: light",
         ("tv_language", Some(code), _) => {

@@ -26,11 +26,6 @@ const normalize = (text) => text.trim().toLocaleLowerCase(locale);
 const integer = new Intl.NumberFormat(locale);
 const playCount = (count) => n('{count} play', '{count} plays', count);
 const playable = ({ status }) => status !== 'private' && status !== 'deleted' && status !== 'unavailable';
-const activeImportTargets = new Set(['now', 'next', 'queue']);
-
-export const queueName = t('Queue');
-export const listIsActive = (playlist, activePlaylist = '') => playlist === activePlaylist;
-export const listTarget = (playlist) => playlist || 'standalone';
 
 export function scrollListRow(viewport, row) {
   if (!row || !viewport.clientHeight) return;
@@ -64,12 +59,6 @@ function revealClipInPanel(viewport, row) {
   }
 }
 
-export function importsForList(imports, playlist, activePlaylist) {
-  const target = listTarget(playlist);
-  const usesActiveTargets = !playlist && !activePlaylist;
-  return imports.filter((job) => job.target === target || (usesActiveTargets && activeImportTargets.has(job.target)));
-}
-
 export function ClearPlaylist({ playlist, name, canClear, connected, active, reset, heading, run, onArm }) {
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -86,7 +75,7 @@ export function ClearPlaylist({ playlist, name, canClear, connected, active, res
   async function clear() {
     if (!confirming || busy) return;
     setBusy(true);
-    const result = await run('clear', { playlist: listTarget(playlist) }, { success: t('{name} cleared.', { name }) });
+    const result = await run('clear', { playlist }, { success: t('{name} cleared.', { name }) });
     if (result) {
       if (controls.current?.contains(document.activeElement)) heading.current?.focus({ preventScroll: true });
       setArmed(false);
@@ -111,7 +100,7 @@ export function copyTracks(run, source, target, move, destinationName) {
     : move ? n('Moved {count} clip to the active list.', 'Moved {count} clips to the active list.', count)
       : n('Copied {count} clip to the active list.', 'Copied {count} clips to the active list.', count);
   return run('copy', {
-    playlist: listTarget(source.playlist), keys: source.keys, target: listTarget(target), ...(move && { move: true }),
+    playlist: source.playlist, keys: source.keys, target, ...(move && { move: true }),
   }, { success });
 }
 
@@ -234,11 +223,11 @@ function RepeatEnd({ playback, items }) {
 
 function TrackProgress({ item, position, isCurrent, rewind }) {
   const start = item.start || 0;
-  if (!(position > start)) return null;
+  if (!Number.isFinite(position) || position === start) return null;
   const label = isCurrent ? t('Position {time}', { time: time(position) }) : t('Resume at {time}', { time: time(position) });
   const end = item.end > start ? item.end : item.duration;
   return html`<span class="clip-progress" title=${label}>
-    ${end > start && html`<progress value=${Math.min(position - start, end - start)} max=${end - start} aria-label=${label} />`}
+    ${position > start && end > start && html`<progress value=${Math.min(position - start, end - start)} max=${end - start} aria-label=${label} />`}
     <small>${label}</small>
     ${playable(item) && html`<${IconButton} className="clip-rewind" icon="rewind"
       label=${isCurrent ? t('Seek to the start of {title}', { title: item.title || item.id }) : t('Reset position for {title}', { title: item.title || item.id })}
@@ -394,7 +383,7 @@ function StreamEditor({ clipKey, id, close, run }) {
   </form>`;
 }
 
-export function OrderedItems({ items = empty, ready = true, current, revision, playlist = '', activePlaylist = '',
+export function OrderedItems({ items, current, revision, playlist, activePlaylist,
   playback, player, presenting, cacheCoverage, cacheDownloads, run, active, leading, onSelect, choosePlaylist, showPlaylists, dropTracks, opening, reveal }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -417,7 +406,7 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
   const hasItems = items.length > 0;
   const query = hasItems ? normalize(search) : '';
   const ordering = !query && items.length > 1 && !editing;
-  const isActive = listIsActive(playlist, activePlaylist);
+  const isActive = playlist === activePlaylist;
   const nowKey = isActive ? current : null;
   const lastKey = isActive ? null : playback?.current;
   const hasPlays = useMemo(() => items.some(({ plays }) => plays > 0), [items]);
@@ -475,8 +464,8 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
     if (editing && (!active || !editing.control.isConnected)) setEditing(null);
   }, [active, editing, visible]);
   useLayoutEffect(() => {
-    if (ready && selected !== selection) setSelected((previous) => previous === selected ? selection : previous);
-  }, [ready, selected, selection, setSelected]);
+    if (selected !== selection) setSelected((previous) => previous === selected ? selection : previous);
+  }, [selected, selection, setSelected]);
   useLayoutEffect(() => { onSelect?.(keys.length ? { playlist, keys } : null); }, [onSelect, playlist, keys]);
   useLayoutEffect(() => {
     if (!hasItems) {
@@ -488,15 +477,15 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
   }, [hasItems, searchOpen]);
   useLayoutEffect(() => {
     // Follow the list marker only on opening, not as playback advances.
-    if (!active || !ready || !(nowKey || lastKey) || (reveal && handledReveal.current !== reveal)) return;
+    if (!active || !(nowKey || lastKey) || (reveal && handledReveal.current !== reveal)) return;
     const scroll = viewport.current;
     const row = scroll.querySelector('.clip-row.list-marker');
     if (!row) return;
     scrollListRow(scroll, row);
-    if (playlist && opening && !opening.pending && !document.activeElement?.closest('.paste')) {
+    if (opening && !opening.pending && !document.activeElement?.closest('.paste')) {
       revealClipInPanel(scroll, row);
     }
-  }, [active, ready, playlist, opening]);
+  }, [active, playlist, opening]);
   useLayoutEffect(() => {
     if (!active || !reveal || handledReveal.current === reveal) return;
     if (search) {
@@ -620,10 +609,9 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
     const row = removeKeys.length === 1 && control.closest('.clip-row');
     const neighbor = row && (row.nextElementSibling ?? row.previousElementSibling);
     setRemoving(true);
-    const target = listTarget(playlist);
     const result = await (removeKeys.length === 1
-      ? run('remove', { playlist: target, key: removeKeys[0] }, { success: t('Clip removed.') })
-      : run('remove_many', { playlist: target, keys: removeKeys }, { success: n('Removed {count} clip.', 'Removed {count} clips.', removeKeys.length) }));
+      ? run('remove', { playlist, key: removeKeys[0] }, { success: t('Clip removed.') })
+      : run('remove_many', { playlist, keys: removeKeys }, { success: n('Removed {count} clip.', 'Removed {count} clips.', removeKeys.length) }));
     if (result) {
       if (active && (document.activeElement === control || (!control.isConnected && document.activeElement === document.body))) {
         (neighbor?.isConnected ? neighbor.querySelector('.clip-select') : viewport.current)?.focus();
@@ -646,7 +634,7 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
       : t('Cancel resetting play count for {title} ({plays})', { title, plays: text });
     const action = all ? t('Confirm resetting all play counts in this list') : t('Confirm resetting play count for {title}', { title });
     return html`<${ConfirmAction} icon="reset" label=${label} text=${text} cancelText=${text}
-      armed=${armed} busy=${countReset?.busy} disabled=${disabled || !ready}
+      armed=${armed} busy=${countReset?.busy} disabled=${disabled}
       cancelLabel=${cancelLabel} action=${action} onToggle=${() => {
         if (!resettingCounts.current) setCountReset(armed ? null : { key });
       }} onConfirm=${async (event, trigger) => {
@@ -664,14 +652,14 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
         setCountReset(result ? null : { key });
       }} />`;
   }
-  function addToQueue(keys) {
+  function copyToActiveList(keys) {
     return copyTracks(run, { playlist, keys }, activePlaylist, false);
   }
   function play(key, restart = false) {
     return run('playlist_play', { playlist, key, ...(restart && { restart: true }) });
   }
   function move(moveKeys, before, version = revision) {
-    return run('move', { keys: moveKeys, before, playlist: listTarget(playlist), revision: version });
+    return run('move', { keys: moveKeys, before, playlist, revision: version });
   }
   function shift(moveKeys, first, last, delta, control) {
     if (!ordering || (delta < 0 ? first === 0 : last === items.length - 1)) return;
@@ -746,7 +734,8 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
     const checked = selection.has(key);
     const still = live && isCurrent && liveStill;
     const playing = isCurrent && status === 'playing' && !presenting;
-    const resumable = !live && (item.resume > (item.start || 0) || (isCurrent && status === 'paused'));
+    const start = item.start || 0;
+    const resumable = !live && ((item.resume ?? start) !== start || (isCurrent && status === 'paused'));
     const playLabel = still ? (playing ? t('Pause snapshots for {title}', { title }) : t('Resume snapshots for {title}', { title }))
       : live ? t('Play {title} at the live edge', { title })
         : resumable ? t('Resume {title}', { title }) : t('Play {title}', { title });
@@ -757,8 +746,8 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
       !live && item.start > 0 && t('Starts at {time}', { time: time(item.start) }));
     const description = playing ? join(t('Playing'), details) : details;
     const draggable = (ordering || Boolean(choosePlaylist)) && !marqueeMode && !editing;
-    const rewind = !live && (isCurrent ? () => run('seek', { position: item.start || 0, key })
-      : () => run('reset_position', { playlist: listTarget(playlist), key }));
+    const rewind = !live && (isCurrent ? () => run('seek', { position: start, key })
+      : () => run('reset_position', { playlist, key }));
     return html`<li key=${key} data-clip-key=${key} aria-current=${isCurrent ? 'true' : null} draggable=${draggable}
       class=${`clip-row${isCurrent ? ' clip-current list-marker' : isLast ? ' list-marker list-marker-muted' : ''}${checked ? ' clip-selected' : ''}`}>
       <div class="clip-art">
@@ -792,15 +781,15 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
           onClick=${(event) => editingStream ? closeStream() : setEditing({ key, control: event.currentTarget })} />`}
         ${media && html`<${CachedDownload} ...${{ item, media }} />`}
         ${reconnect && html`<${IconButton} icon="refresh" label=${t('Reconnect to {title}', { title })} disabled=${!playable(item)} onClick=${() => play(key, true)} />`}
-        ${!isActive && html`<${IconButton} className="clip-enqueue" icon="listPlus" label=${t('Copy {title} to the active list', { title })} onClick=${() => addToQueue([key])} />`}
+        ${!isActive && html`<${IconButton} className="clip-enqueue" icon="listPlus" label=${t('Copy {title} to the active list', { title })} onClick=${() => copyToActiveList([key])} />`}
         <${IconButton} className="clip-remove clip-remove-single" icon="trash" label=${t('Remove {title}', { title })}
           aria-disabled=${removing || undefined} onClick=${(event) => removeClips([key], event.currentTarget)} />
       </div>
       ${editingStream && html`<${StreamEditor} clipKey=${key} id=${editorId} close=${closeStream} run=${run} />`}
     </li>`;
   }), [visible, items.length, query, nowKey, lastKey, status, liveStill, presenting, playlist, activePlaylist, cacheCoverage, cacheDownloads,
-    run, selection, setSelected, ordering, choosePlaylist, marqueeMode, trackRepeat, active, editing, removing, ready, countReset]);
-  const list = rows.length ? html`<ol class="clips-list" aria-label=${playlist ? t('Playlist play order') : t('Queue play order')}>${rows}</ol>` : null;
+    run, selection, setSelected, ordering, choosePlaylist, marqueeMode, trackRepeat, active, editing, removing, countReset]);
+  const list = rows.length ? html`<ol class="clips-list" aria-label=${t('Playlist play order')}>${rows}</ol>` : null;
 
   return html`<${playbackPosition.Provider} value=${livePosition}><div class="clip-browser" ref=${root}>
     ${hasItems && html`<${ListOptions} ...${{ playlist, playback, items, run }} resetCounts=${resetPlayCounts(null, !hasPlays)}
@@ -839,7 +828,7 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
           onClick=${(event) => shift(keys, firstSelected, lastSelected, 1, event.currentTarget)} />`}
       ${choosePlaylist && html`<button type="button" class="clips-choose" title=${t('Choose a list to copy or move the selected clips to')}
         aria-label=${t('Choose destination list')} onClick=${() => choosePlaylist({ playlist, keys })}><${Icon} name="library" /><span>${t('Choose list')}</span></button>`}
-      ${!isActive && html`<${IconButton} className="clip-enqueue" icon="listPlus" label=${t('Copy selected clips to the active list')} onClick=${() => addToQueue(keys)} />`}
+      ${!isActive && html`<${IconButton} className="clip-enqueue" icon="listPlus" label=${t('Copy selected clips to the active list')} onClick=${() => copyToActiveList(keys)} />`}
       <${ConfirmAction} className="clip-remove" icon="trash" label=${t('Remove selected clips')} end=${true} armed=${confirming} busy=${removing}
         action=${n('Remove {count} clip from this list', 'Remove {count} clips from this list', keys.length)} cancelLabel=${t('Cancel removing selected clips')}
         onToggle=${(event) => {
@@ -850,7 +839,7 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
     </div>`}
     <div class="clips-viewport-frame">
       <div class=${`clips-scroll${marqueeMode ? ' clips-marquee-mode' : ''}`} role="region"
-        aria-label=${playlist ? t('Saved clips') : t('Queue clips and imports')} tabIndex="0" ref=${viewport}
+        aria-label=${t('Saved clips')} tabIndex="0" ref=${viewport}
         ...${marquee.events} ...${drag.events} onClick=${selectRow} onDragStart=${startTransfer} onKeyDown=${(event) => {
           if (event.key !== 'Escape') {
             const control = event.target.closest('.clip-select');
@@ -869,9 +858,9 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
         }}>
         ${leading}
         ${list ?? ((!leading || query) && html`
-          <div class="empty-state" role=${query || !ready ? 'status' : undefined}>
-            <${Icon} name=${query ? 'search' : playlist ? 'library' : 'queue'} />
-            <p>${!ready ? t('Loading clips…') : query ? t('No matching clips.') : playlist ? t('This playlist is empty.') : t('Queue is empty.')}</p>
+          <div class="empty-state" role=${query ? 'status' : undefined}>
+            <${Icon} name=${query ? 'search' : 'library'} />
+            <p>${query ? t('No matching clips.') : t('This playlist is empty.')}</p>
           </div>`)}
         ${list && !query && html`<${RepeatEnd} ...${{ playback, items }} />`}
       </div>
@@ -880,11 +869,11 @@ export function OrderedItems({ items = empty, ready = true, current, revision, p
   </div><//>`;
 }
 
-export function PlaylistName({ playlist, saveQueue = false, close, run }) {
+export function PlaylistName({ playlist, close, run }) {
   const [name, setName] = useState(playlist?.name ?? '');
   const [busy, setBusy] = useState(false);
   const input = useRef(null);
-  const title = saveQueue ? t('Save Queue as playlist') : playlist ? t('Rename playlist') : t('New playlist');
+  const title = playlist ? t('Rename playlist') : t('New playlist');
   const trimmed = name.trim();
   useLayoutEffect(() => { input.current.focus(); }, []);
   async function submit(event) {
@@ -893,7 +882,7 @@ export function PlaylistName({ playlist, saveQueue = false, close, run }) {
     setBusy(true);
     const result = playlist
       ? await run('playlist_rename', { key: playlist.key, name: trimmed }, { success: t('Playlist renamed.') })
-      : await run('playlist_create', { name: trimmed, save_queue: saveQueue }, { success: t('Playlist saved.') });
+      : await run('playlist_create', { name: trimmed }, { success: t('Playlist saved.') });
     if (!input.current) return;
     setBusy(false);
     if (result) close(result);

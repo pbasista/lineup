@@ -66,25 +66,29 @@ export const { t, n } = translator(locale, catalog);
 // system messages on display, never mutate snapshots or look up media names.
 const listActions = [
   mark('Play {list}'), mark('Reorder {list}'), mark('Shuffle {list}'), mark('Clear {list}'),
-  mark('Delete {list}'), mark('Rename {list}'), mark('Duplicate {list}'), mark('Queue {list}'),
-  mark('Replace queue with {list}'), mark('Add media to {list}'), mark('Remove clip from {list}'),
+  mark('Delete {list}'), mark('Rename {list}'), mark('Duplicate {list}'),
+  mark('Add media to {list}'), mark('Remove clip from {list}'),
   mark('Change playback rules for {list}'), mark('Reset play count in {list}'), mark('Reset clip position in {list}'),
   mark('Add link to {list}'), mark('Add playlist to {list}'), mark('Add link next in {list}'),
   mark('Add playlist next in {list}'), mark('Play link in {list}'), mark('Play playlist in {list}'),
-  mark('Create playlist: {list}'), mark('Save queue as playlist: {list}'), mark('Import playlist: {list}'),
+  mark('Create playlist: {list}'), mark('Import playlist: {list}'),
 ];
 const listKeys = new Map(listActions.map(key => [key.slice(0, -6), key]));
 
 // Quoted names belong to the user, even when they match a catalog key.
 function journalList(value) {
   if (value === 'playlist') return t('[name unavailable]');
-  return t('“{name}”', { name: value === 'Queue' ? t('Queue') : value.slice(1, -1) });
+  return t('“{name}”', { name: value.slice(1, -1) });
 }
 
 function journal(text) {
   const rename = /^Rename (“.*”|playlist) to (“.*”)$/.exec(text);
   if (rename) return t('Rename {from} to {to}', { from: journalList(rename[1]), to: journalList(rename[2]) });
-  const transfer = /^(Move|Copy) (\d+) clips? from (“.*”|Queue|playlist) to (“.*”|Queue|playlist)$/.exec(text);
+  const replace = /^Replace (“.*”|playlist) with (“.*”|playlist)$/.exec(text);
+  if (replace) return t('Replace {target} with {source}', { target: journalList(replace[1]), source: journalList(replace[2]) });
+  const enqueue = /^Queue (“.*”|playlist) in (“.*”|playlist)$/.exec(text);
+  if (enqueue) return t('Queue {source} in {target}', { source: journalList(enqueue[1]), target: journalList(enqueue[2]) });
+  const transfer = /^(Move|Copy) (\d+) clips? from (“.*”|playlist) to (“.*”|playlist)$/.exec(text);
   if (transfer) {
     const [, op, count, source, target] = transfer;
     const from = journalList(source), to = journalList(target);
@@ -92,11 +96,11 @@ function journal(text) {
       ? n('Move {count} clip from {from} to {to}', 'Move {count} clips from {from} to {to}', +count, { from, to })
       : n('Copy {count} clip from {from} to {to}', 'Copy {count} clips from {from} to {to}', +count, { from, to });
   }
-  const change = /^(Remove|Insert) (\d+) clips? (?:from|in) (“.*”|Queue|playlist)$/.exec(text);
+  const change = /^(Remove|Insert) (\d+) clips? (?:from|in) (“.*”|playlist)$/.exec(text);
   if (change) return change[1] === 'Remove'
     ? n('Remove {count} clip from {list}', 'Remove {count} clips from {list}', +change[2], { list: journalList(change[3]) })
     : n('Insert {count} clip in {list}', 'Insert {count} clips in {list}', +change[2], { list: journalList(change[3]) });
-  const item = /^([^“]+ )(“.*”|Queue|playlist)$/.exec(text);
+  const item = /^([^“]+ )(“.*”|playlist)$/.exec(text);
   if (item && listKeys.has(item[1])) return t(listKeys.get(item[1]), { list: journalList(item[2]) });
   const undo = /^(Undo|Redo) (\d+) changes?$/.exec(text);
   if (undo) return undo[1] === 'Undo'

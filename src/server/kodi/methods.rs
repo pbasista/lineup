@@ -71,7 +71,7 @@ methods! {
     "LineUp.GetTVPower" ReadData "Response" [] "object" "Read TV power (on, standby, sleeping, waking or unavailable) and nullable power_error.";
     "LineUp.SetTVPower" ControlPower "Response" ["action" true "string"] "string" "Request TV power explicitly: standby or wake.";
     "Files.GetSources" ReadData "Response" ["media" true "string", "limits" false "object", "sort" false "object"] "object" "Find the LineUp video playlist source.";
-    "Files.GetDirectory" ReadData "Response" ["directory" true "string", "media" false "string", "properties" false "array", "sort" false "object", "limits" false "object"] "object" "Browse the LineUp source, Queue or a saved playlist.";
+    "Files.GetDirectory" ReadData "Response" ["directory" true "string", "media" false "string", "properties" false "array", "sort" false "object", "limits" false "object"] "object" "Browse the LineUp source or a playlist.";
     "AudioLibrary.GetAlbums" ReadData "Response" ["properties" false "array", "limits" false "object", "sort" false "object", "filter" false "object"] "object" "Browse LineUp playlists as Kodi albums.";
     "AudioLibrary.GetAlbumDetails" ReadData "Response" ["albumid" true "integer", "properties" false "array"] "object" "Read metadata for a LineUp playlist.";
     "AudioLibrary.GetSongs" ReadData "Response" ["properties" false "array", "limits" false "object", "sort" false "object", "filter" false "object"] "object" "Browse public clips, optionally in one album.";

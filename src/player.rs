@@ -31,10 +31,14 @@ use tokio::{
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
     process::{Child, Command},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{self, Instant, MissedTickBehavior},
 };
+
+// File-local, linked channels, short analysis window. Cap gain at 20 dB,
+// leave near-silence alone and reserve headroom for peaks.
+const SLIDESHOW_BOOST: &str = "dynaudnorm=f=40:g=5:p=0.85:m=10:r=0.1:t=0.001:b=1";
 
 const LOAD_PROPERTIES: &[&str] = &[
     "time-pos",
@@ -55,6 +59,7 @@ const LOAD_PROPERTIES: &[&str] = &[
     "osd-dimensions",
     "vo-configured",
     "eof-reached",
+    "force-window",
 ];
 const DIAGNOSTIC_PROPERTIES: &[&str] = &[
     "hwdec-interop",
@@ -438,7 +443,7 @@ struct Mpv {
     entry: Option<i64>,
     stateful: bool,
     decoder_release: Option<DecoderRelease>,
-    forced_window: bool,
+    window_requested: Option<Instant>,
 }
 
 impl Mpv {
@@ -607,7 +612,7 @@ impl Mpv {
             entry: None,
             stateful: false,
             decoder_release: None,
-            forced_window: false,
+            window_requested: None,
         };
         if let Err(error) = mpv.init_ipc().await {
             retirement.retire(mpv, "ipc-init");
@@ -650,9 +655,9 @@ impl Mpv {
     }
 
     async fn force_window(&mut self) -> io::Result<()> {
-        if !self.forced_window && self.output != Output::Headless {
+        if self.window_requested.is_none() && self.output != Output::Headless {
             self.set("force-window", json!("immediate")).await?;
-            self.forced_window = true;
+            self.window_requested = Some(Instant::now());
         }
         Ok(())
     }
@@ -730,10 +735,15 @@ impl Mpv {
     async fn write_command(&mut self, mut message: Value) -> io::Result<u64> {
         self.serial += 1;
         message["request_id"] = json!(self.serial);
-        let mut line = serde_json::to_vec(&message)?;
+        self.write_ipc(&message).await?;
+        Ok(self.serial)
+    }
+
+    async fn write_ipc(&mut self, message: &Value) -> io::Result<()> {
+        let mut line = serde_json::to_vec(message)?;
         line.push(b'\n');
         time::timeout(Duration::from_millis(500), self.writer.write_all(&line)).await??;
-        Ok(self.serial)
+        Ok(())
     }
 
     async fn shutdown(&mut self) {
@@ -850,6 +860,9 @@ pub(crate) enum Control {
     },
     Photo(Option<photos::Frame>),
     Still(photos::Frame),
+    // Confirm an earlier stop has released this player's PCM before another
+    // player starts using it. A queued stop is not a release acknowledgement.
+    AudioRelease(oneshot::Sender<()>),
 }
 
 impl From<Value> for Control {
@@ -1178,7 +1191,9 @@ impl Active {
             let width = self.load["video_width"].as_u64();
             let height = self.load["video_height"].as_u64();
             let fps = self.load["video_fps"].as_f64();
-            let hwdec = crate::hardware::playback_hwdec_candidates(device, width, height, fps);
+            let codec = self.load["video_codec"].as_str();
+            let hwdec =
+                crate::hardware::playback_hwdec_candidates(device, codec, width, height, fps);
             let frame_queue = if !live
                 && let (Some(width), Some(height), Some(fps)) = (width, height, fps)
                 && matches!(
@@ -1188,11 +1203,7 @@ impl Active {
                         yu12: true,
                         ..
                     }
-                )
-                && self.load["video_codec"]
-                    .as_str()
-                    .is_some_and(crate::source::h264_codec)
-            {
+                ) {
                 v4l2_frame_queue(device, hwdec, width, height, fps)
             } else {
                 false
@@ -1209,6 +1220,10 @@ impl Active {
             "vid": if display_video { "auto" } else { "no" },
             "sid": "no",
         });
+        if hwdec == crate::hardware::V4L2_H264_CANDIDATES && self.load["item"]["local"] == true {
+            // The local probe verified the file itself, not referenced media.
+            opts["access-references"] = json!("no");
+        }
         let mut frame_queue_samples = frame_queue.then_some(V4L2_QUEUE_FRAMES);
         if hwdec == crate::hardware::V4L2_H264_CANDIDATES
             && matches!(output, Output::Drm { yu12: true, .. })
@@ -1226,9 +1241,6 @@ impl Active {
                     && self.position == 0.0
                     && self.initial_split_load()
                     && (self.load["warmed"] == true || self.fully_cached())
-                    && self.load["video_codec"]
-                        .as_str()
-                        .is_some_and(crate::source::h264_codec)
                 {
                     // Run the real decoder off mpv's core while the audio
                     // chain starts during the authorized paused load.
@@ -1350,6 +1362,10 @@ impl Active {
         if display_video {
             if self.load["silent"] == true {
                 opts["aid"] = json!("no");
+            } else if self.load["silent"] == false
+                && self.load["settings"]["slideshow_audio_boost"] == true
+            {
+                opts["af"] = json!(SLIDESHOW_BOOST);
             }
             let can_lend_opener = matches!(output, Output::Drm { .. })
                 && opts["demuxer"].is_null()
@@ -1461,8 +1477,14 @@ fn active_pcm<'a>(procfs: &Path, pid: u32, devices: &'a Value) -> Option<(&'a st
     None
 }
 
+struct AudioRelease {
+    reply: oneshot::Sender<()>,
+    probe: Option<u64>,
+}
+
 struct Session {
     active: Option<Active>,
+    audio_release: Option<AudioRelease>,
     holding: bool,
     drained_audio: bool,
     generation: u64,
@@ -1487,6 +1509,7 @@ impl Session {
     fn new(runtime: PathBuf, exe: OsString, cache: Cache) -> Self {
         Self {
             active: None,
+            audio_release: None,
             holding: false,
             drained_audio: false,
             generation: 0,
@@ -1550,6 +1573,50 @@ impl Session {
         Ok(())
     }
 
+    async fn probe_audio_release(&mut self, mpv: &mut Mpv) -> io::Result<()> {
+        self.audio_release
+            .take_if(|release| release.reply.is_closed());
+        if let Some(release) = &mut self.audio_release
+            && release.probe.is_none()
+        {
+            release.probe = Some(mpv.send(json!(["get_property", "idle-active"])).await?);
+        }
+        Ok(())
+    }
+
+    fn audio_released(&mut self) {
+        if let Some(release) = self.audio_release.take() {
+            let _ = release.reply.send(());
+        }
+    }
+
+    fn audio_release_reply(&mut self, request: u64, message: &Value, mpv: &Mpv) -> bool {
+        let Some(release) = self
+            .audio_release
+            .as_mut()
+            .filter(|release| release.probe == Some(request))
+        else {
+            return false;
+        };
+        release.probe = None;
+        // The idle notification and the queued stop can race an earlier
+        // load. Confirm the current core is idle and the kernel PCM is free
+        // of this player (including its audio thread).
+        if message["data"] == true
+            && mpv.child.id().is_none_or(|pid| {
+                active_pcm(
+                    Path::new("/proc"),
+                    pid,
+                    &self.view["device"]["audio_devices"],
+                )
+                .is_none()
+            })
+        {
+            self.audio_released();
+        }
+        true
+    }
+
     fn observe_pcm(&mut self, mpv: &Mpv) -> bool {
         let pcm = mpv.child.id().and_then(|pid| {
             active_pcm(
@@ -1575,6 +1642,7 @@ impl Session {
                     | "current-gpu-context"
                     | "osd-dimensions"
                     | "vo-configured"
+                    | "force-window"
                     | "audio-device"
             )
         });
@@ -1991,7 +2059,7 @@ impl Session {
             trace.mpv_load(active.loading_since, active.position, external_audio);
         }
         active.request = mpv.send(command).await?;
-        if active.preroll.is_some() && !mpv.forced_window {
+        if active.preroll.is_some() && mpv.window_requested.is_none() {
             self.tv
                 .prepare_video_overlay(
                     &self.view,
@@ -2022,6 +2090,7 @@ impl Session {
                 | "current-gpu-context"
                 | "osd-dimensions"
                 | "vo-configured"
+                | "force-window"
                 | "audio-device"
         ) || self.active.as_ref().is_some_and(|a| a.started)
         {
@@ -2187,6 +2256,7 @@ impl Session {
         input_pending: bool,
     ) -> io::Result<()> {
         mpv.check_decoder_release()?;
+        self.probe_audio_release(mpv).await?;
         self.watch_start_at(mpv, tx).await?;
         self.watch_playback(mpv).await?;
         if !input_pending
@@ -2203,6 +2273,17 @@ impl Session {
                 // Don't set up an idle surface or paint a stale menu ahead
                 // of a queued load or output handoff.
                 return Ok(());
+            }
+            // mpv can revert force-window to "no" if the previous DRM
+            // owner is still releasing the display during a restart. A
+            // successful IPC write alone doesn't mean a window exists.
+            if self.prop("force-window") == false
+                && self.prop("vo-configured") != true
+                && mpv
+                    .window_requested
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+            {
+                mpv.window_requested = None;
             }
             mpv.force_window().await?;
         }
@@ -2253,6 +2334,7 @@ impl Session {
             Control::Command { value, startup } => (value, startup),
             Control::Photo(photo) => {
                 self.tv.photo(photo);
+                self.tv.set_photo_hold(&self.view["presentation"]);
                 if let Some(mpv) = mpv {
                     self.draw(mpv).await?;
                 }
@@ -2262,9 +2344,21 @@ impl Session {
                 self.tv.set_still(Some(frame));
                 return Ok(());
             }
+            Control::AudioRelease(reply) => {
+                self.audio_release = Some(AudioRelease { reply, probe: None });
+                if let Some(mpv) = mpv {
+                    self.probe_audio_release(mpv).await?;
+                }
+                return Ok(());
+            }
             Control::View { state: view, queue } => {
                 if view["player"]["live_still"] != "ready" {
                     self.tv.set_still(None);
+                }
+                if self.view["presentation"] != view["presentation"] {
+                    // Pause the photo clock even if the display is temporarily
+                    // unconfigured, or has been detached for standby.
+                    self.tv.set_photo_hold(&view["presentation"]);
                 }
                 // The controller also sends snapshots for the regular playback
                 // clock. Only TV interactions and presentation changes bypass
@@ -2278,6 +2372,22 @@ impl Session {
                         || self.view["device"]["reason"] != view["device"]["reason"]
                         || (self.active.is_none()
                             && self.view["player"]["status"] != view["player"]["status"]));
+                // Only audible presentation loads explicitly set silent=false.
+                // Keep the file-local setting on a decoder restart as well.
+                if let Some(boost) = view["settings"]["slideshow_audio_boost"].as_bool()
+                    && let Some(active) = &mut self.active
+                    && active.load["silent"] == false
+                    && active.load["settings"]["slideshow_audio_boost"] != boost
+                {
+                    active.load["settings"]["slideshow_audio_boost"] = json!(boost);
+                    if let Some(mpv) = &mut mpv {
+                        mpv.set(
+                            "file-local-options/af",
+                            json!(if boost { SLIDESHOW_BOOST } else { "" }),
+                        )
+                        .await?;
+                    }
+                }
                 let selection_changed = view["settings"]["audio_device"]
                     .as_str()
                     .is_some_and(|device| self.select_audio(device));
@@ -2342,6 +2452,11 @@ impl Session {
                 }
             }
             "load" => {
+                if command["silent"] == false {
+                    // A fresh audible presentation clip follows an audio
+                    // handoff. Don't reuse another file's failed HDMI attempt.
+                    self.failed_hdmi = None;
+                }
                 let mut active = Active::new(command);
                 active.startup = startup;
                 if let Some(trace) = &mut active.startup {
@@ -2512,7 +2627,7 @@ impl Session {
         if self.prop("vo-configured") != true || dims.0 == 0 || dims.1 == 0 {
             // The VO may disappear between files, but mpv still owns the
             // overlays. Keep the shadow state so the next load can clear them.
-            return Ok(());
+            return self.tv.stop_photo_updates(mpv).await;
         }
         let status = self.status();
         let seekable = self.prop("seekable") == true;
@@ -2746,6 +2861,10 @@ pub(crate) async fn run(
             }));
         }
         let wake_at = process.as_ref().and_then(|_| session.wake_at());
+        let photo_at = process
+            .as_ref()
+            .filter(|_| stalled_ipc_until.is_none())
+            .and_then(|_| session.tv.photo_update_at());
         let result = tokio::select! {
             Some(request) = captures.recv() => {
                 if stalled_ipc_until.is_none()
@@ -2852,7 +2971,22 @@ pub(crate) async fn run(
                 match line {
                     Ok(Some(line)) => {
                         if let Ok(msg) = serde_json::from_str::<Value>(&line) {
-                            session.event(&msg, process.as_mut().expect("IPC reader is active"), &tx).await
+                            let mpv = process.as_mut().expect("IPC reader is active");
+                            match session.tv.photo_reply(&msg) {
+                                Some(true) => session.draw(mpv).await,
+                                Some(false) => Ok(()),
+                                None if msg["event"] == "property-change"
+                                    && msg["name"] == "vo-configured"
+                                    && msg["data"] != true =>
+                                {
+                                    // Native pans have no movement timer to notice a lost VO.
+                                    match session.tv.photo_vo_lost(mpv).await {
+                                        Ok(()) => session.event(&msg, mpv, &tx).await,
+                                        Err(err) => Err(err),
+                                    }
+                                }
+                                None => session.event(&msg, mpv, &tx).await,
+                            }
                         } else { Ok(()) }
                     }
                     Ok(None) => Err(io::ErrorKind::BrokenPipe.into()),
@@ -2869,6 +3003,18 @@ pub(crate) async fn run(
                 if let Some(mpv) = &mut process {
                     session.advance_playback(mpv, &tx).await
                 } else { Ok(()) }
+            }
+            _ = async {
+                if let Some(deadline) = photo_at {
+                    time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                session.tv.animate_photo(
+                    Instant::now(),
+                    process.as_mut().expect("photo update needs mpv"),
+                ).await
             }
             released = retirement.released() => {
                 if released && let Some(plan) = hdmi_plan.take() {
@@ -2974,6 +3120,11 @@ pub(crate) async fn run(
                     retry_at = Instant::now() + Duration::from_millis(250 << (attempts - 1));
                 }
             }
+        }
+        if process.is_none() && retirement.started.is_none() {
+            // A child still starting cannot open audio until it is handed a
+            // file; the earlier stop has already cleared the active file.
+            session.audio_released();
         }
         if let Some((token, sent)) = &mut benchmark_handoff
             && !*sent
@@ -3146,8 +3297,8 @@ mod tests {
     #[test]
     fn v4l2_copy_requires_a_verified_tier_and_hardware_permission() {
         let mut load = Active::new(json!({
-            "video":"test.mp4","video_width":1280,"video_height":720,"video_fps":30,
-            "settings":{"hwdec":true}
+            "video":"test.mp4","video_codec":"h264","video_width":1280,
+            "video_height":720,"video_fps":30,"settings":{"hwdec":true}
         }));
         let mut device = json!({
             "video_devices":[{"status":"accessible","coded_inputs":[
@@ -3351,6 +3502,67 @@ mod tests {
     }
 
     #[test]
+    fn slideshow_audio_boost_never_changes_music_or_unmutes_silent_clips() {
+        let mut load = json!({"video":"clip.mp4","settings":{"slideshow_audio_boost":true}});
+        let options = |load: &Value| {
+            let cmd = Active::new(load.clone())
+                .command(&Output::X11, &Value::Null)
+                .unwrap();
+            cmd[4].clone()
+        };
+        assert!(options(&load).get("af").is_none());
+        load["silent"] = json!(true);
+        assert_eq!(options(&load)["aid"], "no");
+        assert!(options(&load).get("af").is_none());
+        load["silent"] = json!(false);
+        assert!(options(&load)["af"].is_string());
+        load["settings"]["slideshow_audio_boost"] = json!(false);
+        assert!(options(&load).get("af").is_none());
+    }
+
+    #[test]
+    fn verified_local_video_keeps_the_drm_decoder_queue_when_resumed() {
+        let mut device = v4l2_queue_device();
+        let output = Output::Headless.changed(&device).unwrap();
+        let mut load = json!({
+            "item":{"local":true},"video":"/samples/local.mp4","video_codec":"h264",
+            "video_width":1920,"video_height":1080,"video_fps":59.94,
+            "settings":{"hwdec":true}
+        });
+        for start in [0.0, 12.25] {
+            load["start"] = json!(start);
+            let command = Active::new(load.clone()).command(&output, &device).unwrap();
+            assert_eq!(command[1], "/samples/local.mp4");
+            assert_eq!(command[4]["hwdec"], crate::hardware::V4L2_H264_CANDIDATES);
+            assert_eq!(command[4]["vd-queue-enable"], "yes");
+            assert_eq!(command[4]["access-references"], "no");
+            if start == 0.0 {
+                assert!(command[4]["start"].is_null());
+            } else {
+                assert_eq!(command[4]["start"], "12.25");
+            }
+        }
+
+        for (field, value, hwdec) in [
+            ("video_codec", json!("vp9"), "auto-safe"),
+            ("video_codec", Value::Null, "auto-safe"),
+            ("video_fps", Value::Null, "auto-safe"),
+            ("video_fps", json!(60.01), "auto-safe"),
+            ("settings", json!({"hwdec":false}), "no"),
+        ] {
+            let mut other = load.clone();
+            other[field] = value;
+            let command = Active::new(other).command(&output, &device).unwrap();
+            assert_eq!(command[4]["hwdec"], hwdec, "{field}");
+            assert!(command[4]["vd-queue-enable"].is_null(), "{field}");
+        }
+        device["tests"][0]["status"] = json!("failed");
+        let command = Active::new(load).command(&output, &device).unwrap();
+        assert_eq!(command[4]["hwdec"], "auto-safe");
+        assert!(command[4]["vd-queue-enable"].is_null());
+    }
+
+    #[test]
     fn warmed_low_rate_broadcom_video_runs_ahead_only_on_its_initial_play() {
         let device = v4l2_queue_device();
         let output = Output::Headless.changed(&device).unwrap();
@@ -3438,7 +3650,7 @@ mod tests {
             entry: None,
             stateful: false,
             decoder_release: None,
-            forced_window: true,
+            window_requested: Some(Instant::now()),
         };
         (mpv, BufReader::new(peer).lines())
     }
@@ -3777,6 +3989,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_handoff_waits_for_mpv_to_finish_stopping() {
+        let runtime = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut session = Session::new(
+            runtime.path().into(),
+            "mpv".into(),
+            test_cache(runtime.path()).await,
+        );
+        let (mut mpv, mut ipc) = fake_mpv(runtime.path());
+        mpv.output = Output::Headless;
+        session
+            .controls(
+                json!({"op":"load","audio":"song.m4a","paused":true}),
+                Some(&mut mpv),
+                &tx,
+            )
+            .await
+            .unwrap();
+        read_mpv_commands(&mut ipc, mpv.serial).await;
+
+        let (release, mut released) = oneshot::channel();
+        session
+            .controls(json!({"op":"stop"}), Some(&mut mpv), &tx)
+            .await
+            .unwrap();
+        session
+            .controls(Control::AudioRelease(release), Some(&mut mpv), &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_mpv_commands(&mut ipc, 2).await,
+            [json!(["stop"]), json!(["get_property", "idle-active"])]
+        );
+        let first = mpv.serial;
+        session
+            .event(&json!({"request_id":first,"data":false}), &mut mpv, &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+
+        session
+            .event(&json!({"event":"idle"}), &mut mpv, &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_mpv_commands(&mut ipc, 1).await,
+            [json!(["get_property", "idle-active"])]
+        );
+        let current = mpv.serial;
+        session
+            .event(&json!({"request_id":current,"data":true}), &mut mpv, &tx)
+            .await
+            .unwrap();
+        assert_eq!(released.try_recv(), Ok(()));
+    }
+
+    #[tokio::test]
     async fn audio_route_prefers_hdmi_on_start_and_output_restart() {
         let runtime = tempfile::tempdir().unwrap();
         let (tx, _rx) = mpsc::channel(16);
@@ -3891,6 +4163,17 @@ mod tests {
             ]
         );
 
+        let before = mpv.serial;
+        session
+            .controls(json!({"op":"volume","volume":31}), Some(&mut mpv), &tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_mpv_commands(&mut ipc, mpv.serial - before).await,
+            [json!(["set_property", "volume", 31.0])]
+        );
+        assert_eq!(mpv.audio_device, TEST_HDMI);
+
         let (mut mpv, mut ipc) = fake_mpv(runtime.path());
         mpv.null_audio = true;
         session.load(&mut mpv, &tx).await.unwrap();
@@ -3982,6 +4265,30 @@ mod tests {
             .unwrap();
         assert_eq!(mpv.serial, before + 1);
         assert_eq!(read_mpv_commands(&mut ipc, 1).await[0][0], "loadfile");
+
+        // A muted clip leaves the failed route alone and never opens its
+        // audio track. The next audible clip must try HDMI again.
+        mpv.output = Output::X11;
+        for silent in [true, false] {
+            let before = mpv.serial;
+            session
+                .controls(
+                    json!({"op":"load","generation":3,"video":"clip.mp4","silent":silent}),
+                    Some(&mut mpv),
+                    &tx,
+                )
+                .await
+                .unwrap();
+            let commands = read_mpv_commands(&mut ipc, mpv.serial - before).await;
+            let load = commands.iter().find(|cmd| cmd[0] == "loadfile").unwrap();
+            if silent {
+                assert_eq!(load[4]["aid"], "no");
+                assert_eq!(mpv.audio_device, "auto");
+            } else {
+                assert_ne!(load[4]["aid"], "no");
+                assert!(commands.contains(&json!(["set_property", "audio-device", TEST_HDMI])));
+            }
+        }
     }
 
     #[tokio::test]
@@ -4599,6 +4906,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_photo_display_recovers_if_mpv_reverts_its_window_request() {
+        let runtime = tempfile::tempdir().unwrap();
+        let (mut mpv, mut ipc) = fake_mpv(runtime.path());
+        let (tx, _rx) = mpsc::channel(16);
+        let mut session = Session::new(
+            runtime.path().into(),
+            "mpv".into(),
+            test_cache(runtime.path()).await,
+        );
+        session.view = json!({"presentation":{"active":true,"layout":"pan"}});
+        session.update_property("vo-configured", &json!(false));
+        session.update_property("force-window", &json!(false));
+        mpv.window_requested = Some(Instant::now() - Duration::from_secs(3));
+        session.tick(&mut mpv, &tx, false).await.unwrap();
+        session.tick(&mut mpv, &tx, false).await.unwrap();
+        let commands = read_mpv_commands(&mut ipc, mpv.serial).await;
+        let requests = commands
+            .iter()
+            .filter(|cmd| cmd[1] == "force-window")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requests,
+            [&json!(["set_property", "force-window", "immediate"])]
+        );
+    }
+
+    #[tokio::test]
     async fn queued_cold_video_prepares_its_title_without_an_idle_window() {
         let runtime = tempfile::tempdir().unwrap();
         let (mut mpv, mut ipc) = fake_mpv(runtime.path());
@@ -4609,7 +4943,7 @@ mod tests {
             mode: Some("1920x1080@59.94".into()),
             yu12: true,
         };
-        mpv.forced_window = false;
+        mpv.window_requested = None;
         let (tx, _rx) = mpsc::channel(16);
         let mut session = Session::new(
             runtime.path().into(),

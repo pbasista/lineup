@@ -127,6 +127,7 @@ pub(crate) async fn verify_h264(device: &Value) -> bool {
 
 pub(crate) fn playback_hwdec_candidates(
     device: &Value,
+    codec: Option<&str>,
     width: Option<u64>,
     height: Option<u64>,
     fps: Option<f64>,
@@ -134,9 +135,11 @@ pub(crate) fn playback_hwdec_candidates(
     let (Some(width), Some(height), Some(fps)) = (width, height, fps) else {
         return AUTO_SAFE;
     };
-    if h264_degraded(device)
+    if !codec.is_some_and(crate::source::h264_codec)
+        || h264_degraded(device)
         || width == 0
         || height == 0
+        || !fps.is_finite()
         || fps <= 0.0
         || hwdec_candidates(device) != V4L2_H264_CANDIDATES
     {
@@ -165,6 +168,8 @@ pub(crate) fn playback_hwdec_candidates(
     }
 }
 
+// A local file may have a profile or stream features no online format would
+// select. An individual local fallback does not invalidate device-wide evidence.
 pub(crate) fn bcm2835_h264_candidate(device: &Value, load: &Value) -> bool {
     device["display"] == true
         && device["model"]
@@ -174,11 +179,9 @@ pub(crate) fn bcm2835_h264_candidate(device: &Value, load: &Value) -> bool {
         && load["item"]["local"] != true
         && !crate::library::live(&load["item"])
         && load["settings"]["hwdec"] != false
-        && load["video_codec"]
-            .as_str()
-            .is_some_and(crate::source::h264_codec)
         && playback_hwdec_candidates(
             device,
+            load["video_codec"].as_str(),
             load["video_width"].as_u64(),
             load["video_height"].as_u64(),
             load["video_fps"].as_f64(),
@@ -385,7 +388,7 @@ mod tests {
         let mut degraded = device;
         mark_h264_degraded(&mut degraded);
         assert_eq!(
-            playback_hwdec_candidates(&degraded, Some(1920), Some(1080), Some(60.0)),
+            playback_hwdec_candidates(&degraded, Some("h264"), Some(1920), Some(1080), Some(60.0)),
             AUTO_SAFE
         );
         assert!(!bcm2835_h264_candidate(&degraded, &load));

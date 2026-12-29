@@ -139,6 +139,9 @@ impl Controller {
         snapshot["tools"] = self.tools.clone();
         snapshot["immich"] = self.options.photos.status();
         snapshot["presentation"] = self.slides.view();
+        if self.slides.active() {
+            snapshot["presentation"]["music_active"] = json!(self.photo_music_active());
+        }
         if let Some(sink) = self.soundtrack.display_sink() {
             snapshot["presentation"]["audio_sink"] = json!(sink);
         }
@@ -147,11 +150,7 @@ impl Controller {
         } else {
             Value::Null
         };
-        snapshot["imports"] = self
-            .imports
-            .iter()
-            .map(|job| job.snapshot(&self.lib.active_playlist))
-            .collect();
+        snapshot["imports"] = self.imports.iter().map(|job| job.snapshot()).collect();
         snapshot["tv"] = self.tv_view(message);
         Snapshot::new(snapshot, &self.lib, previous)
             .with_benchmark_history(self.benchmark_history.clone())

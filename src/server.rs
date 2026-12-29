@@ -22,7 +22,7 @@ use crate::{
     controller::Request as PlaybackRequest,
     library::{LIMIT, MAX_SLEEP_SECONDS},
     snapshot::Snapshot,
-    source::PreviewMetadata,
+    source::{PlaylistMetadata, PreviewMetadata},
 };
 
 mod activity;
@@ -44,9 +44,12 @@ const EVENT_HEARTBEAT: Duration = Duration::from_secs(15);
 const EVENT_CLIENT_LIMIT: usize = 32;
 const PREVIEW_CACHE_LIMIT: usize = 128;
 const PREVIEW_WAIT: Duration = Duration::from_millis(2500);
-static PREVIEWS: PreviewCache = PreviewCache {
+static PREVIEW_SLOTS: Semaphore = Semaphore::const_new(4);
+static PREVIEWS: PreviewCache<PreviewMetadata> = PreviewCache {
     entries: Mutex::new(VecDeque::new()),
-    slots: Semaphore::const_new(4),
+};
+static PLAYLIST_PREVIEWS: PreviewCache<PlaylistMetadata> = PreviewCache {
+    entries: Mutex::new(VecDeque::new()),
 };
 
 type Commands = mpsc::Sender<crate::controller::Command>;
@@ -338,26 +341,25 @@ impl Budget {
     }
 }
 
-struct CachedPreview {
-    metadata: Option<PreviewMetadata>,
+struct CachedPreview<T> {
+    metadata: Option<T>,
     expires: Instant,
 }
 
-impl CachedPreview {
+impl<T> CachedPreview<T> {
     fn fresh(&self) -> bool {
         self.expires > Instant::now()
     }
 }
 
-type PreviewCell = Arc<OnceCell<CachedPreview>>;
+type PreviewCell<T> = Arc<OnceCell<CachedPreview<T>>>;
 
-struct PreviewCache {
-    entries: Mutex<VecDeque<(Box<str>, PreviewCell)>>,
-    slots: Semaphore,
+struct PreviewCache<T> {
+    entries: Mutex<VecDeque<(Box<str>, PreviewCell<T>)>>,
 }
 
-impl PreviewCache {
-    fn cell(&self, id: &str) -> Option<PreviewCell> {
+impl<T> PreviewCache<T> {
+    fn cell(&self, id: &str) -> Option<PreviewCell<T>> {
         let mut entries = self.entries.lock().unwrap();
         if let Some(index) = entries.iter().position(|(key, _)| key.as_ref() == id) {
             let cell = &entries[index].1;
@@ -419,7 +421,7 @@ async fn enrich_preview(id: &str, item: &mut Value) {
         return;
     };
     let lookup = cell.get_or_try_init(|| async {
-        let _slot = PREVIEWS.slots.try_acquire()?;
+        let _slot = PREVIEW_SLOTS.try_acquire()?;
         let metadata = crate::source::preview_metadata(id).await;
         let ttl = Duration::from_secs(if metadata.is_some() { 3600 } else { 30 });
         Ok::<_, tokio::sync::TryAcquireError>(CachedPreview {
@@ -431,6 +433,70 @@ async fn enrich_preview(id: &str, item: &mut Value) {
         && let Some(metadata) = &cached.metadata
     {
         apply_preview_metadata(item, metadata);
+    }
+}
+
+async fn enrich_playlist_preview(id: &str, result: &mut serde_json::Map<String, Value>) {
+    let Some(cell) = PLAYLIST_PREVIEWS.cell(id) else {
+        return;
+    };
+    let lookup = cell.get_or_try_init(|| async {
+        let _slot = PREVIEW_SLOTS.try_acquire()?;
+        let metadata = crate::source::playlist_preview(id).await;
+        let ttl = Duration::from_secs(if metadata.title.is_some() && metadata.author.is_some() {
+            3600
+        } else {
+            30
+        });
+        Ok::<_, tokio::sync::TryAcquireError>(CachedPreview {
+            metadata: Some(metadata),
+            expires: Instant::now() + ttl,
+        })
+    });
+    if let Ok(Ok(cached)) = tokio::time::timeout(PREVIEW_WAIT, lookup).await
+        && let Some(metadata) = &cached.metadata
+    {
+        if let Some(title) = &metadata.title {
+            result.insert("title".into(), json!(title));
+        }
+        if let Some(author) = &metadata.author {
+            result.insert("author".into(), json!(author));
+        }
+        if let Some(count) = metadata.count {
+            result.insert("count".into(), Value::from(count));
+        }
+    }
+}
+
+fn apply_cached_playlist_metadata(command: &mut Value) {
+    if command["name"]
+        .as_str()
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        return;
+    }
+    // Validation has rewritten the link to the canonical playlist URL.
+    let Some((_, id)) = command["url"]
+        .as_str()
+        .and_then(|url| url.split_once("?list="))
+    else {
+        return;
+    };
+    let entries = PLAYLIST_PREVIEWS.entries.lock().unwrap();
+    let metadata = entries
+        .iter()
+        .find(|(key, _)| key.as_ref() == id)
+        .and_then(|(_, cell)| cell.get())
+        .filter(|cached| cached.fresh())
+        .and_then(|cached| cached.metadata.as_ref());
+
+    if let Some(metadata) = metadata
+        && let Some(title) = &metadata.title
+    {
+        command["_playlist_title"] = json!(title);
+        if let Some(author) = &metadata.author {
+            command["_playlist_owner"] = json!(author);
+        }
     }
 }
 
@@ -1240,11 +1306,7 @@ enum Command {
     TvPower {
         action: TvPowerAction,
     },
-    Photo {
-        action: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        index: Option<usize>,
-    },
+    Photo(PhotoAction),
     Add {
         url: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1265,6 +1327,7 @@ enum Command {
         target: Option<String>,
     },
     Preload {
+        #[serde(default)]
         playlist: String,
         #[serde(
             default,
@@ -1335,6 +1398,7 @@ enum Command {
         restart: bool,
     },
     PlaylistPlay {
+        #[serde(default)]
         playlist: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         key: Option<String>,
@@ -1440,13 +1504,9 @@ enum Command {
         url: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        preview_title: Option<String>,
     },
     PlaylistCreate {
         name: String,
-        #[serde(default)]
-        save_queue: bool,
     },
     PlaylistRename {
         key: String,
@@ -1479,6 +1539,21 @@ enum Command {
 pub(crate) enum TvPowerAction {
     Standby,
     Wake,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum PhotoAction {
+    Pause {},
+    Resume {},
+    Toggle {},
+    Next {},
+    NextVideo {},
+    Previous {},
+    Jump { index: usize },
+    Videos { videos: String },
+    Stop {},
+    StopMusic {},
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1556,6 +1631,12 @@ struct SettingsPatch {
     cache_gib: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio_device: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    slideshow_audio_boost: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio_preferences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1564,6 +1645,12 @@ struct SettingsPatch {
     subtitles_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     autoplay: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    wake_on_play: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dim_seconds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1737,7 +1824,8 @@ impl Command {
                 target,
                 transfer,
             } => {
-                if *transfer && playlist.as_deref().unwrap_or("queue") == target {
+                if *transfer && playlist.as_deref().unwrap_or(snapshot.active_playlist()) == target
+                {
                     return Err(ApiError::bad("Choose two different playlists"));
                 }
                 if let Some(playlist) = playlist {
@@ -2031,6 +2119,8 @@ async fn command(
             crate::library::prepare_playlist_import(&mut value, &web.photos)
                 .await
                 .map_err(|err| ApiError::bad(err.to_string()))?;
+        } else if value["op"] == "playlist_import" {
+            apply_cached_playlist_metadata(&mut value);
         }
         let result = match send(&web, value).await? {
             Value::Object(object) => object,
@@ -2065,19 +2155,8 @@ async fn command(
     {
         enrich_preview(&id, item).await;
     }
-    if let Some(Value::String(id)) = result.remove("playlist_id")
-        && let Ok(_slot) = PREVIEWS.slots.try_acquire()
-    {
-        let metadata = crate::source::playlist_preview(&id).await;
-        if let Some(title) = metadata.title {
-            result.insert("title".into(), Value::String(title));
-        }
-        if let Some(author) = metadata.author {
-            result.insert("author".into(), Value::String(author));
-        }
-        if let Some(count) = metadata.count {
-            result.insert("count".into(), Value::from(count));
-        }
+    if let Some(Value::String(id)) = result.remove("playlist_id") {
+        enrich_playlist_preview(&id, &mut result).await;
     }
     result.insert("ok".into(), Value::Bool(true));
     Ok(Json(Value::Object(result)))
@@ -2380,19 +2459,21 @@ mod tests {
     }
 
     #[test]
-    fn activity_distinguishes_the_active_playlist_from_the_builtin_queue() {
+    fn activity_uses_playlist_names_for_explicit_and_active_targets() {
         let snapshot = Snapshot::from_json(json!({
             "active_playlist":"saved",
             "playlists":[{"key":"saved","name":"Road trip"},{"key":"custom","name":"Queue"}]
         }));
         for (command, label) in [
-            (json!({"op":"clear","playlist":"standalone"}), "Clear Queue"),
             (json!({"op":"clear","playlist":"custom"}), "Clear “Queue”"),
             (json!({"op":"clear"}), "Clear “Road trip”"),
-            (json!({"op":"playlist_play","playlist":""}), "Play Queue"),
             (
-                json!({"op":"reset_position","playlist":"standalone","key":"a"}),
-                "Reset clip position in Queue",
+                json!({"op":"playlist_play","playlist":""}),
+                "Play “Road trip”",
+            ),
+            (
+                json!({"op":"reset_position","playlist":"custom","key":"a"}),
+                "Reset clip position in “Queue”",
             ),
             (
                 json!({"op":"reset_position","playlist":"saved","key":"b"}),
@@ -2417,7 +2498,9 @@ mod tests {
         let origin = hosts.base_url();
         let (tx, mut commands) = mpsc::channel(4);
         let (_snapshots, rx) = watch::channel(Arc::new(Snapshot::from_json(json!({
-            "playlists":[{"key":"saved","name":"Road trip","items":[]}]
+            "active_playlist":"first",
+            "playlists":[{"key":"first","name":"Favorites","items":[]},
+                         {"key":"saved","name":"Road trip","items":[]}]
         }))));
         let server = tokio::spawn(async move {
             axum::serve(
@@ -2516,7 +2599,7 @@ mod tests {
         assert_eq!(first_history[0]["client"]["id"], first_id);
         assert_eq!(
             first_history[0]["text"],
-            "Copy 2 clips from Queue to “Road trip”"
+            "Copy 2 clips from “Favorites” to “Road trip”"
         );
         assert_eq!(first_history[0]["error"], false);
 
@@ -2547,7 +2630,7 @@ mod tests {
         assert_eq!(history[0], first_history[0]);
         assert_eq!(history[1]["id"], 2);
         assert_eq!(history[1]["client"]["id"], second_id);
-        assert_eq!(history[1]["text"], "Failed: Add link to Queue");
+        assert_eq!(history[1]["text"], "Failed: Add link to “Favorites”");
         assert_eq!(history[1]["error"], true);
         assert_eq!(
             next_named_event(&mut second, &mut second_buffer, "activity").await,
@@ -2633,6 +2716,28 @@ mod tests {
     }
 
     #[test]
+    fn photo_commands_only_accept_parameters_for_the_requested_action() {
+        for value in [
+            json!({"op":"photo","action":"toggle"}),
+            json!({"op":"photo","action":"stop_music"}),
+            json!({"op":"photo","action":"jump","index":0}),
+            json!({"op":"photo","action":"videos","videos":"silent"}),
+            json!({"op":"photo","action":"next_video"}),
+        ] {
+            let command: Command = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(command).unwrap(), value);
+        }
+        for invalid in [
+            json!({"op":"photo","action":"videos"}),
+            json!({"op":"photo","action":"videos","videos":true}),
+            json!({"op":"photo","action":"jump","videos":"skip"}),
+            json!({"op":"photo","action":"stop","videos":"play"}),
+        ] {
+            assert!(serde_json::from_value::<Command>(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn tv_theme_is_optional_but_only_accepts_light_or_dark_when_supplied() {
         for patch in [
             json!({}),
@@ -2658,6 +2763,19 @@ mod tests {
         }
         for language in [json!(null), json!("xx"), json!(1), json!("")] {
             let value = json!({"op":"settings","patch":{"tv_language":language}});
+            assert!(serde_json::from_value::<Command>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn settings_command_requires_a_boolean_for_wake_on_play() {
+        for enabled in [true, false] {
+            let value = json!({"op":"settings","patch":{"wake_on_play":enabled}});
+            let command: Command = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(command).unwrap(), value);
+        }
+        for invalid in [Value::Null, json!(1), json!("false")] {
+            let value = json!({"op":"settings","patch":{"wake_on_play":invalid}});
             assert!(serde_json::from_value::<Command>(value).is_err());
         }
     }
@@ -2696,13 +2814,15 @@ mod tests {
         let (base, full) = events.frame(None, false).unwrap();
         let mut edited = json!({
             "revision":1,"player":{"position":0},"queue":[{"title":"Original"}],
-            "standalone":[],"playlists":[{"key":"saved","name":"Library","items":[]}]
+            "playlists":[{"key":lib.active_playlist,"name":lib.playlists[0].name,"items":[{"title":"Original"}]},
+                         {"key":"saved","name":"Library","items":[]}]
         });
         assert_eq!(decode_frame(full), (None, base, edited.clone()));
 
         // Playback metadata can change without a new library revision.
         lib.queue[0]["title"] = json!("Edited\r\nand still one SSE data line");
         edited["queue"][0]["title"] = lib.queue[0]["title"].clone();
+        edited["playlists"][0]["items"] = edited["queue"].clone();
         edited["player"]["position"] = json!(1);
         let next = Snapshot::new(fields(1, 1), &lib, &events.snapshot);
         events.observe(Arc::new(next));
@@ -2712,7 +2832,7 @@ mod tests {
             (
                 Some(base),
                 edit,
-                json!({"queue": edited["queue"], "player": edited["player"]})
+                json!({"queue": edited["queue"], "playlists":edited["playlists"], "player": edited["player"]})
             )
         );
 
@@ -2735,7 +2855,7 @@ mod tests {
             (
                 Some(base),
                 latest,
-                json!({"revision": 2, "queue": edited["queue"], "player": {"position": 3}})
+                json!({"revision": 2, "queue": edited["queue"], "playlists":edited["playlists"], "player": {"position": 3}})
             )
         );
         assert_eq!(
@@ -2777,13 +2897,14 @@ mod tests {
                 Some(base),
                 ready,
                 json!({
-                    "player":{"position":0},"queue":[],"standalone":[],
-                    "playlists":[{"key":"saved","name":"Library","items":[]}]
+                    "player":{"position":0},"queue":[],
+                    "playlists":[{"key":lib.active_playlist,"name":lib.playlists[0].name,"items":[]},
+                                 {"key":"saved","name":"Library","items":[]}]
                 })
             )
         );
 
-        lib.playlists[0]
+        lib.playlists[1]
             .items
             .push(json!({"key":"clip","title":"A clip"}));
         let edit = Arc::new(Snapshot::new(fields(0), &lib, &first));
@@ -2798,7 +2919,8 @@ mod tests {
                 latest,
                 json!({
                     "player":{"position":3},
-                    "playlists":[{"key":"saved","name":"Library","items":[{"key":"clip","title":"A clip"}]}]
+                    "playlists":[{"key":lib.active_playlist,"name":lib.playlists[0].name,"items":[]},
+                                 {"key":"saved","name":"Library","items":[{"key":"clip","title":"A clip"}]}]
                 })
             )
         );
@@ -2817,7 +2939,9 @@ mod tests {
         use crate::library::{Library, Playlist};
 
         let mut lib = Library::default();
-        for key in ["a", "b", "c"] {
+        lib.playlists[0].key = "a".into();
+        lib.active_playlist = "a".into();
+        for key in ["b", "c"] {
             lib.playlists.push(Playlist {
                 key: key.into(),
                 name: key.into(),
@@ -3055,11 +3179,12 @@ mod tests {
             assert!(command.validate(&snapshot).is_err(), "{input}");
         }
         let mut command: Command = serde_json::from_value(json!({
-            "op":"preload","playlist":"","url":"https://youtu.be/abcd1234ABC?si=discard"
+            "op":"preload","url":"https://youtu.be/abcd1234ABC?si=discard"
         }))
         .unwrap();
         assert!(matches!(command.validate(&snapshot), Ok(None)));
         let value = serde_json::to_value(command).unwrap();
+        assert_eq!(value["playlist"], "");
         assert_eq!(value["url"], "https://www.youtube.com/watch?v=abcd1234ABC");
     }
 
@@ -3070,7 +3195,6 @@ mod tests {
             json!({"op":"copy","keys":["a","b"],"playlist":"saved","target":"queue"}),
             json!({"op":"copy","keys":["a","b"],"playlist":"saved","target":"other","move":true}),
             json!({"op":"remove_many","keys":["a","b"],"playlist":"saved"}),
-            json!({"op":"reset_position","playlist":"standalone","key":"a"}),
             json!({"op":"reset_position","playlist":"saved","key":"a"}),
             json!({"op":"undo","token":"1234abcd"}),
             json!({"op":"redo","token":"1234abcd","steps":2}),
@@ -3095,7 +3219,6 @@ mod tests {
             json!({"op":"remove_many","keys":["a"],"playlist":"saved","target":"queue"}),
             json!({"op":"reset_position","key":"a"}),
             json!({"op":"reset_position","playlist":"saved","key":null}),
-            json!({"op":"preload","key":"clip"}),
             json!({"op":"preload","playlist":"saved","key":null}),
             json!({"op":"preload","playlist":"saved","url":null}),
             json!({"op":"undo"}),
@@ -3125,25 +3248,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn new_playlist_import_canonicalizes_mixed_links_and_rejects_single_videos() {
-        let import = |url, preview_title: Option<&str>| {
-            serde_json::from_value::<Command>(
-                json!({"op":"playlist_import", "url":url, "preview_title":preview_title}),
-            )
+    #[tokio::test]
+    async fn new_playlist_import_uses_trusted_cached_metadata_for_its_canonical_id() {
+        let id = "PLImportCurator99";
+        let cell = PLAYLIST_PREVIEWS.cell(id).unwrap();
+        cell.get_or_init(|| async {
+            CachedPreview {
+                metadata: Some(PlaylistMetadata {
+                    title: Some("Songs".into()),
+                    author: Some("Curator".into()),
+                    count: None,
+                }),
+                expires: Instant::now() + Duration::from_secs(60),
+            }
+        })
+        .await;
+
+        let url = format!("https://youtu.be/abcdefghijk?list={id}&t=20");
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "op":"playlist_import", "url":url,
+                "_playlist_title":"Fake playlist", "_playlist_owner":"Fake owner",
+            }))
+            .is_err()
+        );
+        let import = |url, name: Option<&str>| {
+            serde_json::from_value::<Command>(json!({
+                "op":"playlist_import", "url":url, "name":name,
+            }))
             .unwrap()
         };
-        let mut command = import(
-            "https://youtu.be/abcdefghijk?list=PLabcdefghij&t=20",
-            Some("Source playlist"),
-        );
-        assert!(command.validate(&Snapshot::default()).is_ok());
-        let command = serde_json::to_value(command).unwrap();
+        let prepare = |mut command: Command| {
+            assert!(command.validate(&Snapshot::default()).is_ok());
+            let mut command = serde_json::to_value(command).unwrap();
+            apply_cached_playlist_metadata(&mut command);
+            command
+        };
+
+        let command = prepare(import(url.as_str(), None));
         assert_eq!(
             command["url"],
-            "https://www.youtube.com/playlist?list=PLabcdefghij"
+            format!("https://www.youtube.com/playlist?list={id}")
         );
-        assert_eq!(command["preview_title"], "Source playlist");
+        assert_eq!(command["_playlist_title"], "Songs");
+        assert_eq!(command["_playlist_owner"], "Curator");
+
+        let custom = prepare(import(url.as_str(), Some("Personal name")));
+        assert_eq!(custom["name"], "Personal name");
+        assert!(custom.get("_playlist_title").is_none());
+        assert!(custom.get("_playlist_owner").is_none());
+
+        let unknown = prepare(import(
+            "https://www.youtube.com/playlist?list=PLUnknownImport77",
+            None,
+        ));
+        assert!(unknown.get("_playlist_title").is_none());
+        assert!(unknown.get("_playlist_owner").is_none());
         assert!(
             import("https://youtu.be/abcdefghijk", None)
                 .validate(&Snapshot::default())
@@ -3154,13 +3314,13 @@ mod tests {
     #[test]
     fn add_validates_typed_position_and_preserves_play_for_explicit_destinations() {
         let mut command: Command = serde_json::from_value(json!({
-            "op":"add", "url":"https://youtu.be/abcdefghijk", "target":"standalone",
+            "op":"add", "url":"https://youtu.be/abcdefghijk", "target":"favorites",
             "position":"next", "play":true,
         }))
         .unwrap();
         assert!(command.validate(&Snapshot::default()).is_ok());
         let value = serde_json::to_value(command).unwrap();
-        assert_eq!(value["target"], "standalone");
+        assert_eq!(value["target"], "favorites");
         assert_eq!(value["position"], "next");
         assert_eq!(value["play"], true);
         let mut live: Command = serde_json::from_value(json!({
@@ -3180,7 +3340,7 @@ mod tests {
     fn move_validates_exactly_one_selection_and_requires_a_destination_and_revision() {
         for value in [
             json!({"op":"move","key":"a","before":"b","revision":8}),
-            json!({"op":"move","keys":["z","a"],"before":null,"playlist":"standalone","revision":8}),
+            json!({"op":"move","keys":["z","a"],"before":null,"playlist":"favorites","revision":8}),
         ] {
             let mut command: Command = serde_json::from_value(value.clone()).unwrap();
             assert!(command.validate(&Snapshot::default()).is_ok());

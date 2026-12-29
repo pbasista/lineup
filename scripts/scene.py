@@ -66,8 +66,7 @@ def _poll(url, seconds, interval):
 
 
 def _require_idle(snapshot, url):
-    if (snapshot["queue"] or snapshot["standalone"] or snapshot["current"] is not None
-            or snapshot["active_playlist"] or snapshot["playback_active"]
+    if (snapshot["queue"] or snapshot["current"] is not None or snapshot["playback_active"]
             or snapshot["presentation"]["active"] or snapshot["player"]["status"] != "idle"):
         raise RuntimeError(f"Refusing to set up a screenshot on a non-idle LineUp instance at {url}")
 
@@ -77,11 +76,13 @@ def _wait_for_extractor(url):
         if "player" not in snapshot:  # The listening socket can precede the initial snapshot.
             continue
         _require_idle(snapshot, url)
-        if snapshot["playlists"] or snapshot["imports"]:
+        lists = snapshot["playlists"]
+        if (len(lists) != 1 or lists[0]["key"] != snapshot["active_playlist"]
+                or lists[0]["items"] or snapshot["imports"]):
             raise RuntimeError(f"Refusing to modify LineUp at {url}: use a new, empty data directory")
         tools = snapshot["tools"]
         if tools["status"] == "ready":
-            return
+            return lists[0]["key"]
         if tools["status"] == "error":
             raise RuntimeError(f"LineUp's YouTube extractor is not ready: {tools['error']}")
     raise RuntimeError(f"Timed out waiting for LineUp's YouTube extractor at {url}")
@@ -186,12 +187,18 @@ def prepare(url, playlists=PLAYLISTS, title="2002", position=83, volume=0) -> st
         raise ValueError("Supply one or more YouTube playlists and a track title")
     if type(volume) is not int or not 0 <= volume <= 100:
         raise ValueError("LineUp volume must be an integer from 0 to 100")
-    _wait_for_extractor(url)
-    owned = set()
+    initial = _wait_for_extractor(url)
+    owned = {initial}
     for source in playlists:
         playlist = _import_playlist(url, source, owned)
         print(f"Imported {playlist['name']!r} ({len(playlist['items'])} tracks)", flush=True)
     item = _select(playlist, title, source)
+    # Only delete the empty list from the dedicated, freshly initialized library.
+    snapshot = state(url)
+    _require_idle(snapshot, url)
+    if snapshot["active_playlist"] != initial or {p["key"] for p in snapshot["playlists"]} != owned:
+        raise RuntimeError("The screenshot library changed during setup")
+    command(url, "playlist_delete", key=initial)
     # Keep SponsorBlock markers, but never skip across the intended capture time.
     command(url, "settings", patch={"mode": "audio", "volume": volume, "tv_theme": "dark",
                                     "scenes": "auto", "categories": []})

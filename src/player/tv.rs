@@ -31,7 +31,7 @@ use crate::{
 
 use super::{
     Active, Mpv,
-    photos::{self, Layout},
+    photos::{self, Layout, PanMode, PanPosition, PanRate},
     preview::{self, Picture, Scene, Sheet},
     scenes::{FIRST_SAMPLE, History, SAMPLE_INTERVAL, capture_window},
 };
@@ -490,12 +490,16 @@ impl Rect {
     }
 }
 
+type BitmapSource<'a> = (&'a Path, (u32, u32), Rect);
+
 #[derive(PartialEq, Eq)]
 struct Bitmap {
     path: PathBuf,
     w: u32,
     h: u32,
     pixels: Rect,
+    stride: u32,
+    offset: u32,
 }
 
 impl Bitmap {
@@ -517,25 +521,45 @@ impl Bitmap {
             }),
         )
     }
-    fn change(
+    fn change(shown: Option<&Self>, desired: Option<BitmapSource<'_>>) -> Option<Option<Self>> {
+        Self::crop_change(
+            shown,
+            desired.map(|(path, (w, h), pixels)| ((path, (w, h), pixels), w * 4, 0)),
+        )
+    }
+
+    fn crop_change(
         shown: Option<&Self>,
-        desired: Option<(&Path, (u32, u32), Rect)>,
+        desired: Option<(BitmapSource<'_>, u32, u32)>,
     ) -> Option<Option<Self>> {
         match (shown, desired) {
-            (Some(image), Some((path, (w, h), pixels)))
-                if image.path == path && (image.w, image.h) == (w, h) && image.pixels == pixels =>
+            (Some(image), Some(((path, (w, h), pixels), stride, offset)))
+                if image.path == path
+                    && (image.w, image.h) == (w, h)
+                    && image.pixels == pixels
+                    && image.stride == stride
+                    && image.offset == offset =>
             {
                 None
             }
-            (_, Some((path, (w, h), pixels))) => Some(Some(Self {
+            (_, Some(((path, (w, h), pixels), stride, offset))) => Some(Some(Self {
                 path: path.into(),
                 w,
                 h,
                 pixels,
+                stride,
+                offset,
             })),
             (Some(_), None) => Some(None),
             (None, None) => None,
         }
+    }
+
+    async fn submit(&self, id: usize, offset: u32, mpv: &mut Mpv) -> io::Result<()> {
+        let Rect(x, y, dw, dh) = self.pixels;
+        mpv.send(json!({"name":"overlay-add","id":id,"x":x,"y":y,"file":self.path,
+            "offset":offset,"fmt":"bgra","w":self.w,"h":self.h,"stride":self.stride,"dw":dw,"dh":dh})).await?;
+        Ok(())
     }
 }
 
@@ -690,7 +714,7 @@ impl<'a> View<'a> {
         let picker = if presenting {
             None
         } else {
-            PlaylistWindow::new(tv, lang)
+            PlaylistWindow::new(tv)
         };
         let drawer = if let Some(window) = picker {
             Drawer::Playlists(window)
@@ -721,6 +745,137 @@ impl<'a> View<'a> {
         }
         hint.filter(|&i| self.queue.get(i).is_some_and(|item| item["key"] == *key))
             .or_else(|| self.queue.iter().position(|item| item["key"] == *key))
+    }
+}
+
+// Separate from the normal request IDs: a successful movement acknowledgment
+// is not a playback event and should never trigger another pass over the TV.
+const PHOTO_MOVE_REPLY: i64 = -1;
+
+struct NativeViewport {
+    path: PathBuf,
+    pending_load: Option<u64>,
+    pending_pan: Option<u64>,
+    pan_mode: Option<PanMode>,
+    origin: (u32, u32),
+}
+
+#[derive(Default)]
+struct NativePhoto {
+    unavailable: bool,
+    pan_supported: Option<bool>,
+    viewport: Option<NativeViewport>,
+}
+
+impl NativePhoto {
+    async fn show(
+        &mut self,
+        surface: &photos::Surface,
+        position: PanPosition,
+        mpv: &mut Mpv,
+    ) -> io::Result<Option<Duration>> {
+        if let Some(viewport) = &mut self.viewport
+            && viewport.path.as_path() == &*surface.path
+        {
+            if viewport.pending_load.is_some() {
+                return Ok(None);
+            }
+            if self.pan_supported == Some(false) {
+                let (x, y) = surface.drm_origin(position);
+                if viewport.origin != (x, y) {
+                    mpv.write_ipc(&json!({
+                        "command":["lineup-photo-move", x, y],
+                        "request_id":PHOTO_MOVE_REPLY,
+                    }))
+                    .await?;
+                    viewport.origin = (x, y);
+                }
+                return Ok(surface.pan_cadence(position, PanRate::Drm));
+            }
+            if viewport.pan_mode != Some(position.mode) {
+                let [elapsed, interval, reverse, held] = surface.drm_pan_args(position);
+                viewport.pending_pan = Some(
+                    mpv.send(json!([
+                        "lineup-photo-pan",
+                        elapsed,
+                        interval,
+                        reverse,
+                        held
+                    ]))
+                    .await?,
+                );
+                viewport.pan_mode = Some(position.mode);
+            }
+        } else {
+            let (aw, ah) = surface.drm_atlas().expect("DRM photo surface");
+            let (x, y) = surface.drm_origin(position);
+            let (w, h) = surface.size;
+            let pending_load = mpv
+                .send(json!([
+                    "lineup-photo-load",
+                    &*surface.path,
+                    aw,
+                    ah,
+                    w,
+                    h,
+                    x,
+                    y
+                ]))
+                .await?;
+            self.viewport = Some(NativeViewport {
+                path: surface.path.to_path_buf(),
+                pending_load: Some(pending_load),
+                pending_pan: None,
+                pan_mode: None,
+                origin: (x, y),
+            });
+        }
+        // Native motion is clocked by scanout, not by the IPC/update timer.
+        Ok(None)
+    }
+
+    async fn clear(&mut self, mpv: &mut Mpv) -> io::Result<()> {
+        if self.viewport.is_some() {
+            mpv.send(json!(["lineup-photo-clear"])).await?;
+            self.viewport = None;
+        }
+        Ok(())
+    }
+
+    fn reply(&mut self, message: &Value) -> Option<bool> {
+        let success = message["error"] == "success";
+        if message["request_id"] == PHOTO_MOVE_REPLY {
+            if !success
+                && self
+                    .viewport
+                    .as_ref()
+                    .is_some_and(|v| v.pending_load.is_none())
+            {
+                // A VO can be rebuilt in the middle of an audio transition.
+                self.viewport = None;
+                return Some(true);
+            }
+            return Some(false);
+        }
+        let viewport = self.viewport.as_mut()?;
+        let request = Some(message["request_id"].as_u64()?);
+        if viewport.pending_load == request {
+            viewport.pending_load = None;
+            self.unavailable = !success;
+            return Some(true);
+        }
+        if viewport.pending_pan == request {
+            viewport.pending_pan = None;
+            if message["error"] == "error running command" {
+                // The atlas can be lost with an asynchronous VO rebuild.
+                self.viewport = None;
+            } else {
+                // The previous patch can load an atlas but cannot pan it.
+                self.pan_supported = Some(success);
+            }
+            return Some(!success);
+        }
+        None
     }
 }
 
@@ -765,6 +920,8 @@ pub(super) struct Tv {
     attached: bool,
     presenting: bool,
     photos: photos::Layer,
+    native_photo: NativePhoto,
+    photo_motion: Option<(Instant, PanRate)>,
     still: Still,
     photo_hud: Option<PhotoHud<String>>,
     still_hud: Option<hud::StillHud<String>>,
@@ -817,6 +974,8 @@ impl Tv {
             attached: false,
             presenting: false,
             photos: Default::default(),
+            native_photo: Default::default(),
+            photo_motion: None,
             still: Still::default(),
             photo_hud: None,
             still_hud: None,
@@ -825,7 +984,78 @@ impl Tv {
     }
 
     pub(crate) fn photo(&mut self, frame: Option<photos::Frame>) {
+        self.photo_motion = None;
         self.photos.set(frame);
+    }
+
+    pub(super) fn photo_update_at(&self) -> Option<Instant> {
+        self.photo_motion.map(|(at, _)| at)
+    }
+
+    pub(super) async fn stop_photo_updates(&mut self, mpv: &mut Mpv) -> io::Result<()> {
+        self.photo_motion = None;
+        self.native_photo.clear(mpv).await
+    }
+
+    pub(super) async fn photo_vo_lost(&mut self, mpv: &mut Mpv) -> io::Result<()> {
+        self.native_photo.unavailable = false;
+        self.stop_photo_updates(mpv).await
+    }
+
+    pub(super) fn photo_reply(&mut self, message: &Value) -> Option<bool> {
+        self.native_photo.reply(message)
+    }
+
+    pub(super) fn set_photo_hold(&mut self, show: &Value) {
+        let held = show["active"] != true || show["paused"] == true || show["standby"] == true;
+        self.photos.set_pan_held(Instant::now(), held);
+        if held {
+            self.photo_motion = None;
+        }
+    }
+
+    async fn pan_photo(
+        &mut self,
+        now: Instant,
+        held: bool,
+        reduced: bool,
+        rate: PanRate,
+        mpv: &mut Mpv,
+    ) -> io::Result<Option<Duration>> {
+        if matches!(rate, PanRate::Drm) {
+            let visible = self.native_photo.viewport.as_ref().is_some_and(|viewport| {
+                viewport.pending_load.is_none()
+                    && self
+                        .photos
+                        .front
+                        .as_ref()
+                        .is_some_and(|surface| viewport.path.as_path() == &*surface.path)
+            });
+            let Some(position) = self.photos.pan_position(now, held, reduced, visible) else {
+                return Ok(None);
+            };
+            let surface = self.photos.front.as_ref().expect("visible photo");
+            self.native_photo.show(surface, position, mpv).await
+        } else {
+            Ok(self.photos.pan(now, held, reduced, rate))
+        }
+    }
+
+    pub(super) async fn animate_photo(&mut self, now: Instant, mpv: &mut Mpv) -> io::Result<()> {
+        let (_, rate) = self.photo_motion.take().expect("photo update scheduled");
+        self.photo_motion = self
+            .pan_photo(now, false, false, rate, mpv)
+            .await?
+            .map(|d| (now + d, rate));
+        if !matches!(rate, PanRate::Drm)
+            && let Some(surface) = self.photos.front.as_ref()
+            && let Some(image) = self.images[0].as_mut()
+            && image.offset != surface.offset
+        {
+            image.submit(0, surface.offset, mpv).await?;
+            image.offset = surface.offset;
+        }
+        Ok(())
     }
 
     pub(super) fn set_still(&mut self, frame: Option<photos::Frame>) {
@@ -933,6 +1163,8 @@ impl Tv {
         self.marks = Marks::default();
         self.presenting = false;
         self.photos.detach();
+        self.native_photo = NativePhoto::default();
+        self.photo_motion = None;
         self.still.layer.detach();
         self.still.badge = None;
         self.photo_hud = None;
@@ -1146,6 +1378,7 @@ impl Tv {
     }
 
     pub async fn clear_overlays(&mut self, mpv: &mut Mpv) -> io::Result<()> {
+        self.stop_photo_updates(mpv).await?;
         self.start_title.visible = None;
         self.start_title.prepared = None;
         self.photo_hud = None;
@@ -1388,9 +1621,7 @@ impl Tv {
     ) -> io::Result<()> {
         if self.images[id] != image {
             if let Some(image) = &image {
-                let Rect(x, y, dw, dh) = image.pixels;
-                mpv.send(json!({"name":"overlay-add","id":id,"x":x,"y":y,"file":image.path,
-                    "offset":0,"fmt":"bgra","w":image.w,"h":image.h,"stride":image.w * 4,"dw":dw,"dh":dh})).await?;
+                image.submit(id, image.offset, mpv).await?;
             } else {
                 mpv.send(json!(["overlay-remove", id])).await?;
             }
@@ -1444,8 +1675,12 @@ impl Tv {
         }
         let state = view.state;
         let show = &state["presentation"];
+        let now = Instant::now();
         if show["standby"] == true {
-            if !self.ass[BODY_LAYER].0.is_empty()
+            self.photo_motion = None;
+            self.photos.set_pan_held(now, true);
+            if self.native_photo.viewport.is_some()
+                || !self.ass[BODY_LAYER].0.is_empty()
                 || self.failed_ass.iter().any(|&failed| failed)
                 || self.images.iter().any(Option::is_some)
             {
@@ -1453,7 +1688,6 @@ impl Tv {
             }
             return Ok(());
         }
-        let now = Instant::now();
         let tv = view.tv;
         let canvas = view.canvas;
         let theme = view.theme;
@@ -1464,20 +1698,37 @@ impl Tv {
         let pairing = controls && focus == "pairing" && !channel_preview;
         let native = show["video"] == true && matches!(play.video, Video::Ready);
         let gpu = play.gpu;
+        let reduced = reduced(view.settings);
         let requested = self
             .photos
             .layout()
             .unwrap_or_else(|| Layout::parse(text(show, "layout")));
-        let Rect(_, _, w, h) = photo_area(requested, dims, canvas);
-        let target =
-            photos::Target::new((w.max(1), h.max(1)), requested, theme == Theme::Light, gpu);
+        let area = photo_area(requested, dims, canvas);
+        let Rect(_, _, w, h) = if requested == Layout::Pan {
+            // A DRM raster can be stretched at scanout. Crop in the physical
+            // display aspect, then let the VO map it to the full raster.
+            area.fit((canvas.0, canvas.1))
+        } else {
+            area
+        };
+        let size = (w.max(1), h.max(1));
+        let light = theme == Theme::Light;
+        let drm_pan = requested == Layout::Pan
+            && !self.native_photo.unavailable
+            && !gpu
+            && matches!(mpv.output, super::Output::Drm { yu12: true, .. });
+        let target = if drm_pan {
+            photos::Target::drm_pan(size, light)
+        } else {
+            photos::Target::new(size, requested, light, gpu)
+        };
         let shade = self
             .photos
             .update(
                 target,
                 &self.runtime,
                 now,
-                gpu && !controls && !native && !reduced(view.settings),
+                (gpu || requested == Layout::Pan) && !controls && !native && !reduced,
                 cpu_room,
             )
             .await;
@@ -1517,24 +1768,39 @@ impl Tv {
                 Layout::Memories => PhotoMode::Memories,
                 Layout::Music => PhotoMode::Music,
                 Layout::Ambient => PhotoMode::Ambient,
-                Layout::Auto if toast && shade.is_none() => PhotoMode::Track,
+                Layout::Auto | Layout::Pan if toast && shade.is_none() => PhotoMode::Track,
                 _ => PhotoMode::Bare,
             }
         } else {
             PhotoMode::Waiting
         };
 
-        // Bitmap overlay-add layers are always above ASS, regardless of z.
-        // Leave the transport/text drawer clear by displaying only the upper
-        // rows of the existing bitmap: no second surface or pixel blending.
+        // The opaque drawer and toast can cover the native crop without
+        // interrupting motion. Keep clipping legacy bitmaps and keep the
+        // existing software veil ordering during fades.
         let cutoff = match mode {
             PhotoMode::Controls | PhotoMode::ChannelPreview => Some(PHOTO_DRAWER_Y),
             PhotoMode::Track => Some(PHOTO_TRACK_Y),
             _ => None,
         };
-        let raster = surface.and_then(|surface| {
+        let native_pan = drm_pan
+            && (cutoff.is_none() || self.native_photo.pan_supported == Some(true))
+            && shade.is_none()
+            && surface.is_some_and(|surface| surface.drm_atlas().is_some());
+        let rate = if native_pan {
+            PanRate::Drm
+        } else if gpu {
+            PanRate::Gpu
+        } else {
+            PanRate::Software
+        };
+        let motion = self
+            .pan_photo(now, show["paused"] == true, reduced, rate, mpv)
+            .await?;
+        let surface = self.photos.front.as_ref().filter(|_| !native && !pairing);
+        let raster = surface.filter(|_| !native_pan).and_then(|surface| {
             let area = photo_area(surface.layout, dims, canvas);
-            let area = if surface.layout != requested {
+            let area = if surface.layout != requested && surface.layout != Layout::Pan {
                 area.fit(surface.size)
             } else {
                 area
@@ -1543,10 +1809,21 @@ impl Tv {
                 .map(|(pixels, rows)| (surface, pixels, rows))
         });
         let veil_pixels = raster.map(|(_, pixels, _)| pixels);
-        let picture = Bitmap::change(
+        let picture = Bitmap::crop_change(
             self.images[0].as_ref(),
-            raster.map(|(surface, pixels, rows)| (&*surface.path, (surface.size.0, rows), pixels)),
+            raster.map(|(surface, pixels, rows)| {
+                (
+                    (&*surface.path, (surface.size.0, rows), pixels),
+                    surface.stride,
+                    surface.offset,
+                )
+            }),
         );
+        self.photo_motion = motion.filter(|_| native_pan || raster.is_some()).map(|d| {
+            let due = now + d;
+            let at = self.photo_motion.map_or(due, |(at, _)| due.min(at));
+            (at, rate)
+        });
 
         if mode == PhotoMode::Bare {
             self.set_ass(BODY_LAYER, Ass::default(), mpv).await?;
@@ -1564,9 +1841,7 @@ impl Tv {
                 native,
                 ambient,
                 has_image: surface.is_some(),
-                music_available: music.is_some()
-                    || state["current"].is_string()
-                    || !view.queue.is_empty(),
+                music_available: !view.queue.is_empty(),
                 focus: match focus {
                     "music" => PhotoControl::Music,
                     "language" => PhotoControl::Language,
@@ -1632,6 +1907,9 @@ impl Tv {
         }
         if let Some(picture) = picture {
             self.set_image(0, picture, mpv).await?;
+        }
+        if !native_pan {
+            self.native_photo.clear(mpv).await?;
         }
         if let Some(veil) = self.shade_change(5, shade.zip(veil_pixels)) {
             self.set_image(5, veil, mpv).await?;
@@ -1785,6 +2063,7 @@ impl Tv {
         }
         if self.presenting {
             self.presenting = false;
+            self.stop_photo_updates(mpv).await?;
             self.photo_hud = None;
             self.photo_track = None;
             self.reset_sampling();
@@ -2277,7 +2556,7 @@ impl PhotoHud<&str> {
                 p.muted,
                 0,
             );
-            let hint = lang.tr("← / →  Change photo     ↑ / ↓  Focus     Back  Hide");
+            let hint = lang.tr("← / →  Focus     ↑ / ↓  Change photo     Back  Hide");
             ass.text(
                 Rect(630, 666, 596, 28),
                 text_size(hint, 596, 18),
@@ -3166,7 +3445,7 @@ impl<'a> VideoHud<&'a str> {
                 view.drawer.closed() && !queue.is_empty() && queue_index.is_none(),
                 live,
                 live_warning(view.state, live, view.lang),
-                playlist_name(tv, view.lang),
+                text(tv, "playlist_name"),
                 view.lang,
             ),
             transport: match (&view.drawer, queue_index) {
@@ -4106,17 +4385,6 @@ fn focus_index(value: &Value, len: usize) -> Option<usize> {
         .filter(|&i| i < len)
 }
 
-fn playlist_name(tv: &Value, lang: Language) -> &str {
-    if tv["playlist_is_queue"] == true {
-        lang.tr("Queue")
-    } else {
-        tv["playlist_name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| lang.tr("Queue"))
-    }
-}
-
 fn active_playlist(ass: &mut Ass, Rect(x, y, w, h): Rect, name: &str, overlay: Overlay<'_>) {
     let Overlay { p, alpha, .. } = overlay;
     let mid = y + h / 2;
@@ -4150,7 +4418,7 @@ struct PlaylistWindow<'a> {
 }
 
 impl<'a> PlaylistWindow<'a> {
-    fn new(tv: &'a Value, lang: Language) -> Option<Self> {
+    fn new(tv: &'a Value) -> Option<Self> {
         if tv["interacting"] != true || tv["control"] != "playlists" {
             return None;
         }
@@ -4160,7 +4428,7 @@ impl<'a> PlaylistWindow<'a> {
             .saturating_sub(PLAYLIST_ROWS / 2)
             .min(lists.len().saturating_sub(PLAYLIST_ROWS));
         Some(Self {
-            active_name: playlist_name(tv, lang),
+            active_name: text(tv, "playlist_name"),
             rows: &lists[start..(start + PLAYLIST_ROWS).min(lists.len())],
             start,
             focus: focus - start,
@@ -4195,7 +4463,6 @@ impl<'a> PlaylistWindow<'a> {
             rows: std::array::from_fn(|i| {
                 self.rows.get(i).map(|row| PlaylistRow {
                     name: text(row, "name"),
-                    is_queue: row["is_queue"] == true,
                     count: row["count"].as_u64().unwrap_or_default(),
                     active: row["active"] == true,
                     playable: row["playable"] == true,
@@ -4208,7 +4475,6 @@ impl<'a> PlaylistWindow<'a> {
 #[derive(PartialEq, Eq)]
 struct PlaylistRow<S> {
     name: S,
-    is_queue: bool,
     count: u64,
     active: bool,
     playable: bool,
@@ -4241,7 +4507,6 @@ impl<S> PlaylistPicker<S> {
             rows: self.rows.each_ref().map(|row| {
                 row.as_ref().map(|row| PlaylistRow {
                     name: f(&row.name),
-                    is_queue: row.is_queue,
                     count: row.count,
                     active: row.active,
                     playable: row.playable,
@@ -4377,15 +4642,7 @@ impl PlaylistPicker<&str> {
             ass.text(
                 Rect(name_x, name_y, name_width, 30),
                 NAME_SIZE,
-                &fit_playlist_row_name(
-                    if row.is_queue {
-                        lang.tr("Queue")
-                    } else {
-                        row.name
-                    },
-                    name_width,
-                    NAME_SIZE,
-                ),
+                &fit_playlist_row_name(row.name, name_width, NAME_SIZE),
                 if row.playable { p.text } else { p.muted },
                 0,
             );
@@ -5307,7 +5564,7 @@ mod tests {
             entry: None,
             stateful: false,
             decoder_release: None,
-            forced_window: true,
+            window_requested: Some(Instant::now()),
         };
         (runtime, tv, mpv, messages)
     }
@@ -5610,7 +5867,7 @@ mod tests {
     fn playlist_picker_scrolls_without_confusing_the_cursor_with_the_active_list() {
         let mut tv = picker_state();
         let draw = |tv: &Value| {
-            PlaylistWindow::new(tv, Language::En)
+            PlaylistWindow::new(tv)
                 .unwrap()
                 .view_video(Canvas::default(), Theme::Light, true)
                 .draw(Language::En)
@@ -5662,9 +5919,6 @@ mod tests {
     async fn changing_osd_language_refreshes_an_open_picker_and_the_focused_language_control() {
         let (_runtime, mut tv, mut mpv, _messages) = tv_with_ipc(true).await;
         let mut state = json!({"settings":{"tv_language":"en"},"tv":picker_state()});
-        state["tv"]["playlist_is_queue"] = json!(true);
-        state["tv"]["playlists"][0]["is_queue"] = json!(true);
-        state["tv"]["playlists"][1]["name"] = json!("Queue");
         async fn update(tv: &mut Tv, mpv: &mut Mpv, state: &Value) {
             tv.update(
                 state,
@@ -5691,11 +5945,10 @@ mod tests {
         update(&mut tv, &mut mpv, &state).await;
         let ass = &tv.ass[PLAYLIST_LAYER].0;
         assert!(ass.lines().any(|line| line.ends_with("}Listes de lecture")));
-        // The generated Queue heading and row translate, but a saved list
-        // with that exact spelling keeps its original title.
+        // Both views of the active playlist keep its stored title.
         assert_eq!(
             ass.lines().filter(|line| line.ends_with("}Queue")).count(),
-            1
+            2
         );
         let serial = mpv.serial;
         update(&mut tv, &mut mpv, &state).await;
@@ -5724,7 +5977,7 @@ mod tests {
                  "count":12,"playable":true}
             ]
         });
-        let picker = PlaylistWindow::new(&tv, Language::En)
+        let picker = PlaylistWindow::new(&tv)
             .unwrap()
             .view_video(Canvas::default(), Theme::Dark, true)
             .draw(Language::En);
@@ -5749,7 +6002,7 @@ mod tests {
     fn video_playlist_picker_does_not_cover_video_with_unused_rows() {
         let mut tv = picker_state();
         let height = |tv: &Value| {
-            PlaylistWindow::new(tv, Language::En)
+            PlaylistWindow::new(tv)
                 .unwrap()
                 .view_video(Canvas::default(), Theme::Dark, false)
                 .area
@@ -5758,7 +6011,7 @@ mod tests {
         let full = height(&tv);
         tv["playlists"].as_array_mut().unwrap().truncate(1);
         assert!(height(&tv) < full);
-        let picker = PlaylistWindow::new(&tv, Language::En)
+        let picker = PlaylistWindow::new(&tv)
             .unwrap()
             .view_video(Canvas::default(), Theme::Dark, false)
             .draw(Language::En);
@@ -6265,7 +6518,298 @@ mod tests {
             layout: layout.into(),
             transition: String::new(),
             caption: String::new(),
+            interval: None,
         }
+    }
+
+    async fn draw_test_photo(tv: &mut Tv, mpv: &mut Mpv, state: &Value, active: Option<&Active>) {
+        tv.update(
+            state,
+            &[],
+            active,
+            idle_playback(),
+            (320, 180).into(),
+            mpv,
+            StreamInfo::default,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn load_test_pan(tv: &mut Tv, mpv: &mut Mpv, state: &Value) -> u64 {
+        let mut frame = test_frame("pan");
+        frame.interval = Some(Duration::from_secs(8));
+        tv.photo(Some(frame));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            loop {
+                tick.tick().await;
+                draw_test_photo(tv, mpv, state, None).await;
+                if let Some(id) = tv
+                    .native_photo
+                    .viewport
+                    .as_ref()
+                    .and_then(|v| v.pending_load)
+                {
+                    break id;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_pan_survives_refresh_toast_controls_and_vo_restore_without_restarting() {
+        let (_runtime, mut tv, mut mpv, mut messages) = tv_with_ipc(true).await;
+        let mut state = json!({"presentation":{"active":true,"layout":"pan"}});
+        let load_id = load_test_pan(&mut tv, &mut mpv, &state).await;
+        assert!(tv.photo_update_at().is_none());
+        assert_eq!(
+            tv.photo_reply(&json!({"request_id":load_id,"error":"success"})),
+            Some(true)
+        );
+        draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+        let pan_id = tv
+            .native_photo
+            .viewport
+            .as_ref()
+            .and_then(|v| v.pending_pan)
+            .unwrap();
+        assert_eq!(
+            tv.photo_reply(&json!({"request_id":pan_id,"error":"success"})),
+            Some(false)
+        );
+
+        let music = Active::new(json!({"audio":"song.flac","item":{"key":"song","title":"Song"}}));
+        draw_test_photo(&mut tv, &mut mpv, &state, Some(&music)).await;
+        assert!(tv.ass[BODY_LAYER].0.contains("NOW LISTENING"));
+        draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+        assert!(tv.photo_update_at().is_none());
+
+        tv.photos
+            .set_pan_held(Instant::now() + Duration::from_secs(2), true);
+        state["presentation"]["paused"] = json!(true);
+        state["tv"] = json!({"interacting":true,"control":"photos"});
+        for _ in 0..2 {
+            draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+        }
+        assert!(tv.ass[BODY_LAYER].0.contains("Resume"));
+
+        tv.photo_vo_lost(&mut mpv).await.unwrap();
+        draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+        let load_id = tv
+            .native_photo
+            .viewport
+            .as_ref()
+            .and_then(|v| v.pending_load)
+            .unwrap();
+        assert_eq!(
+            tv.photo_reply(&json!({"request_id":load_id,"error":"success"})),
+            Some(true)
+        );
+        draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+
+        state["presentation"]["paused"] = json!(false);
+        state["tv"] = Value::Null;
+        for _ in 0..2 {
+            draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+        }
+        assert!(tv.photo_update_at().is_none());
+
+        state["settings"]["reduced_motion"] = json!(true);
+        for _ in 0..2 {
+            draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+        }
+        assert!(tv.photo_update_at().is_none());
+        drop(mpv);
+
+        let mut commands = Vec::new();
+        while let Some(line) = messages.next_line().await.unwrap() {
+            let value: Value = serde_json::from_str(&line).unwrap();
+            let command = &value["command"];
+            if command[0]
+                .as_str()
+                .is_some_and(|name| name.starts_with("lineup-photo-"))
+            {
+                commands.push(command.clone());
+            }
+            assert!(command["name"] != "overlay-add" || command["id"] != 0);
+        }
+        let [load, start, pause, clear, reload, restore, resume, center] = commands.as_slice()
+        else {
+            panic!("unexpected photo command sequence: {commands:?}");
+        };
+        assert_eq!(load[0], "lineup-photo-load");
+        let interval = 8000;
+        assert_eq!(start, &json!(["lineup-photo-pan", 0, interval, 0, 0]));
+        let elapsed = pause[1].as_u64().unwrap();
+        assert!(elapsed >= 2000);
+        assert_eq!(pause, &json!(["lineup-photo-pan", elapsed, interval, 0, 1]));
+        assert_eq!(clear, &json!(["lineup-photo-clear"]));
+        assert_eq!(reload[0], "lineup-photo-load");
+        assert_eq!(reload[1], load[1]);
+        assert_eq!(restore, pause);
+        assert_eq!(
+            resume,
+            &json!(["lineup-photo-pan", elapsed, interval, 0, 0])
+        );
+        assert_eq!(center, &json!(["lineup-photo-pan", 1, 2, 0, 1]));
+    }
+
+    #[tokio::test]
+    async fn yu12_pan_falls_back_to_integer_moves_or_a_bitmap_on_older_mpv() {
+        for load_supported in [true, false] {
+            let (_runtime, mut tv, mut mpv, mut messages) = tv_with_ipc(true).await;
+            let state = json!({"presentation":{"active":true,"layout":"pan"}});
+            let load_id = load_test_pan(&mut tv, &mut mpv, &state).await;
+            let error = if load_supported {
+                "success"
+            } else {
+                "invalid parameter"
+            };
+            assert_eq!(
+                tv.photo_reply(&json!({"request_id":load_id,"error":error})),
+                Some(true)
+            );
+            draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+            if load_supported {
+                let pan_id = tv
+                    .native_photo
+                    .viewport
+                    .as_ref()
+                    .and_then(|v| v.pending_pan)
+                    .unwrap();
+                assert!(tv.photo_update_at().is_none());
+                assert_eq!(
+                    tv.photo_reply(&json!({"request_id":pan_id,"error":"invalid parameter"})),
+                    Some(true)
+                );
+                draw_test_photo(&mut tv, &mut mpv, &state, None).await;
+            }
+            let at = tv.photo_update_at().unwrap() + Duration::from_secs(4);
+            tv.animate_photo(at, &mut mpv).await.unwrap();
+            drop(mpv);
+
+            let mut load = None;
+            let mut pan = None;
+            let mut moved = None;
+            let mut bitmap = None;
+            while let Some(line) = messages.next_line().await.unwrap() {
+                let value: Value = serde_json::from_str(&line).unwrap();
+                let command = &value["command"];
+                match command[0].as_str() {
+                    Some("lineup-photo-load") => {
+                        assert!(load.replace(command.clone()).is_none());
+                    }
+                    Some("lineup-photo-pan") => {
+                        assert!(pan.replace(command.clone()).is_none());
+                    }
+                    Some("lineup-photo-move") => moved = Some(command.clone()),
+                    _ if command["name"] == "overlay-add" && command["id"] == 0 => {
+                        bitmap = Some(command.clone());
+                    }
+                    _ => {}
+                }
+            }
+            let load = load.expect("one atlas upload attempt");
+            assert_eq!(pan.is_some(), load_supported);
+            if load_supported {
+                let moved = moved.expect("a new viewport, not a second upload");
+                let (x, y) = (moved[1].as_u64().unwrap(), moved[2].as_u64().unwrap());
+                assert_eq!((x | y) & 1, 0);
+                assert!(x > load[6].as_u64().unwrap() && y > load[7].as_u64().unwrap());
+                assert!(bitmap.is_none());
+            } else {
+                let bitmap = bitmap.expect("legacy player still displays the photo");
+                assert_eq!(bitmap["file"], load[1]);
+                assert!(bitmap["offset"].as_u64().unwrap() > 0);
+                assert!(moved.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn photo_pan_reuses_the_atlas_and_leaves_the_paused_drawer_uncovered() {
+        let (_runtime, mut tv, mut mpv, mut messages) = tv_with_ipc(false).await;
+        let mut frame = test_frame("pan");
+        frame.interval = Some(Duration::from_secs(12));
+        tv.photo(Some(frame));
+        let mut state =
+            json!({"presentation":{"active":true,"title":"Photo album","layout":"pan"}});
+        let dims = (320, 180);
+        let display = Display::new(dims, Some(4.0 / 3.0));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            while tv.photo_update_at().is_none() {
+                tick.tick().await;
+                tv.update(
+                    &state,
+                    &[],
+                    None,
+                    idle_playback(),
+                    display,
+                    &mut mpv,
+                    StreamInfo::default,
+                )
+                .await
+                .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let initial = tv.images[0].as_ref().unwrap();
+        assert!(initial.pixels == Rect(0, 0, dims.0, dims.1));
+        assert_eq!((initial.w, initial.h), (240, 180));
+        let path = initial.path.clone();
+        let stride = initial.stride;
+        assert!(stride > initial.w * 4);
+        let offset = initial.offset;
+        let at = tv.photo_update_at().unwrap() + Duration::from_secs(6);
+        tv.animate_photo(at, &mut mpv).await.unwrap();
+        let moved = tv.images[0].as_ref().unwrap();
+        assert_eq!(moved.path, path);
+        assert_eq!(moved.stride, stride);
+        assert!(moved.offset > offset);
+        let offset = moved.offset;
+
+        state["presentation"]["paused"] = json!(true);
+        state["tv"] = json!({"interacting":true,"control":"photos"});
+        tv.update(
+            &state,
+            &[],
+            None,
+            idle_playback(),
+            display,
+            &mut mpv,
+            StreamInfo::default,
+        )
+        .await
+        .unwrap();
+        assert!(tv.photo_update_at().is_none());
+        let paused = tv.images[0].as_ref().unwrap();
+        assert_eq!(paused.path, path);
+        assert_eq!(paused.offset, offset);
+        assert_eq!(paused.stride, stride);
+        let drawer = photo_y(PHOTO_DRAWER_Y, dims, Canvas::for_display(display));
+        assert!(paused.pixels == Rect(0, 0, dims.0, drawer));
+        assert!(tv.ass[BODY_LAYER].0.contains("Resume"));
+
+        drop(mpv);
+        let mut last = Value::Null;
+        while let Some(line) = messages.next_line().await.unwrap() {
+            let response: Value = serde_json::from_str(&line).unwrap();
+            let command = &response["command"];
+            if command["name"] == "overlay-add" && command["id"] == 0 {
+                last = response;
+            }
+        }
+        let crop = &last["command"];
+        assert_eq!(crop["file"], json!(path));
+        assert_eq!(crop["offset"], offset);
+        assert_eq!(crop["stride"], stride);
+        assert_eq!(crop["dh"], drawer);
     }
 
     #[tokio::test]
@@ -6327,7 +6871,7 @@ mod tests {
         let Rect(_, y, _, h) = tv.images[0].as_ref().unwrap().pixels;
         assert!(y + h < card.1);
         assert!(tv.ass[CHANNEL_LAYER].0.contains("Night ferry"));
-        assert!(!tv.ass[0].0.contains("Change photo"));
+        assert!(!tv.ass[0].0.contains("↑ / ↓  Change photo"));
 
         state["tv"] = Value::Null;
         tv.update(
@@ -6845,7 +7389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slideshow_drawer_shows_power_even_when_no_music_can_play() {
+    async fn slideshow_drawer_shows_visible_controls_left_to_right() {
         let (_runtime, mut tv, mut mpv, _messages) = tv_with_ipc(false).await;
         let mut state = json!({
             "presentation":{"active":true,"title":"Photo album","paused":true},
@@ -6860,11 +7404,22 @@ mod tests {
             gpu: false,
             settled: true,
         };
-        for (power, music, interacting) in [
-            ("unavailable", false, true),
-            ("on", false, true),
-            ("on", true, true),
-            ("on", true, false),
+        for (power, music, interacting, expected) in [
+            ("unavailable", false, true, &["Photos", "Language"][..]),
+            ("on", false, true, &["Photos", "Language", "TV power"][..]),
+            (
+                "unavailable",
+                true,
+                true,
+                &["Photos", "Music", "Language"][..],
+            ),
+            (
+                "on",
+                true,
+                true,
+                &["Photos", "Music", "Language", "TV power"][..],
+            ),
+            ("on", true, false, &[][..]),
         ] {
             state["queue"] = if music {
                 json!([{"key":"song"}])
@@ -6885,14 +7440,20 @@ mod tests {
             .await
             .unwrap();
             let ass = &tv.ass[0].0;
+            let labels: Vec<_> = ass
+                .lines()
+                .filter_map(|line| line.rsplit_once('}').map(|(_, label)| label))
+                .filter(|label| matches!(*label, "Photos" | "Music" | "Language" | "TV power"))
+                .collect();
+            assert_eq!(labels, expected);
             let has_label = |text| ass.lines().any(|line| line.ends_with(text));
-            assert_eq!(has_label("}TV power"), interacting && power == "on");
             assert_eq!(has_label("}Standby"), interacting && power == "on");
             assert_eq!(has_label("}Resume"), interacting);
-            assert_eq!(has_label("}Music"), interacting && music);
-            assert_eq!(has_label("}Language"), interacting);
             assert_eq!(has_label("}English"), interacting);
-            assert_eq!(ass.contains("↑ / ↓"), interacting);
+            assert_eq!(
+                has_label("}← / →  Focus     ↑ / ↓  Change photo     Back  Hide"),
+                interacting
+            );
         }
     }
 

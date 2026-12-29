@@ -7,7 +7,7 @@ import { message, t } from './i18n.js';
 /** @typedef {{label:string, client:string, at:number, change_id:string}} Change */
 /** @typedef {{current?: string|null, repeat: 'off'|'one'|'all', repeats: number, repeat_limit: number, reshuffle: boolean}} Playback */
 /** @typedef {{timestamp:number, quick:boolean, retained:boolean, recommended:'video'|'audio', max_height:number, fps:number, recommended_codec?:string|null, tests:object[]}} PlaybackTest */
-/** @typedef {{revision?: number, queue?: Item[], current?: string|null, playlists?: Playlist[], active_playlist?:string, standalone?:Item[], playback?:Record<string, Playback>, history?:{token:string, undo:Change[], redo:Change[]}, settings?: object, player?: object, device?: object, benchmark_history?:PlaybackTest[], benchmark_running?:boolean, benchmark_error?:string, cache?: object, cache_downloads?: Record<string, CachedMedia>, tools?: object, message?: string, imports?: object[], segments?: object[], undo_skip?: boolean, remote?: string, base_url?: string}} Snapshot */
+/** @typedef {{revision?: number, queue?: Item[], current?: string|null, playlists?: Playlist[], active_playlist?:string, playback?:Record<string, Playback>, history?:{token:string, undo:Change[], redo:Change[]}, settings?: object, player?: object, device?: object, benchmark_history?:PlaybackTest[], benchmark_running?:boolean, benchmark_error?:string, cache?: object, cache_downloads?: Record<string, CachedMedia>, tools?: object, message?: string, imports?: object[], segments?: object[], undo_skip?: boolean, remote?: string, base_url?: string}} Snapshot */
 /** @typedef {{id: string, name: string, address: string}} Client */
 /** @typedef {{id: number, at: number, client: Client, text: string, error: boolean, change_id?: string}} ActivityEntry */
 /** @typedef {{snapshot: Snapshot, connection: 'connecting'|'live'|'offline', receivedAt: number, clients: Client[], selfId: string|null, activity: ActivityEntry[]}} ControllerState */
@@ -167,7 +167,7 @@ function mergePlaylists(previous, delta, queue) {
   const byKey = new Map(previous.map((list) => [list.key, list]));
   const lists = [];
   for (const list of delta) {
-    if (typeof list?.key !== 'string' || typeof list.name !== 'string') return null;
+    if (typeof list?.key !== 'string' || !list.key || typeof list.name !== 'string') return null;
     const old = byKey.get(list.key);
     const items = list.items === null ? queue : list.items ?? old?.items;
     if (!Array.isArray(items)) return null;

@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
-use super::{Controller, Phase, media, playback::Status};
+use super::{Controller, Phase, media, playback::Status, queue::Import};
 use crate::{
     immich::Photos,
     library::{
@@ -265,13 +265,11 @@ struct SelectionChange {
 }
 
 fn history_items<'a>(lib: &'a Library, key: &str) -> Option<&'a [Value]> {
-    lib.items_view(if key.is_empty() { "standalone" } else { key })
-        .ok()
+    lib.items_view(key).ok()
 }
 
 fn history_items_mut<'a>(lib: &'a mut Library, key: &str) -> Option<&'a mut Clips> {
-    lib.items(if key.is_empty() { "standalone" } else { key })
-        .ok()
+    lib.items(key).ok()
 }
 
 fn item_key(item: &Value) -> &str {
@@ -351,7 +349,7 @@ impl OptionChange {
     }
 
     fn apply(&self, lib: &mut Library, side: Side) {
-        if !self.playlist.is_empty() && saved(lib, &self.playlist).is_none() {
+        if saved(lib, &self.playlist).is_none() {
             return;
         }
         let p = lib.playback.entry(self.playlist.clone()).or_default();
@@ -447,6 +445,9 @@ impl StructureCapture {
 
     fn delete(&mut self, lib: &Library, key: &str) -> Option<()> {
         let at = lib.playlists.iter().position(|p| p.key == key)?;
+        if lib.playlists.len() == 1 {
+            self.created_after = Some(0);
+        }
         self.deleted = Some(SavedList {
             at,
             list: Playlist {
@@ -538,6 +539,8 @@ struct Structure {
     parked: HashMap<String, Value>,
     options: Option<OptionChange>,
     cursor: Option<(String, (Cursor, Cursor))>,
+    undo_imports: Vec<(usize, Import)>,
+    redo_imports: Vec<(usize, Import)>,
 }
 
 impl Structure {
@@ -546,11 +549,19 @@ impl Structure {
             && self.lists.is_empty()
             && self.options.is_none()
             && self.cursor.is_none()
+            && self.undo_imports.is_empty()
+            && self.redo_imports.is_empty()
     }
 
     fn weight(&self) -> usize {
         self.lists.iter().map(ListDelta::weight).sum::<usize>()
             + self.parked.len()
+            + self
+                .undo_imports
+                .iter()
+                .chain(&self.redo_imports)
+                .map(|(_, job)| job.history_weight())
+                .sum::<usize>()
             + self
                 .playlists
                 .iter()
@@ -815,15 +826,7 @@ impl Controller {
         let op = text(command, "op");
         let lib = &self.lib;
         let key = text(command, "key");
-        let playlist = if matches!(
-            op,
-            "shuffle" | "playlist_options" | "reset_plays" | "playlist_play"
-        ) && command["playlist"].as_str() == Some("")
-        {
-            ""
-        } else {
-            lib.playlist_key(text(command, "playlist"))
-        };
+        let playlist = lib.playlist_key(text(command, "playlist"));
         let mut selection = None;
         let (label, kind) = match op {
             "settings" => {
@@ -941,7 +944,7 @@ impl Controller {
                 (
                     "Reset clip position",
                     Captured::ResumeReset(ResumeReset {
-                        selector: text(command, "playlist").into(),
+                        selector: playlist.into(),
                         key: key.into(),
                         before,
                     }),
@@ -1044,11 +1047,7 @@ impl Controller {
                         } else {
                             structure.cursor = Cursor::capture(lib, playlist);
                         }
-                        if playlist.is_empty() {
-                            "Clear Queue"
-                        } else {
-                            "Clear playlist"
-                        }
+                        "Clear playlist"
                     }
                     "shuffle" => {
                         structure.list(lib, playlist, Copies::None);
@@ -1098,6 +1097,11 @@ impl Controller {
                 let deliberate = before.transport;
                 let inserted_into = before.inserted_into.take();
                 let mut change = before.finish(&self.lib);
+                let cleared = change.removed_import_lists(Side::After);
+                if !cleared.is_empty() {
+                    change.undo_imports =
+                        Import::park(&mut self.imports, &HashSet::new(), &cleared);
+                }
                 if let Some(playlist) = inserted_into
                     && let Some(items) = history_items(&self.lib, &playlist)
                 {
@@ -1295,7 +1299,14 @@ impl Controller {
             });
             change.cursor = cursor;
         }
-        change.record_added_clip(playlist, items, at);
+        // Undo parks a newly created playlist as a whole, including its import.
+        if !change
+            .playlists
+            .iter()
+            .any(|p| p.added && p.key == playlist)
+        {
+            change.record_added_clip(playlist, items, at);
+        }
         // An import can materialize before a clip already in its own batch or
         // in a later edit (even an undone one). Preserve that order on replay.
         let actual = items.get(at + 1).map(item_key);
@@ -1333,19 +1344,12 @@ struct Membership<'a> {
 
 impl<'a> Membership<'a> {
     fn new(lib: &'a Library) -> Self {
-        let lists = std::iter::once(("", ""))
-            .chain(
-                lib.playlists
-                    .iter()
-                    .map(|list| (list.key.as_str(), list.name.as_str())),
-            )
-            .map(|(key, name)| {
-                let clips = history_items(lib, key)
-                    .unwrap()
-                    .iter()
-                    .map(item_key)
-                    .collect();
-                (key, (name, clips))
+        let lists = lib
+            .playlists
+            .iter()
+            .map(|list| {
+                let clips = lib.saved_items(list).iter().map(item_key).collect();
+                (list.key.as_str(), (list.name.as_str(), clips))
             })
             .collect();
         Self { lists }
@@ -1413,9 +1417,9 @@ impl<'a> Membership<'a> {
             }
             _ => return Ok(()),
         }
-        // Membership includes the standalone queue as well as saved playlists.
         ensure!(
-            self.lists.len() <= library::MAX_PLAYLISTS + 1
+            !self.lists.is_empty()
+                && self.lists.len() <= library::MAX_PLAYLISTS
                 && self
                     .lists
                     .values()
@@ -1447,6 +1451,14 @@ impl Change {
 }
 
 impl Structure {
+    fn removed_import_lists(&self, side: Side) -> HashSet<&str> {
+        self.playlists
+            .iter()
+            .filter(|p| !side.restoring(p.added))
+            .map(|p| p.key.as_str())
+            .collect()
+    }
+
     fn removes(&self, playlist: &str, side: Side) -> bool {
         self.playlists
             .iter()
@@ -1469,17 +1481,6 @@ impl Structure {
     }
 
     fn apply(&mut self, lib: &mut Library, photos: &Photos, side: Side) -> Result<()> {
-        for p in self.playlists.iter_mut().rev() {
-            if !side.restoring(p.added)
-                && let Some(at) = lib.playlists.iter().position(|list| list.key == p.key)
-            {
-                p.parked = Some(SavedList {
-                    at,
-                    list: lib.playlists.remove(at),
-                    playback: lib.playback.remove(&p.key),
-                });
-            }
-        }
         for p in &mut self.playlists {
             if side.restoring(p.added) {
                 let SavedList {
@@ -1495,10 +1496,32 @@ impl Structure {
                         .is_some_and(|key| !list.items.iter().any(|item| item_key(item) == key))
                     {
                         playback.current = None;
+                        playback.repeats = 0;
                     }
                     lib.playback.insert(p.key.clone(), playback);
                 }
                 lib.playlists.insert(at.min(lib.playlists.len()), list);
+            }
+        }
+        if self.removes(&lib.active_playlist, side) {
+            let replacement = lib
+                .playlists
+                .iter()
+                .find(|list| !self.removes(&list.key, side))
+                .context("No replacement playlist")?
+                .key
+                .clone();
+            lib.switch_playlist(&replacement)?;
+        }
+        for p in self.playlists.iter_mut().rev() {
+            if !side.restoring(p.added)
+                && let Some(at) = lib.playlists.iter().position(|list| list.key == p.key)
+            {
+                p.parked = Some(SavedList {
+                    at,
+                    list: lib.playlists.remove(at),
+                    playback: lib.playback.remove(&p.key),
+                });
             }
         }
 
@@ -1537,12 +1560,7 @@ impl Structure {
                 }
             }
             if list.placed.iter().any(|p| !side.restoring(p.added)) {
-                let selector = if list.key.is_empty() {
-                    "standalone"
-                } else {
-                    &list.key
-                };
-                lib.clear_missing_cursor(selector)?;
+                lib.clear_missing_cursor(&list.key)?;
             }
         }
         if let Some(options) = &self.options {
@@ -1656,16 +1674,17 @@ impl Controller {
     async fn replay_history(&mut self, action: &mut Action, side: Side) -> Result<()> {
         match &mut action.change {
             Change::Structure(change) => {
-                if change.removes(&self.lib.active_playlist, side) && self.soundtrack.has_playlist()
-                {
-                    self.stop_slides().await?;
+                let detached = change.removes(&self.lib.active_playlist, side);
+                if detached {
+                    self.prepare_playlist_detach().await?;
                 }
                 let live = Selection::capture(self);
                 let old_index = self.lib.index();
-                if live
-                    .key
-                    .as_ref()
-                    .is_some_and(|key| change.detaches(&live.playlist, key, side))
+                if !detached
+                    && live
+                        .key
+                        .as_ref()
+                        .is_some_and(|key| change.detaches(&live.playlist, key, side))
                 {
                     self.remember_position();
                 }
@@ -1675,24 +1694,20 @@ impl Controller {
                 } else {
                     HashSet::new()
                 };
-                let lists: HashSet<_> = change
-                    .playlists
-                    .iter()
-                    .filter(|p| !side.restoring(p.added))
-                    .map(|p| p.key.as_str())
-                    .collect();
-                if !jobs.is_empty() || !lists.is_empty() {
-                    self.cancel_history_imports(&jobs, &lists);
-                }
-
-                let detached = change.removes(&live.playlist, side);
-                if detached {
-                    // The active queue must not be used as storage for a list
-                    // that replay is about to remove.
-                    self.lib.switch_playlist("")?;
-                    self.lib.current = None;
-                }
+                let lists = change.removed_import_lists(side);
+                let parked = Import::park(&mut self.imports, &jobs, &lists);
+                let resumed = if side == Side::Before {
+                    change.redo_imports = parked;
+                    std::mem::take(&mut change.undo_imports)
+                } else {
+                    change.undo_imports = parked;
+                    std::mem::take(&mut change.redo_imports)
+                };
                 change.apply(&mut self.lib, &self.options.photos, side)?;
+                Import::restore(&mut self.imports, resumed);
+                if detached {
+                    self.finish_playlist_detach();
+                }
                 let result = self
                     .restore_history_structure(
                         action.selection.as_ref(),
@@ -1752,8 +1767,8 @@ impl Controller {
                 let mut defaults = None;
                 for (key, values) in fields.iter() {
                     let value = side.get(values).clone().or_else(|| {
-                        let defaults = defaults.get_or_insert_with(Library::default);
-                        defaults.settings.get(key).cloned()
+                        let defaults = defaults.get_or_insert_with(library::defaults);
+                        defaults.get(key).cloned()
                     });
                     if let Some(value) = value {
                         patch.insert(key.clone(), value);
@@ -1847,7 +1862,7 @@ impl Controller {
                 }
             }
         }
-        if !detached && self.lib.index().is_some() {
+        if detached || self.lib.index().is_some() {
             return Ok(());
         }
         if live.key.is_some() {
@@ -2067,18 +2082,22 @@ mod tests {
                 .collect(),
             ..Library::default()
         };
+        let original = lib.active_playlist.clone();
         let mut added = Structure::default();
-        added.record_added_clip("", &lib.queue, 1);
-        added.record_added_clip("", &lib.queue, 2);
+        added.record_added_clip(&original, &lib.queue, 1);
+        added.record_added_clip(&original, &lib.queue, 2);
 
         lib.queue.insert(2, clip("from-import"));
-        added.record_added_clip("", &lib.queue, 2);
-        added.insert_before_placement("", "last", Some("first"), "from-import");
+        added.record_added_clip(&original, &lib.queue, 2);
+        added.insert_before_placement(&original, "last", Some("first"), "from-import");
 
         added.apply(&mut lib, &photos, Side::Before).unwrap();
-        assert_eq!(keys(&lib, ""), ["existing"]);
+        assert_eq!(keys(&lib, &original), ["existing"]);
         added.apply(&mut lib, &photos, Side::After).unwrap();
-        assert_eq!(keys(&lib, ""), ["existing", "first", "from-import", "last"]);
+        assert_eq!(
+            keys(&lib, &original),
+            ["existing", "first", "from-import", "last"]
+        );
     }
 
     #[test]
@@ -2088,16 +2107,17 @@ mod tests {
             queue: ["a", "b", "c", "d"].into_iter().map(clip).collect(),
             ..Library::default()
         };
+        let original = lib.active_playlist.clone();
         let mut swap = Structure {
-            lists: vec![ListDelta::swap(String::new(), "a".into(), "d".into())],
+            lists: vec![ListDelta::swap(original.clone(), "a".into(), "d".into())],
             ..Structure::default()
         };
         lib.queue.swap(0, 3);
         lib.queue.insert(2, clip("from-import"));
         swap.apply(&mut lib, &photos, Side::Before).unwrap();
-        assert_eq!(keys(&lib, ""), ["a", "b", "from-import", "c", "d"]);
+        assert_eq!(keys(&lib, &original), ["a", "b", "from-import", "c", "d"]);
         swap.apply(&mut lib, &photos, Side::After).unwrap();
-        assert_eq!(keys(&lib, ""), ["d", "b", "from-import", "c", "a"]);
+        assert_eq!(keys(&lib, &original), ["d", "b", "from-import", "c", "a"]);
     }
 
     #[test]
@@ -2136,22 +2156,27 @@ mod tests {
         let mut lib = Library::default();
         lib.queue = vec![json!({"key":"a","start":15,"resume":40}), clip("b")].into();
         lib.current = Some("b".into());
+        let original = lib.active_playlist.clone();
         let saved = lib.add_list("Saved", vec![clip("c")]).unwrap();
         let change = ResumeReset {
-            selector: "standalone".into(),
+            selector: original.clone(),
             key: "a".into(),
             before: 40.,
         };
 
-        assert!(lib.reset_position("standalone", "a").unwrap());
+        assert!(lib.reset_position(&original, "a").unwrap());
         lib.switch_playlist(&saved).unwrap();
         assert!(change.replay(&mut lib, Side::Before));
-        assert_eq!(lib.standalone[0]["resume"], 40.);
-        assert_eq!(lib.list_cursor("standalone"), Some("b"));
+        assert_eq!(lib.items_view(&original).unwrap()[0]["resume"], 40.);
+        assert_eq!(lib.list_cursor(&original), Some("b"));
         assert!(change.replay(&mut lib, Side::After));
-        assert!(lib.standalone[0].get("resume").is_none());
+        assert!(
+            lib.items_view(&original).unwrap()[0]
+                .get("resume")
+                .is_none()
+        );
 
-        lib.switch_playlist("").unwrap();
+        lib.switch_playlist(&original).unwrap();
         lib.current = Some("a".into());
         assert!(!change.replay(&mut lib, Side::Before));
         assert!(lib.queue[0].get("resume").is_none());
@@ -2169,10 +2194,11 @@ mod tests {
         let photos = Photos::default();
         let mut lib = Library::default();
         lib.queue = vec![clip("a"), clip("b"), clip("c")].into();
+        let original = lib.active_playlist.clone();
         let saved = lib.add_list("Saved", vec![clip("d")]).unwrap();
 
         let mut capture = StructureCapture::default();
-        capture.list(&lib, "", Copies::None);
+        capture.list(&lib, &original, Copies::None);
         capture.list(&lib, &saved, Copies::None);
         let b = lib.queue.remove(1);
         lib.items(&saved).unwrap().push(b);
@@ -2182,13 +2208,14 @@ mod tests {
         lib.queue[1]["title"] = json!("Resolved after the move");
         lib.queue.push(clip("from-import"));
         change.apply(&mut lib, &photos, Side::Before).unwrap();
-        assert_eq!(keys(&lib, ""), ["a", "b", "c"]);
+        assert_eq!(keys(&lib, &original), ["a", "b", "c"]);
         assert_eq!(keys(&lib, &saved), ["d", "from-import"]);
-        lib.standalone[1]["plays"] = json!(4);
-        lib.standalone[1]["resume"] = json!(18.5);
+        let restored = &mut lib.items(&original).unwrap()[1];
+        restored["plays"] = json!(4);
+        restored["resume"] = json!(18.5);
 
         change.apply(&mut lib, &photos, Side::After).unwrap();
-        assert_eq!(keys(&lib, ""), ["a", "c"]);
+        assert_eq!(keys(&lib, &original), ["a", "c"]);
         assert_eq!(keys(&lib, &saved), ["d", "b", "from-import"]);
         assert_eq!(lib.queue[1]["title"], "Resolved after the move");
         assert_eq!(lib.queue[1]["plays"], 4);
@@ -2202,46 +2229,51 @@ mod tests {
             queue: ["a", "b", "c", "d", "e"].into_iter().map(clip).collect(),
             ..Library::default()
         };
+        let original = lib.active_playlist.clone();
         let saved = lib.add_list("Saved", vec![clip("unrelated")]).unwrap();
         let selected = HashSet::from(["e", "b"]);
         let before = Placement::selected(&lib.queue, &selected, false);
 
         assert!(
-            lib.reorder("standalone", &selected, Some("missing"), Some(0))
+            lib.reorder(&original, &selected, Some("missing"), Some(0))
+                .is_err()
+        );
+        assert!(lib.reorder(&original, &selected, None, Some(99)).is_err());
+        assert!(
+            lib.reorder(&original, &HashSet::from(["a", "absent"]), None, Some(0))
                 .is_err()
         );
         assert!(
-            lib.reorder("standalone", &selected, None, Some(99))
-                .is_err()
-        );
-        assert!(
-            lib.reorder("standalone", &HashSet::from(["a", "absent"]), None, Some(0))
-                .is_err()
-        );
-        assert!(
-            !lib.reorder("standalone", &selected, Some("b"), Some(0))
+            !lib.reorder(&original, &selected, Some("b"), Some(0))
                 .unwrap()
         );
-        assert_eq!(keys(&lib, ""), ["a", "b", "c", "d", "e"]);
+        assert_eq!(keys(&lib, &original), ["a", "b", "c", "d", "e"]);
         assert!(
-            lib.reorder("standalone", &selected, Some("c"), Some(0))
+            lib.reorder(&original, &selected, Some("c"), Some(0))
                 .unwrap()
         );
-        assert_eq!(keys(&lib, ""), ["a", "b", "e", "c", "d"]);
+        assert_eq!(keys(&lib, &original), ["a", "b", "e", "c", "d"]);
 
-        let delta = ListDelta::reorder(String::new(), before, &lib).unwrap();
+        let delta = ListDelta::reorder(original.clone(), before, &lib).unwrap();
         let mut change = Structure {
             lists: vec![delta],
             ..Structure::default()
         };
         lib.switch_playlist(&saved).unwrap();
-        lib.standalone[2]["plays"] = json!(5);
-        lib.standalone.push(clip("from-import"));
+        let previous = lib.items(&original).unwrap();
+        previous[2]["plays"] = json!(5);
+        previous.push(clip("from-import"));
         change.apply(&mut lib, &photos, Side::Before).unwrap();
-        assert_eq!(keys(&lib, ""), ["a", "b", "c", "d", "e", "from-import"]);
+        assert_eq!(
+            keys(&lib, &original),
+            ["a", "b", "c", "d", "e", "from-import"]
+        );
         change.apply(&mut lib, &photos, Side::After).unwrap();
-        assert_eq!(keys(&lib, ""), ["a", "b", "e", "c", "d", "from-import"]);
-        assert_eq!(lib.standalone[2]["plays"], 5);
+        assert_eq!(
+            keys(&lib, &original),
+            ["a", "b", "e", "c", "d", "from-import"]
+        );
+        assert_eq!(lib.items_view(&original).unwrap()[2]["plays"], 5);
         assert_eq!(keys(&lib, &saved), ["unrelated"]);
     }
 
@@ -2284,6 +2316,7 @@ mod tests {
             current: Some("original".into()),
             ..Library::default()
         };
+        let original = lib.active_playlist.clone();
         let saved = lib
             .add_list("Saved", vec![clip("bookmark"), clip("tail")])
             .unwrap();
@@ -2305,7 +2338,7 @@ mod tests {
         change.record_added_clip(&saved, &lib.queue, 1);
 
         change.apply(&mut lib, &photos, Side::Before).unwrap();
-        lib.switch_playlist("").unwrap();
+        lib.switch_playlist(&original).unwrap();
         change.restore_cursor(&mut lib, Side::Before);
         assert_eq!(lib.current.as_deref(), Some("original"));
         assert_eq!(lib.list_cursor(&saved), Some("bookmark"));
@@ -2327,38 +2360,116 @@ mod tests {
             queue: vec![clip("existing"), clip("later")].into(),
             ..Library::default()
         };
+        let original = lib.active_playlist.clone();
         let mut append = Structure::default();
-        append.record_added_clip("", &lib.queue, 1);
+        append.record_added_clip(&original, &lib.queue, 1);
         append.apply(&mut lib, &photos, Side::Before).unwrap();
         lib.queue.push(clip("imported"));
         let mut import = Structure::default();
-        import.record_added_clip("", &lib.queue, 1);
-        append.insert_before_placement("", "later", Some("existing"), "imported");
+        import.record_added_clip(&original, &lib.queue, 1);
+        append.insert_before_placement(&original, "later", Some("existing"), "imported");
 
         import.apply(&mut lib, &photos, Side::Before).unwrap();
         import.apply(&mut lib, &photos, Side::After).unwrap();
         append.apply(&mut lib, &photos, Side::After).unwrap();
-        assert_eq!(keys(&lib, ""), ["existing", "imported", "later"]);
+        assert_eq!(keys(&lib, &original), ["existing", "imported", "later"]);
     }
 
     #[test]
-    fn unfinished_import_replays_only_materialized_clips() {
+    fn unfinished_import_replays_materialized_clips_in_place() {
         let photos = Photos::default();
         let mut lib = Library::default();
         lib.queue = vec![clip("a"), clip("b")].into();
+        let original = lib.active_playlist.clone();
         let mut change = Structure::default();
         lib.queue.insert(1, clip("first"));
-        change.record_added_clip("", &lib.queue, 1);
+        change.record_added_clip(&original, &lib.queue, 1);
         lib.queue.insert(2, clip("second"));
-        change.record_added_clip("", &lib.queue, 2);
+        change.record_added_clip(&original, &lib.queue, 2);
         lib.queue.insert(0, clip("unrelated"));
         lib.queue[2]["plays"] = json!(2);
 
         change.apply(&mut lib, &photos, Side::Before).unwrap();
-        assert_eq!(keys(&lib, ""), ["unrelated", "a", "b"]);
+        assert_eq!(keys(&lib, &original), ["unrelated", "a", "b"]);
         change.apply(&mut lib, &photos, Side::After).unwrap();
-        assert_eq!(keys(&lib, ""), ["unrelated", "a", "first", "second", "b"]);
+        assert_eq!(
+            keys(&lib, &original),
+            ["unrelated", "a", "first", "second", "b"]
+        );
         assert_eq!(lib.queue[2]["plays"], 2);
+    }
+
+    #[test]
+    fn deleting_the_only_playlist_replays_the_same_replacement_and_original_state() {
+        let photos = Photos::default();
+        let mut lib = Library::default();
+        let original = lib.active_playlist.clone();
+        lib.queue = vec![clip("first"), json!({"key":"chosen","plays":4,"resume":27})].into();
+        lib.current = Some("chosen".into());
+        let playback = lib.active_playback_mut();
+        playback.current = Some("chosen".into());
+        playback.repeat = "one".into();
+        playback.repeats = 3;
+
+        let mut capture = StructureCapture::default();
+        capture.delete(&lib, &original).unwrap();
+        lib.remove_playlist(&original).unwrap();
+        let replacement = lib.active_playlist.clone();
+        assert_ne!(replacement, original);
+        assert!(!replacement.is_empty());
+        assert_eq!(lib.playlists[0].name, "Queue");
+
+        let mut change = Change::Structure(capture.finish(&lib));
+        for side in [Side::Before, Side::After, Side::Before] {
+            Membership::new(&lib)
+                .validate(&change, side, &photos)
+                .unwrap();
+            let Change::Structure(structure) = &mut change else {
+                unreachable!();
+            };
+            structure.apply(&mut lib, &photos, side).unwrap();
+            assert_eq!(lib.playlists.len(), 1);
+            if side == Side::Before {
+                assert_eq!(lib.active_playlist, original);
+                assert_eq!(keys(&lib, &original), ["first", "chosen"]);
+                assert_eq!(lib.current.as_deref(), Some("chosen"));
+                assert_eq!(lib.queue[1]["resume"], 27);
+                assert_eq!(lib.queue[1]["plays"], 4);
+                assert_eq!(lib.playback[&original].repeat, "one");
+                assert_eq!(lib.playback[&original].repeats, 3);
+            } else {
+                assert_eq!(lib.active_playlist, replacement);
+                assert!(lib.queue.is_empty());
+                assert!(lib.current.is_none());
+                assert!(!lib.playback.contains_key(&original));
+            }
+        }
+    }
+
+    #[test]
+    fn redoing_an_active_deletion_keeps_the_surviving_playlists_bookmark() {
+        let photos = Photos::default();
+        let mut lib = Library::default();
+        let original = lib.active_playlist.clone();
+        lib.queue = vec![clip("old")].into();
+        lib.current = Some("old".into());
+        let survivor = lib
+            .add_list("Saved", vec![json!({"key":"new","resume":72})])
+            .unwrap();
+        lib.playback.entry(survivor.clone()).or_default().current = Some("new".into());
+        let mut capture = StructureCapture::default();
+        capture.delete(&lib, &original).unwrap();
+        lib.remove_playlist(&original).unwrap();
+        assert_eq!(lib.active_playlist, survivor);
+        let mut change = capture.finish(&lib);
+        change.apply(&mut lib, &photos, Side::Before).unwrap();
+        lib.switch_playlist(&original).unwrap();
+
+        change.apply(&mut lib, &photos, Side::After).unwrap();
+        assert_eq!(lib.active_playlist, survivor);
+        assert_eq!(lib.current.as_deref(), Some("new"));
+        assert_eq!(lib.queue[0]["resume"], 72);
+        assert!(lib.items_view(&original).is_err());
     }
 
     #[test]
@@ -2370,7 +2481,7 @@ mod tests {
         let key = lib.add_list("Mixed", vec![photo, clip("public")]).unwrap();
         let mut capture = StructureCapture::default();
         capture.delete(&lib, &key).unwrap();
-        lib.playlists.clear();
+        lib.remove_playlist(&key).unwrap();
         let mut change = capture.finish(&lib);
 
         // Permission change prunes both in-memory lists and payloads parked in history.
@@ -2390,7 +2501,7 @@ mod tests {
     fn imported_playlists_replay_in_original_order() {
         let photos = Photos::default();
         let mut lib = Library::default();
-        let existing = lib.add_list("Existing", Vec::new()).unwrap();
+        let existing = lib.active_playlist.clone();
         let capture = StructureCapture {
             created_after: Some(1),
             ..StructureCapture::default()
@@ -2410,7 +2521,7 @@ mod tests {
         let mut lib = Library::default();
         lib.queue = vec![clip("removed")].into();
         let mut capture = StructureCapture::default();
-        capture.list(&lib, "", Copies::One("removed"));
+        capture.list(&lib, &lib.active_playlist, Copies::One("removed"));
         lib.queue.clear();
         let remove = Change::Structure(capture.finish(&lib));
         lib.queue.extend((0..LIMIT).map(|i| clip(&i.to_string())));

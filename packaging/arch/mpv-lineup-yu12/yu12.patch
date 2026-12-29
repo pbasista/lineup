@@ -18,7 +18,7 @@
      uint64_t size;
      uint32_t handle;
      uint8_t *map;
-@@ -118,16 +120,23 @@
+@@ -118,16 +120,24 @@
      void *handler_data[2];
  };
  
@@ -34,6 +34,7 @@
 +    unsigned int osd_plane_mask;
 +    bool osd_plane_recheck;
 +    void (*revoke_scanout)(struct vo_drm_state *drm);
++    void (*prepare_vt_acquire)(struct vo_drm_state *drm);
      struct drm_hdr hdr;
      struct drm_mode mode;
      struct drm_opts *opts;
@@ -42,6 +43,24 @@
      struct pl_color_space colorspace;
      struct mp_log *log;
      struct mp_present *present;
+@@ -144,6 +154,9 @@
+     bool redraw;
+     bool vt_switcher_active;
+     bool waiting_for_flip;
++    bool poll_flip;  // Dispatch this event in the VO's ordinary event wait.
++    bool async_flip; // Photo presentation, not a video timing sample.
++    int64_t flip_time_ns;
+ 
+     char *card_path;
+     int card_no;
+@@ -151,6 +164,7 @@
+     int wakeup_pipe[2];
+ 
+     uint32_t crtc_id;
++    uint32_t src_x, src_y; // 16.16 KMS coordinates
+     uint32_t height;
+     uint32_t width;
+ };
 --- a/video/out/drm_common.c
 +++ b/video/out/drm_common.c
 @@ -100,7 +100,8 @@
@@ -54,20 +73,44 @@
          {"drm-draw-surface-size", OPT_SIZE_BOX(draw_surface_size)},
          {"drm-vrr-enabled", OPT_CHOICE(vrr_enabled,
              {"no", 0}, {"yes", 1}, {"auto", -1})},
-@@ -194,7 +195,11 @@
+@@ -194,7 +195,14 @@
  {
      struct vo_drm_state *drm = data;
      MP_VERBOSE(drm, "Acquiring VT\n");
 -    vo_drm_acquire_crtc(drm);
-+    if (vo_drm_acquire_crtc(drm) && drm->osd_planes[0]) {
-+        drm->osd_plane_recheck = true;
-+        drm->redraw = true;
-+        drm->vo->want_redraw = true;
++    if (vo_drm_acquire_crtc(drm)) {
++        drm->flip_time_ns = 0;
++        if (drm->prepare_vt_acquire || drm->osd_planes[0]) {
++            drm->osd_plane_recheck = drm->osd_planes[0] != NULL;
++            drm->redraw = true;
++            vo_redraw(drm->vo);
++        }
 +    }
  }
  
  static void vt_switcher_acquire(struct vt_switcher *s,
-@@ -399,9 +404,11 @@
+@@ -324,6 +332,9 @@
+                 mp_strerror(errno));
+     }
+ 
++    if (drm->prepare_vt_acquire)
++        drm->prepare_vt_acquire(drm);
++
+     struct drm_atomic_context *atomic_ctx = drm->atomic_context;
+ 
+     if (!drm_atomic_save_old_state(atomic_ctx))
+@@ -372,8 +383,8 @@
+ 
+     drm_object_set_property(request, atomic_ctx->draw_plane, "FB_ID",   drm->fb->id);
+     drm_object_set_property(request, atomic_ctx->draw_plane, "CRTC_ID", drm->crtc_id);
+-    drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_X",   0);
+-    drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_Y",   0);
++    drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_X",   drm->src_x);
++    drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_Y",   drm->src_y);
+     drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_W",   drm->width << 16);
+     drm_object_set_property(request, atomic_ctx->draw_plane, "SRC_H",   drm->height << 16);
+     drm_object_set_property(request, atomic_ctx->draw_plane, "CRTC_X",  0);
+@@ -399,9 +410,11 @@
  {
      if (!drm->active)
          return;
@@ -80,7 +123,7 @@
          return;
  
      bool success = true;
-@@ -412,16 +419,32 @@
+@@ -412,16 +425,32 @@
          success = false;
      }
  
@@ -114,7 +157,53 @@
          }
      }
  
-@@ -1142,13 +1165,15 @@
+@@ -986,19 +1015,40 @@
+     struct vo_drm_state *drm = data;
+ 
+     int64_t ust = MP_TIME_S_TO_NS(sec) + MP_TIME_US_TO_NS(usec);
+-    present_sync_update_values(drm->present, ust, msc);
+-    present_sync_swap(drm->present);
++    if (drm->async_flip) {
++        // KMS timestamps use CLOCK_MONOTONIC, whereas mp_time_ns() may use
++        // CLOCK_MONOTONIC_RAW. Translate the timestamp by its age, and use
++        // the receipt time for drivers without a usable monotonic timestamp.
++        struct timespec ts;
++        drm->flip_time_ns = mp_time_ns();
++        if (!clock_gettime(CLOCK_MONOTONIC, &ts)) {
++            int64_t age = MP_TIME_S_TO_NS(ts.tv_sec) + ts.tv_nsec - ust;
++            if (age >= 0 && age < MP_TIME_S_TO_NS(1))
++                drm->flip_time_ns -= age;
++        }
++    } else {
++        present_sync_update_values(drm->present, ust, msc);
++        present_sync_swap(drm->present);
++    }
++    drm->async_flip = false;
++    drm->poll_flip = false;
+     drm->waiting_for_flip = false;
+ }
+ 
+ static void vo_drm_poll_events(struct vo_drm_state *drm, int64_t timeout_ns,
+                                bool wakeups)
+ {
+-    struct pollfd fds[2] = {
++    struct pollfd fds[] = {
+         { .events = POLLIN, .fd = drm->vt_switcher_active ? vt_switcher_pipe[0] : -1 },
+-        { .events = POLLIN, .fd = drm->wakeup_pipe[0] },
++        { .events = POLLIN, .fd = wakeups ? drm->wakeup_pipe[0] : -1 },
++        { .events = POLLIN, .fd = drm->poll_flip ? drm->fd : -1 },
+     };
+-    mp_poll(fds, wakeups ? 2 : 1, timeout_ns);
++    mp_poll(fds, MP_ARRAY_SIZE(fds), timeout_ns);
++    if (fds[2].revents & POLLIN) {
++        int ret = drmHandleEvent(drm->fd, &drm->ev);
++        if (ret)
++            MP_ERR(drm, "drmHandleEvent failed: %i\n", ret);
++    }
+     if (fds[0].revents & POLLIN)
+         vt_switcher_handle_event(&drm->vt_switcher);
+     if (fds[1].revents & POLLIN)
+@@ -1142,13 +1192,15 @@
      if (!drm)
          return;
  
@@ -131,7 +220,7 @@
      if (drm->vt_switcher_active)
          vt_switcher_destroy(&drm->vt_switcher);
  
-@@ -1164,6 +1189,8 @@
+@@ -1164,6 +1216,8 @@
      }
      if (drm->atomic_context)
          drm_atomic_destroy_context(drm->atomic_context);
@@ -175,7 +264,7 @@
  #include "sub/osd.h"
  #include "video/fmt-conversion.h"
  #include "video/mp_image.h"
-@@ -36,23 +49,194 @@
+@@ -36,23 +49,221 @@
  #include "video/sws_utils.h"
  #include "vo.h"
  
@@ -229,7 +318,7 @@
 +};
 +
 +struct osd_buffer {
-     struct framebuffer *fb;
++    struct framebuffer *fb;
 +    uint32_t format;
 +    // The regions written last time, in framebuffer rather than display
 +    // coordinates. Everywhere else is still transparent.
@@ -292,8 +381,29 @@
 +    struct async_osd_buffer buffers[DRM_OSD_PLANES][VO_MAX_SWAPCHAIN_DEPTH + 5];
 +};
 +
++// Queued and scanned-out frames retain the immutable atlas independently of
++// the current photo, with their own source rectangles.
++struct photo_atlas {
++    unsigned int refs;
+     struct framebuffer *fb;
++    bool aligned_only;
++};
++
++struct photo_crop {
++    uint32_t x, y; // 16.16
++    int w, h;
++};
++
++struct photo_pan {
++    int64_t anchor_ns, elapsed_ms, interval_ms;
++    bool enabled, reverse, held;
++};
++
 +struct drm_frame {
 +    struct framebuffer *video;
++    struct photo_atlas *photo;
++    struct photo_crop crop;
++    bool photo_software_osd;
 +    struct osd_scanout overlay;
 +    struct osd_slot *osd_slot;
 +    // Keep the existing VO snapshot until KMS accepts the flip, and keep the
@@ -339,6 +449,12 @@
 +    struct drm_frame fb_queue[VO_MAX_SWAPCHAIN_DEPTH + 1];
      unsigned int fb_queue_len;
 +    struct scanout_lease scanout;
++    bool flip_pending;
++    struct photo_atlas *photo;
++    struct photo_crop photo_crop;
++    struct photo_pan photo_pan;
++    bool photo_visible;
++    int64_t photo_vsync_ns, photo_step_ns, photo_retry_ns;
  
      uint32_t drm_format;
      enum mp_imgfmt imgfmt;
@@ -376,7 +492,7 @@
      struct mp_rect src;
      struct mp_rect dst;
      struct mp_osd_res osd;
-@@ -61,41 +245,247 @@
+@@ -61,41 +272,261 @@
      struct framebuffer **bufs;
      int front_buf;
      int buf_count;
@@ -465,7 +581,9 @@
 +        struct copy_job *j = &q->jobs[n];
 +        if (j->state != COPY_RUNNING)
 +            clear_job(j);
-+    }
+     }
+-    if (fb->id) {
+-        drmModeRmFB(fd, fb->id);
 +    for (int n = 0; n < PREFETCH_COUNT; n++) {
 +        struct copy_job *j = &q->jobs[n];
 +        if (j->state == COPY_FREE)
@@ -474,8 +592,8 @@
 +            mp_cond_wait(&q->wakeup, &q->lock);
 +        clear_job(j);
      }
--    if (fb->id) {
--        drmModeRmFB(fd, fb->id);
+-    if (fb->handle) {
+-        drmModeDestroyDumbBuffer(fd, fb->handle);
 +    mp_mutex_unlock(&q->lock);
 +}
 +
@@ -508,6 +626,20 @@
 +    if (*slot)
 +        atomic_fetch_sub_explicit(&(*slot)->refs, 1, memory_order_release);
 +    *slot = NULL;
++}
++
++static struct photo_atlas *ref_photo(struct photo_atlas *photo)
++{
++    if (photo)
++        photo->refs++;
++    return photo;
++}
++
++static void unref_photo(struct photo_atlas **photo)
++{
++    if (*photo && !--(*photo)->refs)
++        talloc_free(*photo);
++    *photo = NULL;
 +}
 +
 +static uint32_t scanout_le32(uint32_t word)
@@ -562,9 +694,7 @@
 +        (st.st_mode & 07777) == 0600 && st.st_size == sizeof(*shared))
 +    {
 +        shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-     }
--    if (fb->handle) {
--        drmModeDestroyDumbBuffer(fd, fb->handle);
++    }
 +    close(fd);
 +    if (shared == MAP_FAILED)
 +        return;
@@ -643,7 +773,7 @@
      switch (drm->opts->drm_format) {
      case DRM_OPTS_FORMAT_XRGB2101010:
          p->drm_format = DRM_FORMAT_XRGB2101010;
-@@ -117,6 +507,10 @@
+@@ -117,6 +548,10 @@
          p->drm_format = DRM_FORMAT_YUYV;
          p->imgfmt = pixfmt2imgfmt(AV_PIX_FMT_YUYV422);
          break;
@@ -654,7 +784,7 @@
      default:
          if (drm->opts->drm_format != DRM_OPTS_FORMAT_XRGB8888) {
              MP_VERBOSE(vo, "Requested format not supported by VO, "
-@@ -126,23 +520,111 @@
+@@ -126,23 +561,111 @@
          p->imgfmt = IMGFMT_BGR0;
          break;
      }
@@ -697,7 +827,14 @@
 +    }
 +    return img;
 +}
-+
+ 
+-    // create framebuffer object for the dumb-buffer
+-    int ret = drmModeAddFB2(fb->fd, fb->width, fb->height,
+-                            p->drm_format,
+-                            (uint32_t[4]){fb->handle, 0, 0, 0},
+-                            (uint32_t[4]){fb->stride, 0, 0, 0},
+-                            (uint32_t[4]){0, 0, 0, 0},
+-                            &fb->id, 0);
 +static struct framebuffer *setup_framebuffer(struct vo *vo, void *owner,
 +                                             int w, int h, uint32_t format)
 +{
@@ -751,14 +888,7 @@
 +        mp_msg(vo->log, log_level, "Invalid dumb framebuffer pitch or size\n");
 +        goto err;
 +    }
- 
--    // create framebuffer object for the dumb-buffer
--    int ret = drmModeAddFB2(fb->fd, fb->width, fb->height,
--                            p->drm_format,
--                            (uint32_t[4]){fb->handle, 0, 0, 0},
--                            (uint32_t[4]){fb->stride, 0, 0, 0},
--                            (uint32_t[4]){0, 0, 0, 0},
--                            &fb->id, 0);
++
 +    int ret = drmModeAddFB2(fb->fd, fb->width, fb->height, format,
 +                            handles, fb->pitches, fb->offsets, &fb->id, 0);
      if (ret) {
@@ -775,7 +905,7 @@
          goto err;
      }
  
-@@ -150,134 +632,1562 @@
+@@ -150,134 +673,1736 @@
      fb->map = mmap(0, fb->size, PROT_READ | PROT_WRITE, MAP_SHARED,
                      drm->fd, offset);
      if (fb->map == MAP_FAILED) {
@@ -855,7 +985,9 @@
 +    struct priv *p = vo->priv;
 +    struct scanout_lease *s = &p->scanout;
 +    struct vo_drm_state *drm = vo->drm;
-+    if (!s->configured)
++    // The lease describes an uncropped primary from the playback pool. Photo
++    // pixels are immutable; the screenshot reader uses the KMS crop instead.
++    if (!s->configured || frame->photo)
 +        return;
 +
 +    uint32_t expected = reap_scanout(s);
@@ -1111,7 +1243,7 @@
 +    return 0;
 +}
 +
-+static int atomic_flip(struct vo *vo, struct framebuffer *fb,
++static int atomic_flip(struct vo *vo, struct framebuffer *fb, const struct photo_crop *crop,
 +                       const struct osd_scanout *overlay, uint32_t flags)
 +{
 +    struct priv *p = vo->priv;
@@ -1122,16 +1254,19 @@
 +    int ret = drm_object_set_property(p->flip_request, plane, "FB_ID", fb->id);
 +    if (ret < 0)
 +        return ret;
-+    if (fb->width != drm->width || fb->height != drm->height) {
-+        ret = drm_object_set_property(p->flip_request, plane, "SRC_W",
-+                                      (uint64_t)fb->width << 16);
-+        if (ret < 0)
-+            return ret;
-+        ret = drm_object_set_property(p->flip_request, plane, "SRC_H",
-+                                      (uint64_t)fb->height << 16);
-+        if (ret < 0)
-+            return ret;
-+    }
++    uint32_t x = crop ? crop->x : 0, y = crop ? crop->y : 0;
++    uint32_t w = crop ? crop->w : fb->width;
++    uint32_t h = crop ? crop->h : fb->height;
++    if (x != drm->src_x)
++        ret = drm_object_set_property(p->flip_request, plane, "SRC_X", x);
++    if (ret >= 0 && y != drm->src_y)
++        ret = drm_object_set_property(p->flip_request, plane, "SRC_Y", y);
++    if (ret >= 0 && w != drm->width)
++        ret = drm_object_set_property(p->flip_request, plane, "SRC_W", (uint64_t)w << 16);
++    if (ret >= 0 && h != drm->height)
++        ret = drm_object_set_property(p->flip_request, plane, "SRC_H", (uint64_t)h << 16);
++    if (ret < 0)
++        return ret;
 +    for (int n = 0; n < DRM_OSD_PLANES; n++) {
 +        ret = set_osd_plane(vo, n, overlay);
 +        if (ret < 0)
@@ -1139,6 +1274,126 @@
 +    }
 +    return drmModeAtomicCommit(drm->fd, p->flip_request, flags,
 +                               flags & DRM_MODE_PAGE_FLIP_EVENT ? drm : NULL);
++}
++
++static bool photo_viewport(struct framebuffer *fb, int x, int y, int w, int h,
++                           struct photo_crop *out)
++{
++    // The legacy commands take even luma coordinates and dimensions.
++    if ((x | y | w | h) & 1 || x < 0 || y < 0 || w < 2 || h < 2 ||
++        w > fb->width || h > fb->height || x > fb->width - w || y > fb->height - h)
++        return false;
++    *out = (struct photo_crop){(uint32_t)x << 16, (uint32_t)y << 16, w, h};
++    return true;
++}
++
++static uint32_t photo_offset(double offset, bool aligned)
++{
++    if (aligned)
++        return ((lround(offset) + 1) & ~1L) << 16;
++    return lround(offset * 65536.0);
++}
++
++static struct photo_crop photo_crop_at(struct vo *vo, int64_t time_ns,
++                                       bool software, bool *moving)
++{
++    struct priv *p = vo->priv;
++    struct photo_crop crop = p->photo_crop;
++    const struct photo_pan *pan = &p->photo_pan;
++    if (moving)
++        *moving = false;
++    if (!pan->enabled)
++        return crop;
++
++    double elapsed = pan->elapsed_ms;
++    if (!pan->held)
++        elapsed += MP_TIME_NS_TO_MS(MPMAX(0, time_ns - pan->anchor_ns));
++    double phase;
++    if (pan->interval_ms) {
++        phase = MPMIN(elapsed / pan->interval_ms, 1.0);
++    } else {
++        double time = fmod(elapsed / 20000.0, 2.0);
++        phase = 1.0 - fabs(1.0 - time);
++    }
++    phase = phase * phase * (3.0 - 2.0 * phase);
++    if (pan->reverse)
++        phase = 1.0 - phase;
++
++    const struct framebuffer *fb = p->photo->fb;
++    int x = fb->width - crop.w, y = fb->height - crop.h;
++    const drmModeModeInfo *mode = &vo->drm->mode.mode;
++    bool aligned = software || p->photo->aligned_only;
++    // VC4's PPF upscaler can use fractional phase; unity scaling cannot.
++    crop.x = photo_offset(x * phase, aligned || crop.w >= mode->hdisplay);
++    crop.y = photo_offset(y * phase, aligned || crop.h >= mode->vdisplay);
++    if (moving)
++        *moving = (x || y) && !pan->held &&
++                  (!pan->interval_ms || elapsed < pan->interval_ms);
++    return crop;
++}
++
++static bool load_photo(struct vo *vo, const struct voctrl_lineup_photo *in)
++{
++    struct vo_drm_state *drm = vo->drm;
++    struct priv *p = vo->priv;
++    int w = in->atlas_w, h = in->atlas_h;
++    // 2048 is the maximum framebuffer edge on VC4.
++    if (p->drm_format != DRM_FORMAT_YUV420 || !drm->active || !vo->config_ok ||
++        in->path[0] != '/' || w < 2 || h < 2 || w > 2048 || h > 2048 || ((w | h) & 1))
++        return false;
++
++    struct photo_crop crop;
++    struct framebuffer bounds = {.width = w, .height = h};
++    if (!photo_viewport(&bounds, in->x, in->y, in->w, in->h, &crop))
++        return false;
++    struct photo_crop far = {(uint32_t)(w - in->w) << 16,
++                             (uint32_t)(h - in->h) << 16, in->w, in->h};
++
++    int fd = open(in->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++    if (fd < 0)
++        return false;
++    // libswscale may read up to 16 bytes past plane bounds.
++    size_t bytes = (size_t)w * h * 4 + 64;
++    struct stat st;
++    void *pixels = MAP_FAILED;
++    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)bytes)
++        pixels = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
++    close(fd);
++    if (pixels == MAP_FAILED)
++        return false;
++
++    struct photo_atlas *photo = talloc_zero(drm->fb_ctx, struct photo_atlas);
++    photo->refs = 1;
++    struct framebuffer *fb = photo->fb = setup_framebuffer(vo, photo, w, h, p->drm_format);
++    bool ok = false;
++    if (fb && !atomic_flip(vo, fb, &far, NULL, DRM_MODE_ATOMIC_TEST_ONLY)) {
++        struct mp_image_params rgb = {.imgfmt = IMGFMT_BGRA, .w = w, .h = h,
++                                      .p_w = 1, .p_h = 1};
++        mp_image_params_guess_csp(&rgb);
++        struct mp_image source = {0};
++        mp_image_set_params(&source, &rgb);
++        source.planes[0] = pixels;
++        source.stride[0] = w * 4;
++        struct mp_image dest = framebuffer_image(&p->target_params, fb);
++        struct mp_sws_context *sws = mp_sws_alloc(photo);
++        sws->use_dst_csp = true;
++        ok = mp_sws_scale(sws, &dest, &source) >= 0;
++        talloc_free(sws);
++    }
++    munmap(pixels, bytes);
++    if (!ok) {
++        unref_photo(&photo);
++        return false;
++    }
++
++    MP_VERBOSE(vo, "Scaling %dx%d photo crop from %dx%d YU12 atlas on DRM plane\n",
++               in->w, in->h, w, h);
++    unref_photo(&p->photo);
++    p->photo = photo;
++    p->photo_crop = crop;
++    p->photo_pan = (struct photo_pan){0};
++    vo_redraw(vo);
++    return true;
 +}
 +
 +static void configure_native_surface(struct vo *vo, struct mp_image_params *params)
@@ -1165,7 +1420,7 @@
 +
 +    if (drm->width != w || drm->height != h) {
 +        int idx = prepare_framebuffer(vo, w, h, -1);
-+        if (idx < 0 || atomic_flip(vo, p->bufs[idx], NULL, DRM_MODE_ATOMIC_TEST_ONLY)) {
++        if (idx < 0 || atomic_flip(vo, p->bufs[idx], NULL, NULL, DRM_MODE_ATOMIC_TEST_ONLY)) {
 +            MP_VERBOSE(vo, "Cannot use a %dx%d DRM surface; scaling in software\n", w, h);
 +            return;
 +        }
@@ -1334,9 +1589,7 @@
 +                        2 * frames + frames - 1 + retained);
 +    return ret;
 +}
- 
--    p->front_buf++;
--    p->front_buf %= p->buf_count;
++
 +static bool can_prefetch(struct priv *p, const struct vo_frame *frame)
 +{
 +    return p->prefetch_interval && frame->current && !frame->still &&
@@ -1344,7 +1597,9 @@
 +           fabs(frame->duration - p->prefetch_interval) <= p->prefetch_interval / 100 &&
 +           prefetch_layout(p, frame->current);
 +}
-+
+ 
+-    p->front_buf++;
+-    p->front_buf %= p->buf_count;
 +static int take_prefetched(struct copy_queue *q, uint64_t frame_id, bool usable)
 +{
 +    if (!q)
@@ -1450,7 +1705,14 @@
 +        }
 +    }
 +}
-+
+ 
+-    if (drm->active && buf != NULL) {
+-        if (mpi) {
+-            struct mp_image src = *mpi;
+-            struct mp_rect src_rc = p->src;
+-            src_rc.x0 = MP_ALIGN_DOWN(src_rc.x0, mpi->fmt.align_x);
+-            src_rc.y0 = MP_ALIGN_DOWN(src_rc.y0, mpi->fmt.align_y);
+-            mp_image_crop_rc(&src, src_rc);
 +// Blend a chroma-aligned rectangle using the cached source (or video black).
 +// BGRA is premultiplied; A is scaled to [0, 256] for the base pixel weights.
 +static void blend_yu12_rect(struct mp_image *dst, struct mp_image *src,
@@ -1515,7 +1777,11 @@
 +        }
 +    }
 +}
-+
+ 
+-            mp_image_clear(p->cur_frame, 0, 0, p->cur_frame->w, p->dst.y0);
+-            mp_image_clear(p->cur_frame, 0, p->dst.y1, p->cur_frame->w, p->cur_frame->h);
+-            mp_image_clear(p->cur_frame, 0, p->dst.y0, p->dst.x0, p->dst.y1);
+-            mp_image_clear(p->cur_frame, p->dst.x1, p->dst.y0, p->cur_frame->w, p->dst.y1);
 +static void align_osd_rects(struct osd_compositor *c, int num_active)
 +{
 +    struct mp_rect *active = c->rects;
@@ -1541,17 +1807,12 @@
 +        }
 +        active[count++] = rc;
 +    }
-+
+ 
+-            mp_sws_scale(p->sws, p->cur_frame_cropped, &src);
+-            osd_draw_on_image(vo->osd, p->osd, src.pts, 0, p->cur_frame);
 +    c->num_rects = count;
 +}
- 
--    if (drm->active && buf != NULL) {
--        if (mpi) {
--            struct mp_image src = *mpi;
--            struct mp_rect src_rc = p->src;
--            src_rc.x0 = MP_ALIGN_DOWN(src_rc.x0, mpi->fmt.align_x);
--            src_rc.y0 = MP_ALIGN_DOWN(src_rc.y0, mpi->fmt.align_y);
--            mp_image_crop_rc(&src, src_rc);
++
 +static bool compose_osd(struct osd_compositor *c, struct sub_bitmap_list *osd)
 +{
 +    if (c->image && c->change_id == osd->change_id &&
@@ -1568,20 +1829,14 @@
 +    c->change_id = osd->change_id;
 +    return true;
 +}
- 
--            mp_image_clear(p->cur_frame, 0, 0, p->cur_frame->w, p->dst.y0);
--            mp_image_clear(p->cur_frame, 0, p->dst.y1, p->cur_frame->w, p->cur_frame->h);
--            mp_image_clear(p->cur_frame, 0, p->dst.y0, p->dst.x0, p->dst.y1);
--            mp_image_clear(p->cur_frame, p->dst.x1, p->dst.y0, p->cur_frame->w, p->dst.y1);
++
 +static bool draw_yu12_osd(struct osd_compositor *c, struct mp_image *dst,
 +                          struct mp_image *base, struct mp_rect video,
 +                          struct sub_bitmap_list *osd)
 +{
 +    if (!compose_osd(c, osd))
 +        return false;
- 
--            mp_sws_scale(p->sws, p->cur_frame_cropped, &src);
--            osd_draw_on_image(vo->osd, p->osd, src.pts, 0, p->cur_frame);
++
 +    struct mp_image *overlay = c->image;
 +    for (int n = 0; n < c->num_rects; n++) {
 +        struct mp_rect rc = c->rects[n];
@@ -1596,11 +1851,15 @@
 -            mp_image_clear(p->cur_frame, 0, 0, p->cur_frame->w, p->cur_frame->h);
 -            osd_draw_on_image(vo->osd, p->osd, 0, 0, p->cur_frame);
 +            blend_yu12_rect(dst, NULL, video, overlay, rc);
-+        }
+         }
 +    }
 +    return true;
 +}
-+
+ 
+-        memcpy_pic(buf->map, p->cur_frame->planes[0],
+-                   p->cur_frame->w * BYTES_PER_PIXEL, p->cur_frame->h,
+-                   buf->stride,
+-                   p->cur_frame->stride[0]);
 +static bool osd_rejected(struct priv *p, struct framebuffer *video,
 +                         const struct osd_layout *layout)
 +{
@@ -1612,7 +1871,7 @@
 +        if (mp_rect_w(layout->rects[i]) < mp_rect_w(rejected->rects[i]) ||
 +            mp_rect_h(layout->rects[i]) < mp_rect_h(rejected->rects[i]))
 +            return false;
-+    }
+     }
 +    return true;
 +}
 +
@@ -1643,7 +1902,10 @@
 +    slot->num_rects = 0;
 +    return slot->fb != NULL;
 +}
-+
+ 
+-    if (mpi != p->last_input) {
+-        talloc_free(p->last_input);
+-        p->last_input = mpi;
 +static struct osd_buffer *prepare_osd_buffer(struct vo *vo, int band, struct mp_rect rect)
 +{
 +    struct priv *p = vo->priv;
@@ -1661,7 +1923,7 @@
 +            return slot;
 +        if (!spare || (!spare->fb && fb))
 +            spare = slot;
-+    }
+     }
 +    if (!spare)
 +        return NULL;
 +
@@ -1723,8 +1985,9 @@
 +        }
 +    }
 +    return best;
-+}
-+
+ }
+ 
+-static void enqueue_frame(struct vo *vo, struct framebuffer *fb)
 +static void pack_ar12(uint8_t *dst, const uint8_t *src, int pixels)
 +{
 +    // Round each already-premultiplied BGRA component (including alpha)
@@ -1817,8 +2080,8 @@
 +
 +static struct osd_scanout upload_osd(struct vo *vo, struct framebuffer *video,
 +                                     struct sub_bitmap_list *osd)
-+{
-+    struct priv *p = vo->priv;
+ {
+     struct priv *p = vo->priv;
 +    if (p->uploaded_osd.layout.count && p->upload_id == osd->change_id) {
 +        if (osd_rejected(p, video, &p->uploaded_osd.layout))
 +            return (struct osd_scanout){0};
@@ -1935,7 +2198,10 @@
 +        if (!spare || (!spare->buffer.fb && fb))
 +            spare = b;
 +    }
-+
+ 
+-    struct drm_frame *new_frame = talloc(p, struct drm_frame);
+-    new_frame->fb = fb;
+-    MP_TARRAY_APPEND(p, p->fb_queue, p->fb_queue_len, new_frame);
 +    struct osd_compositor *c = &q->compositor;
 +    struct async_osd_buffer *b = partial ? partial : fit ? fit : spare;
 +    mp_assert(b);
@@ -2035,16 +2301,13 @@
 +                slot->failed = true;
 +                return slot;
 +            }
-         }
++        }
 +    }
 +    slot->scanout = next;
 +    return slot;
-+}
+ }
  
--        memcpy_pic(buf->map, p->cur_frame->planes[0],
--                   p->cur_frame->w * BYTES_PER_PIXEL, p->cur_frame->h,
--                   buf->stride,
--                   p->cur_frame->stride[0]);
+-static void dequeue_frame(struct vo *vo)
 +static MP_THREAD_VOID osd_worker_thread(void *ptr)
 +{
 +    struct osd_worker *q = ptr;
@@ -2074,17 +2337,14 @@
 +            if (q->startup_waiting)
 +                mp_cond_signal(&q->wakeup);
 +        }
-     }
++    }
 +    mp_mutex_unlock(&q->lock);
 +    MP_THREAD_RETURN();
 +}
- 
--    if (mpi != p->last_input) {
--        talloc_free(p->last_input);
--        p->last_input = mpi;
++
 +static struct osd_worker *create_osd_worker(struct vo *vo)
-+{
-+    struct priv *p = vo->priv;
+ {
+     struct priv *p = vo->priv;
 +    struct osd_worker *q = talloc_zero(p, struct osd_worker);
 +    q->vo = vo;
 +    q->num_slots = MP_ARRAY_SIZE(q->slots) - !p->scanout.shared;
@@ -2098,7 +2358,7 @@
 +    if (!mp_thread_create(&q->thread, osd_worker_thread, q)) {
 +        MP_VERBOSE(vo, "DRM asynchronous OSD worker enabled\n");
 +        return q;
-     }
++    }
 +
 +    MP_VERBOSE(vo, "Cannot start DRM OSD worker; drawing OSD inline\n");
 +    mp_cond_destroy(&q->wakeup);
@@ -2107,7 +2367,9 @@
 +    talloc_free(q);
 +    return NULL;
 +}
-+
+ 
+-    talloc_free(p->fb_queue[0]);
+-    MP_TARRAY_REMOVE_AT(p->fb_queue, p->fb_queue_len, 0);
 +static void stop_osd_worker(struct osd_worker *q)
 +{
 +    if (!q)
@@ -2120,8 +2382,8 @@
 +    mp_thread_join(q->thread);
 +    mp_cond_destroy(&q->wakeup);
 +    mp_mutex_destroy(&q->lock);
- }
- 
++}
++
 +static struct osd_slot *ready_osd(struct osd_worker *q, uint64_t epoch,
 +                                  uint64_t generation)
 +{
@@ -2135,8 +2397,9 @@
 +    uint64_t current;
 +    return vo_is_paused_frame(vo, frame) &&
 +           osd_get_ui_generation(vo->osd, &current) && current == generation;
-+}
-+
+ }
+ 
+-static void swapchain_step(struct vo *vo)
 +static bool lock_osd_mailbox(struct osd_worker *q, uint64_t frame,
 +                             uint64_t generation, int64_t deadline)
 +{
@@ -2151,7 +2414,6 @@
 +    return true;
 +}
 +
--static void enqueue_frame(struct vo *vo, struct framebuffer *fb)
 +static bool prepare_async_osd(struct vo *vo, struct vo_frame *frame,
 +                              struct drm_frame *next, bool first_video)
  {
@@ -2258,21 +2520,17 @@
 +    }
 +    return true;
 +}
- 
--    struct drm_frame *new_frame = talloc(p, struct drm_frame);
--    new_frame->fb = fb;
--    MP_TARRAY_APPEND(p, p->fb_queue, p->fb_queue_len, new_frame);
++
 +static struct sub_bitmap_list *render_osd(struct vo *vo, struct mp_osd_res res,
 +                                          struct mp_image *input)
 +{
 +    return osd_render(vo->osd, res, input ? input->pts : 0, 0, mp_draw_sub_formats);
- }
- 
--static void dequeue_frame(struct vo *vo)
++}
++
 +static struct sub_bitmap_list *prepare_osd(struct vo *vo, struct mp_image *input,
 +                                           struct drm_frame *next)
- {
-     struct priv *p = vo->priv;
++{
++    struct priv *p = vo->priv;
 +    refresh_osd_planes(vo);
 +    if (!vo->drm->osd_planes[0])
 +        return render_osd(vo, p->osd, input);
@@ -2288,9 +2546,7 @@
 +        talloc_free(native);
 +        p->native_osd_id = 0;
 +    }
- 
--    talloc_free(p->fb_queue[0]);
--    MP_TARRAY_REMOVE_AT(p->fb_queue, p->fb_queue_len, 0);
++
 +    struct sub_bitmap_list *osd = render_osd(vo, p->display_osd, input);
 +    if (!osd->num_items)
 +        return osd;
@@ -2301,14 +2557,13 @@
 +        p->native_osd_id = osd->num_items ? osd->change_id : 0;
 +    }
 +    return osd;
- }
- 
--static void swapchain_step(struct vo *vo)
++}
++
 +static bool draw_image(struct vo *vo, const struct video_layout *layout,
 +                       struct mp_image *mpi, struct framebuffer *buf,
 +                       bool prefetched, struct sub_bitmap_list *osd)
- {
-     struct priv *p = vo->priv;
++{
++    struct priv *p = vo->priv;
 +    struct mp_image mapped = framebuffer_image(&layout->target, buf);
 +    struct mp_image src;
 +    if (mpi) {
@@ -2334,9 +2589,7 @@
 +        out = p->cur_frame;
 +        mp_image_set_params(out, &mapped.params);
 +    }
- 
--    if (p->fb_queue_len > 0) {
--        dequeue_frame(vo);
++
 +    if (mpi) {
 +        struct mp_image dst = *out;
 +        mp_image_crop_rc(&dst, layout->dst);
@@ -2377,11 +2630,13 @@
 +        }
 +        if (!ok)
 +            MP_WARN(vo, "Failed rendering OSD\n");
-     }
++    }
 +    if (out != &mapped)
 +        mp_image_copy(&mapped, out);
 +    return true;
-+
+ 
+-    if (p->fb_queue_len > 0) {
+-        dequeue_frame(vo);
 +fail:
 +    return false;
 +}
@@ -2395,13 +2650,62 @@
 +static void remove_queued_frame(struct priv *p, unsigned int idx)
 +{
 +    struct framebuffer *video = p->fb_queue[idx].video;
++    struct photo_atlas *photo = p->fb_queue[idx].photo;
 +    unref_osd_slot(&p->fb_queue[idx].osd_slot);
 +    MP_TARRAY_REMOVE_AT(p->fb_queue, p->fb_queue_len, idx);
-+    retire_scanout_video(p, video);
++    if (!photo || video != photo->fb)
++        retire_scanout_video(p, video);
++    unref_photo(&photo);
++}
++
++static void discard_unsubmitted_photos(struct priv *p)
++{
++    // Keep ownership of any atlas still scanned out or submitted to KMS.
++    unsigned int keep = p->flip_pending ? 2 : 1;
++    for (unsigned int n = p->fb_queue_len; n > keep; n--) {
++        if (p->fb_queue[n - 1].photo)
++            remove_queued_frame(p, n - 1);
+     }
++    p->photo_retry_ns = 0;
++}
++
++// If KMS cannot place external OSD on an overlay plane, use the normal
++// compositor on a scratch copy of just this viewport, never on the atlas.
++static bool draw_photo_fallback(struct vo *vo, struct drm_frame *next, struct photo_crop crop)
++{
++    struct priv *p = vo->priv;
++    int x = crop.x >> 16, y = crop.y >> 16;
++    struct mp_image src = framebuffer_image(&p->target_params, next->photo->fb);
++    mp_image_crop(&src, x, y, x + crop.w, y + crop.h);
++    int idx = prepare_framebuffer(vo, src.w, src.h, -1);
++    if (idx < 0)
++        return false;
++    struct video_layout layout = {
++        .src = {0, 0, src.w, src.h},
++        .dst = {0, 0, src.w, src.h},
++        .osd = p->display_osd,
++        .target = src.params,
++    };
++    layout.osd.display_par *= src.w / (double)layout.osd.w * layout.osd.h / src.h;
++    layout.osd.w = src.w;
++    layout.osd.h = src.h;
++    struct sub_bitmap_list *osd = render_osd(vo, layout.osd, NULL);
++    struct framebuffer *fb = p->bufs[idx];
++    bool ok = draw_image(vo, &layout, &src, fb, false, osd);
++    talloc_free(osd);
++    if (!ok)
++        return false;
++
++    next->video = fb;
++    next->crop = crop;
++    next->overlay = (struct osd_scanout){0};
++    next->photo_software_osd = true;
++    p->front_buf = idx;
++    return true;
  }
  
  static bool draw_frame(struct vo *vo, struct vo_frame *frame)
-@@ -285,34 +2195,213 @@
+@@ -285,34 +2410,394 @@
      struct vo_drm_state *drm = vo->drm;
      struct priv *p = vo->priv;
  
@@ -2409,6 +2713,10 @@
 -        goto done;
 +    if (p->scanout.video)
 +        reap_scanout(&p->scanout);
++    bool show_photo = p->photo && !frame->current;
++    if (!show_photo && p->photo_visible)
++        discard_unsubmitted_photos(p);
++    p->photo_visible = show_photo;
 +    if (!drm->active || p->fb_queue_len >= MP_ARRAY_SIZE(p->fb_queue))
 +        return VO_TRUE;
  
@@ -2419,7 +2727,18 @@
 -        fb = get_new_fb(vo);
 -        draw_image(vo, mp_image_new_ref(frame->current), fb);
 +    struct drm_frame next = {0};
-+    if (frame->repeat && !frame->redraw) {
++    if (show_photo) {
++        next.photo = ref_photo(p->photo);
++        next.video = next.photo->fb;
++        refresh_osd_planes(vo);
++        struct sub_bitmap_list *osd = render_osd(vo, p->display_osd, NULL);
++        if (osd->num_items && drm->osd_planes[0])
++            next.overlay = upload_osd(vo, next.video, osd);
++        next.photo_software_osd = osd->num_items && !next.overlay.layout.count;
++        talloc_free(osd);
++    } else if (frame->current && frame->repeat && !frame->redraw &&
++               !p->fb_queue[p->fb_queue_len - 1].photo)
++    {
 +        struct drm_frame *prev = &p->fb_queue[p->fb_queue_len - 1];
 +        next.video = prev->video;
 +        next.overlay = prev->overlay;
@@ -2482,8 +2801,7 @@
 +    flush_copy_queue(p->copy);
 +    // Keep the displayed frame and any flip already in flight. Both use
 +    // DRM-owned buffers and no longer have software fallback references.
-+    unsigned int keep = p->fb_queue[0].video != vo->drm->fb ||
-+                        vo->drm->waiting_for_flip ? 2 : 1;
++    unsigned int keep = p->flip_pending ? 2 : 1;
 +    while (p->fb_queue_len > keep) {
 +        unsigned int idx = p->fb_queue_len - 1;
 +        free_fallback(&p->fb_queue[idx]);
@@ -2501,7 +2819,8 @@
 +    int count = next->layout.count;
 +    if (!count || drm->osd_plane_mask != (1U << count) - 1 ||
 +        active->layout.count != count || active->ar12_mask != next->ar12_mask ||
-+        !framebuffer_matches(frame->video, drm->width, drm->height))
++        (frame->photo ? frame->crop.w != drm->width || frame->crop.h != drm->height
++                      : !framebuffer_matches(frame->video, drm->width, drm->height)))
 +        return false;
 +
 +    for (int n = 0; n < count; n++) {
@@ -2511,14 +2830,21 @@
 +    return true;
 +}
 +
-+static bool queue_flip(struct vo *vo, struct drm_frame *frame)
- {
-     struct vo_drm_state *drm = vo->drm;
++static int queue_flip(struct vo *vo, struct drm_frame *frame, bool asynchronous,
++                      int64_t target, const struct photo_crop *position)
++{
++    struct vo_drm_state *drm = vo->drm;
 +    struct priv *p = vo->priv;
++    if (frame->photo) {
++        frame->crop = position ? *position
++            : photo_crop_at(vo, target, frame->photo_software_osd, NULL);
++        if (frame->photo_software_osd && !draw_photo_fallback(vo, frame, frame->crop))
++            return -ENOMEM;
++    }
 +    struct framebuffer *fb = frame->video;
++    bool cropped = frame->photo && fb == frame->photo->fb;
 +    int ret;
- 
--    drm->fb = frame->fb;
++
 +    if (p->flip_request) {
 +        const uint32_t flags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
 +        refresh_osd_planes(vo);
@@ -2531,17 +2857,29 @@
 +                        p->osd_enospc_retry > OSD_RETRY_READY;
 +        unsigned int ar12 = frame->overlay.ar12_mask;
 +        bool disabled_ar12 = ar12 & ~p->osd_ar12_mask;
++        const struct photo_crop *crop = cropped ? &frame->crop : NULL;
 +        ret = rejected || deferred ? -ENOSPC : disabled_ar12 ? -EINVAL
-+            : atomic_flip(vo, fb, &frame->overlay, flags);
++            : atomic_flip(vo, fb, crop, &frame->overlay, flags);
++        if ((ret == -EINVAL || ret == -ERANGE) && crop && !bounds->count &&
++            ((crop->x | crop->y) & 0xFFFF))
++        {
++            // Other DRM drivers can require integral crop coordinates even
++            // when scaling. Keep the same trajectory, aligned for YU12.
++            frame->photo->aligned_only = true;
++            frame->crop = photo_crop_at(vo, target, false, NULL);
++            ret = atomic_flip(vo, fb, crop, &frame->overlay, flags);
++        }
 +        bool active_layout = ret == -ENOSPC && !rejected && !deferred &&
 +                             matches_active_osd(vo, frame);
-+        if (active_layout) {
++        if (asynchronous && !p->photo_retry_ns && (ret == -EBUSY || active_layout))
++            return -EAGAIN;
++        if (active_layout && !asynchronous) {
 +            // The previous flip demonstrated this layout fits. Give the
 +            // kernel's atomic cleanup a chance to release its LBM references.
 +            // Even after a late wakeup, one commit is much cheaper than
 +            // repainting the entire video in software on the VO thread.
 +            mp_sleep_ns(MP_TIME_US_TO_NS(500));
-+            ret = atomic_flip(vo, fb, &frame->overlay, flags);
++            ret = atomic_flip(vo, fb, crop, &frame->overlay, flags);
 +            if (!ret)
 +                MP_VERBOSE(vo, "DRM OSD flip recovered after ENOSPC retry\n");
 +        }
@@ -2592,8 +2930,15 @@
 +                        unref_osd_slot(&p->fb_queue[n].osd_slot);
 +                    }
 +                }
-+                ret = atomic_flip(vo, fb, NULL, flags);
++                ret = atomic_flip(vo, fb, NULL, NULL, flags);
 +            }
++        }
++        if (ret && ret != -EBUSY && cropped &&
++            draw_photo_fallback(vo, frame, photo_crop_at(vo, target, true, NULL)))
++        {
++            fb = frame->video;
++            cropped = false;
++            ret = atomic_flip(vo, fb, NULL, NULL, flags);
 +        }
 +        if (!ret) {
 +            if (bounds->count && p->osd_enospc_retry == OSD_RETRY_READY)
@@ -2615,26 +2960,174 @@
 +        ret = drmModePageFlip(drm->fd, drm->crtc_id, fb->id,
 +                              DRM_MODE_PAGE_FLIP_EVENT, drm);
 +    }
++
++    if (ret) {
++        MP_WARN(vo, "Failed to queue page flip: %s\n", mp_strerror(-ret));
++        return ret;
++    }
++    if (frame->photo && !p->fb_queue[0].photo)
++        revoke_scanout(drm);
++    drm->fb = fb;
++    drm->src_x = cropped ? frame->crop.x : 0;
++    drm->src_y = cropped ? frame->crop.y : 0;
++    drm->width = cropped ? frame->crop.w : fb->width;
++    drm->height = cropped ? frame->crop.h : fb->height;
++    drm->async_flip = asynchronous;
++    drm->poll_flip = asynchronous;
++    drm->waiting_for_flip = true;
++    p->flip_pending = true;
++    return 0;
++}
++
++static void finish_flip(struct vo *vo)
+ {
++    struct priv *p = vo->priv;
+     struct vo_drm_state *drm = vo->drm;
++    if (!p->flip_pending || drm->waiting_for_flip)
++        return;
++    p->flip_pending = false;
++    if (!drm->osd_plane_mask && p->osd_enospc_retry > OSD_RETRY_READY)
++        p->osd_enospc_retry--;
++    remove_queued_frame(p, 0);
++    if (drm->active)
++        publish_scanout(vo, &p->fb_queue[0]);
++}
++
++static void prepare_vt_acquire(struct vo_drm_state *drm)
++{
++    struct vo *vo = drm->vo;
++    struct priv *p = vo->priv;
++    finish_flip(vo);
++    struct drm_frame *current = &p->fb_queue[0];
++    if (p->flip_pending || !current->photo ||
++        (p->photo_visible && current->photo == p->photo))
++        return;
+ 
+-    drm->fb = frame->fb;
++    // A clear or video transition while VT was away must not restore the
++    // old photo. Use a black pool buffer until the requested redraw.
++    int idx = prepare_framebuffer(vo, drm->mode.mode.hdisplay, drm->mode.mode.vdisplay, -1);
++    if (idx < 0)
++        return;
++    struct framebuffer *fb = p->bufs[idx];
++    struct mp_image blank = framebuffer_image(&p->target_params, fb);
++    mp_image_clear(&blank, 0, 0, blank.w, blank.h);
++    drm->fb = fb;
++    drm->src_x = drm->src_y = 0;
++    drm->width = fb->width;
++    drm->height = fb->height;
++    unref_photo(&current->photo);
++    *current = (struct drm_frame){.video = fb};
++    p->front_buf = idx;
++}
  
 -    int ret = drmModePageFlip(drm->fd, drm->crtc_id,
 -                              drm->fb->id, DRM_MODE_PAGE_FLIP_EVENT, drm);
--    if (ret)
++static bool photo_flip_queue(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    return vo->drm->async_flip || p->photo_visible || p->fb_queue[0].photo ||
++           (p->fb_queue_len > 1 && p->fb_queue[1].photo);
++}
++
++static int64_t next_photo_flip(struct vo *vo, int64_t now, int64_t step)
++{
++    struct priv *p = vo->priv;
++    int64_t last = vo->drm->flip_time_ns;
++    return last ? last + (MPMAX(0, now - last) / step + 1) * step
++                : now + p->photo_vsync_ns;
++}
++
++static void submit_photo_flip(struct vo *vo, int64_t now, int64_t target,
++                              const struct photo_crop *position)
++{
++    struct priv *p = vo->priv;
++    struct vo_drm_state *drm = vo->drm;
++    if (drm->waiting_for_flip) {
++        // A regular flip already in flight must also be retired by the event
++        // loop if the next frame is a photo.
++        drm->poll_flip = true;
++        return;
++    }
++    if (p->fb_queue_len <= 1 || now < p->photo_retry_ns)
++        return;
++    int ret = queue_flip(vo, &p->fb_queue[1], true, target, position);
++    if (ret == -EAGAIN && !p->photo_retry_ns) {
++        p->photo_retry_ns = now + MP_TIME_MS_TO_NS(1);
++        return;
++    }
++    p->photo_retry_ns = 0;
+     if (ret)
 -        MP_WARN(vo, "Failed to queue page flip: %s\n", mp_strerror(errno));
 -    drm->waiting_for_flip = !ret;
-+    if (ret) {
-+        MP_WARN(vo, "Failed to queue page flip: %s\n", mp_strerror(-ret));
-+        return false;
++        remove_queued_frame(p, 1);
++    drm->redraw = false;
++}
++
++static int64_t animate_photo(struct vo *vo, int64_t now)
++{
++    struct priv *p = vo->priv;
++    struct drm_frame *current = &p->fb_queue[0];
++    if (!p->photo_visible || current->photo != p->photo || !p->photo_pan.enabled ||
++        p->photo_pan.held)
++        return INT64_MAX;
++
++    int64_t target = next_photo_flip(vo, now, p->photo_step_ns);
++    int64_t submit = target - p->photo_vsync_ns;
++    if (submit > now)
++        return submit;
++
++    bool moving;
++    struct photo_crop crop = photo_crop_at(vo, target, current->photo_software_osd, &moving);
++    if (crop.x == current->crop.x && crop.y == current->crop.y)
++        return moving ? target : INT64_MAX;
++
++    // Retain exactly the displayed overlay and immutable atlas. No VO
++    // redraw, CPU image work or core wakeup is needed for a hardware pan.
++    p->fb_queue[p->fb_queue_len++] = (struct drm_frame){
++        .video = p->photo->fb,
++        .photo = ref_photo(p->photo),
++        .overlay = current->overlay,
++        .photo_software_osd = current->photo_software_osd,
++    };
++    submit_photo_flip(vo, now, target, &crop);
++    return p->photo_retry_ns ? p->photo_retry_ns
++         : vo->drm->waiting_for_flip ? INT64_MAX : target;
++}
++
++static void wait_events(struct vo *vo, int64_t until)
++{
++    struct priv *p = vo->priv;
++    struct vo_drm_state *drm = vo->drm;
++    finish_flip(vo);
++    if (drm->active && photo_flip_queue(vo)) {
++        int64_t now = mp_time_ns();
++        if (drm->waiting_for_flip || p->fb_queue_len > 1) {
++            submit_photo_flip(vo, now, next_photo_flip(vo, now, p->photo_vsync_ns), NULL);
++            if (p->photo_retry_ns)
++                until = MPMIN(until, p->photo_retry_ns);
++            else if (!drm->waiting_for_flip)
++                until = MPMIN(until, now);
++        } else {
++            int64_t next = animate_photo(vo, now);
++            until = MPMIN(until, next);
++        }
 +    }
-+    drm->fb = fb;
-+    drm->width = fb->width;
-+    drm->height = fb->height;
-+    drm->waiting_for_flip = true;
-+    return true;
++    vo_drm_wait_events(vo, until);
  }
  
  static void flip_page(struct vo *vo)
-@@ -325,17 +2414,18 @@
+@@ -323,19 +2808,24 @@
+     if (!drm->active)
+         return;
  
++    finish_flip(vo);
++    if (photo_flip_queue(vo)) {
++        int64_t now = mp_time_ns();
++        submit_photo_flip(vo, now, next_photo_flip(vo, now, p->photo_vsync_ns), NULL);
++        return;
++    }
++
      while (drm->redraw || p->fb_queue_len > vo->opts->swapchain_depth) {
          if (drm->waiting_for_flip) {
 -            vo_drm_wait_on_flip(vo->drm);
@@ -2642,10 +3135,7 @@
 +            vo_drm_wait_on_flip(drm);
 +            if (drm->waiting_for_flip)
 +                return;
-+            if (!drm->osd_plane_mask && p->osd_enospc_retry > OSD_RETRY_READY)
-+                p->osd_enospc_retry--;
-+            remove_queued_frame(p, 0);
-+            publish_scanout(vo, &p->fb_queue[0]);
++            finish_flip(vo);
          }
          if (p->fb_queue_len <= 1)
              break;
@@ -2655,12 +3145,12 @@
 -            continue;
 -        }
 -        queue_flip(vo, p->fb_queue[1]);
-+        if (!queue_flip(vo, &p->fb_queue[1]))
++        if (queue_flip(vo, &p->fb_queue[1], false, 0, NULL))
 +            remove_queued_frame(p, 1);
      }
      drm->redraw = false;
  }
-@@ -350,15 +2440,21 @@
+@@ -350,15 +2840,21 @@
  {
      struct priv *p = vo->priv;
  
@@ -2688,7 +3178,7 @@
  }
  
  static int preinit(struct vo *vo)
-@@ -369,16 +2465,42 @@
+@@ -369,16 +2865,48 @@
          goto err;
  
      struct vo_drm_state *drm = vo->drm;
@@ -2712,6 +3202,12 @@
 -    p->front_buf = 0;
 -    for (int i = 0; i < p->buf_count; i++) {
 -        p->bufs[i] = setup_framebuffer(vo);
++    double refresh = vo_drm_get_display_fps(drm);
++    p->photo_vsync_ns = llrint(MP_TIME_S_TO_NS(1 / refresh));
++    // Keep the cadence at native refresh through nominal 60 Hz. At higher
++    // rates use an even divider so scanout steps are still evenly spaced.
++    p->photo_step_ns = p->photo_vsync_ns * MPMAX(1, (int)ceil(refresh / 60.5));
++
 +    drm->fb_ctx = talloc_new(drm);
 +    p->buf_count = vo->opts->swapchain_depth + 1;
 +    p->buf_limit = p->buf_count +
@@ -2736,11 +3232,12 @@
  
      vo->drm->width = vo->drm->fb->width;
      vo->drm->height = vo->drm->fb->height;
-@@ -389,10 +2511,21 @@
+@@ -389,10 +2917,22 @@
          goto err;
      }
  
 +    if (p->drm_format == DRM_FORMAT_YUV420) {
++        drm->prepare_vt_acquire = prepare_vt_acquire;
 +        drmVersionPtr version = drmGetVersion(drm->fd);
 +        if (version) {
 +            if (strcmp(version->name, "vc4") == 0)
@@ -2758,14 +3255,61 @@
      return 0;
  
  err:
-@@ -408,10 +2541,26 @@
+@@ -408,15 +2948,80 @@
  
  static int control(struct vo *vo, uint32_t request, void *arg)
  {
 +    struct priv *p = vo->priv;
      switch (request) {
++    case VOCTRL_LINEUP_PHOTO_LOAD:
++        if (!load_photo(vo, arg))
++            return VO_ERROR;
++        discard_unsubmitted_photos(p);
++        return VO_TRUE;
++    case VOCTRL_LINEUP_PHOTO_MOVE: {
++        int *xy = arg;
++        if (!p->photo || !photo_viewport(p->photo->fb, xy[0], xy[1],
++                                        p->photo_crop.w, p->photo_crop.h, &p->photo_crop))
++            return VO_ERROR;
++        p->photo_pan.enabled = false;
++        discard_unsubmitted_photos(p);
++        vo_redraw(vo);
++        return VO_TRUE;
++    }
++    case VOCTRL_LINEUP_PHOTO_PAN: {
++        const struct voctrl_lineup_photo_pan *pan = arg;
++        if (!p->photo || pan->elapsed_ms < 0 || pan->interval_ms < 0 ||
++            (unsigned int)pan->reverse > 1 || (unsigned int)pan->held > 1)
++            return VO_ERROR;
++        p->photo_pan = (struct photo_pan){
++            .enabled = true,
++            .anchor_ns = mp_time_ns(),
++            .elapsed_ms = pan->interval_ms ? MPMIN(pan->elapsed_ms, pan->interval_ms)
++                                           : pan->elapsed_ms % 40000,
++            .interval_ms = pan->interval_ms,
++            .reverse = pan->reverse,
++            .held = pan->held,
++        };
++        discard_unsubmitted_photos(p);
++        vo_redraw(vo);
++        return VO_TRUE;
++    }
++    case VOCTRL_LINEUP_PHOTO_CLEAR:
++        if (p->photo) {
++            unref_photo(&p->photo);
++            p->photo_pan.enabled = false;
++            p->photo_visible = false;
++            discard_unsubmitted_photos(p);
++            vo_redraw(vo);
++        }
++        return VO_TRUE;
 +    case VOCTRL_RESET:
 +        revoke_scanout(vo->drm);
++        discard_unsubmitted_photos(p);
++        if (p->photo_visible) {
++            p->photo_visible = false;
++            vo_redraw(vo);
++        }
 +        // fall through
 +    case VOCTRL_PAUSE:
 +        // The core can send these notifications after the first paused draw.
@@ -2787,7 +3331,14 @@
          return VO_TRUE;
      }
  
-@@ -426,10 +2575,11 @@
+     int events = 0;
+     int ret = vo_drm_control(vo, &events, request, arg);
++    if (request == VOCTRL_CHECK_EVENTS)
++        finish_flip(vo);
+     vo_event(vo, events);
+     return ret;
+ }
+@@ -426,13 +3031,14 @@
      .description = "Direct Rendering Manager (software scaling)",
      .preinit = preinit,
      .query_format = query_format,
@@ -2799,10 +3350,38 @@
 +    .release_decoder_frames = release_decoder_frames,
      .get_vsync = get_vsync,
      .uninit = uninit,
-     .wait_events = vo_drm_wait_events,
+-    .wait_events = vo_drm_wait_events,
++    .wait_events = wait_events,
+     .wakeup = vo_drm_wakeup,
+     .priv_size = sizeof(struct priv),
+ };
 --- a/video/out/vo.h
 +++ b/video/out/vo.h
-@@ -437,6 +437,11 @@
+@@ -133,6 +133,22 @@
+     // Clipboard
+     VOCTRL_GET_CLIPBOARD,               // struct voctrl_clipboard*
+     VOCTRL_SET_CLIPBOARD,
++
++    VOCTRL_LINEUP_PHOTO_LOAD,            // struct voctrl_lineup_photo*
++    VOCTRL_LINEUP_PHOTO_MOVE,            // int[2] (x/y)
++    VOCTRL_LINEUP_PHOTO_CLEAR,
++    VOCTRL_LINEUP_PHOTO_PAN,             // struct voctrl_lineup_photo_pan*
++};
++
++struct voctrl_lineup_photo {
++    const char *path;
++    int atlas_w, atlas_h;
++    int w, h, x, y;
++};
++
++struct voctrl_lineup_photo_pan {
++    int64_t elapsed_ms, interval_ms;
++    int reverse, held;
+ };
+ 
+ // Helper to expose what kind of content is currently playing to the VO.
+@@ -436,6 +452,11 @@
+     void (*wakeup)(struct vo *vo);
      void (*wait_events)(struct vo *vo, int64_t until_time_ns);
  
 +    // Drop queued decoder references without changing the displayed frame.
@@ -2813,8 +3392,7 @@
      /*
       * Closes driver. Should restore the original state of the system.
       */
-     void (*uninit)(struct vo *vo);
-@@ -540,8 +545,10 @@
+@@ -540,8 +561,10 @@
  void vo_redraw(struct vo *vo);
  bool vo_want_redraw(struct vo *vo);
  void vo_seek_reset(struct vo *vo);
@@ -2827,11 +3405,14 @@
  int64_t vo_get_delayed_count(struct vo *vo);
 --- a/video/out/vo.c
 +++ b/video/out/vo.c
-@@ -166,3 +166,4 @@
+@@ -164,6 +164,7 @@
+     bool dropped_frame;             // the previous frame was dropped
+ 
      struct vo_frame *current_frame; // last frame queued to the VO
 +    bool current_frame_detached;
  
      int64_t wakeup_pts;             // time at which to pull frame from decoder
+ 
 @@ -932,6 +933,7 @@
          talloc_free(in->current_frame);
          in->current_frame = in->frame_queued;
@@ -2840,7 +3421,8 @@
      } else if (in->paused || !in->current_frame || !in->hasframe ||
                 (in->current_frame->display_synced && in->current_frame->num_vsyncs < 1) ||
                 !in->current_frame->display_synced)
-@@ -1287,5 +1289,48 @@
+@@ -1286,6 +1288,49 @@
+     mp_mutex_unlock(&in->lock);
  }
  
 +// Unlike VOCTRL_PAUSE, this observes the pause state before the next draw.
@@ -3820,3 +4402,70 @@
      ctx->hwdec_fail_count = 0;
  
      mpi->pts = mp_pts_from_av(ctx->pic->pts, &ctx->codec_timebase);
+--- a/player/command.c
++++ b/player/command.c
+@@ -5622,6 +5622,48 @@
+         replace_overlay(mpctx, id, &(struct overlay){0});
+ }
+ 
++static void cmd_lineup_photo_load(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct vo *vo = cmd->mpctx->video_out;
++    struct voctrl_lineup_photo photo = {
++        .path = cmd->args[0].v.s,
++        .atlas_w = cmd->args[1].v.i, .atlas_h = cmd->args[2].v.i,
++        .w = cmd->args[3].v.i, .h = cmd->args[4].v.i,
++        .x = cmd->args[5].v.i, .y = cmd->args[6].v.i,
++    };
++    cmd->success = vo && vo_control(vo, VOCTRL_LINEUP_PHOTO_LOAD, &photo) == VO_TRUE;
++}
++
++static void cmd_lineup_photo_move(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct vo *vo = cmd->mpctx->video_out;
++    int xy[] = {cmd->args[0].v.i, cmd->args[1].v.i};
++    cmd->success = vo && vo_control(vo, VOCTRL_LINEUP_PHOTO_MOVE, xy) == VO_TRUE;
++}
++
++static void cmd_lineup_photo_pan(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct vo *vo = cmd->mpctx->video_out;
++    struct voctrl_lineup_photo_pan pan = {
++        .elapsed_ms = cmd->args[0].v.i64,
++        .interval_ms = cmd->args[1].v.i64,
++        .reverse = cmd->args[2].v.i,
++        .held = cmd->args[3].v.i,
++    };
++    cmd->success = vo && vo_control(vo, VOCTRL_LINEUP_PHOTO_PAN, &pan) == VO_TRUE;
++}
++
++static void cmd_lineup_photo_clear(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct vo *vo = cmd->mpctx->video_out;
++    if (vo)
++        vo_control(vo, VOCTRL_LINEUP_PHOTO_CLEAR, NULL);
++}
++
+ static void overlay_uninit(struct MPContext *mpctx)
+ {
+     struct command_ctx *cmd = mpctx->command_ctx;
+@@ -8076,6 +8118,15 @@
+                                             OPTDEF_INT(PL_COLOR_TRC_UNKNOWN)}, }},
+     { "overlay-remove", cmd_overlay_remove, { {"id", OPT_INT(v.i)} } },
+ 
++    { "lineup-photo-load", cmd_lineup_photo_load,
++      { {"path", OPT_STRING(v.s)}, {"atlas_w", OPT_INT(v.i)}, {"atlas_h", OPT_INT(v.i)},
++        {"w", OPT_INT(v.i)}, {"h", OPT_INT(v.i)}, {"x", OPT_INT(v.i)}, {"y", OPT_INT(v.i)} } },
++    { "lineup-photo-move", cmd_lineup_photo_move, { {"x", OPT_INT(v.i)}, {"y", OPT_INT(v.i)} } },
++    { "lineup-photo-clear", cmd_lineup_photo_clear },
++    { "lineup-photo-pan", cmd_lineup_photo_pan,
++      { {"elapsed_ms", OPT_INT64(v.i64)}, {"interval_ms", OPT_INT64(v.i64)},
++        {"reverse", OPT_INT(v.i)}, {"held", OPT_INT(v.i)} } },
++
+     { "osd-overlay", cmd_osd_overlay,
+         {
+             {"id", OPT_INT64(v.i64)},

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
@@ -31,6 +31,7 @@ const MEMO_LIMIT: usize = 3;
 const MAX_SHOWS: usize = 128;
 const MAX_REFS: usize = 1000;
 const MAX_SLIDES: usize = 20_000;
+const RESUME_CHECKPOINT: Duration = Duration::from_secs(5);
 
 type Commands = mpsc::Sender<crate::controller::Command>;
 
@@ -87,6 +88,15 @@ enum Connection {
     Denied,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Order {
+    #[default]
+    Oldest,
+    Newest,
+    Album,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
     url: String,
@@ -99,6 +109,25 @@ struct Saved {
     shows: Vec<Show>,
     #[serde(default)]
     denied: bool,
+    #[serde(default)]
+    default_order: Order,
+    #[serde(default)]
+    orders: BTreeMap<String, Order>,
+}
+
+impl Saved {
+    fn order(&self, album: &str) -> Order {
+        self.orders
+            .get(album)
+            .copied()
+            .unwrap_or(self.default_order)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Resume {
+    scope: String,
+    albums: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -141,7 +170,7 @@ impl Default for Show {
             interval: 12,
             shuffle: false,
             repeat: true,
-            layout: "auto".into(),
+            layout: "pan".into(),
             videos: "skip".into(),
             music: None,
             transition: "cut".into(),
@@ -164,6 +193,12 @@ impl Show {
         {
             return Err(Error::Invalid("Select between 1 and 1000 valid photo references").into());
         }
+        for reference in &mut self.refs {
+            reference.album.make_ascii_lowercase();
+            if let Some(id) = &mut reference.id {
+                id.make_ascii_lowercase();
+            }
+        }
         if self.id.as_deref().is_some_and(|id| !valid_id(id)) {
             return Err(Error::Invalid("Invalid presentation ID").into());
         }
@@ -174,7 +209,7 @@ impl Show {
         }
         if !matches!(
             self.layout.as_str(),
-            "auto" | "fit" | "pair" | "mosaic" | "frame" | "ambient" | "memories" | "music"
+            "pan" | "auto" | "fit" | "pair" | "mosaic" | "frame" | "ambient" | "memories" | "music"
         ) || !matches!(self.videos.as_str(), "skip" | "poster" | "play" | "silent")
             || !matches!(self.transition.as_str(), "cut" | "fade")
         {
@@ -207,13 +242,14 @@ struct Progress {
 #[derive(Clone, Copy)]
 enum Resolve {
     Check,
-    All,
+    Play,
     Available,
 }
 
 struct Inventory {
     assets: Vec<Value>,
     by_id: HashMap<String, usize>,
+    sorted: [OnceLock<Vec<usize>>; 2],
     // Metadata-only refreshes share a revocation generation with older readers.
     revoked: Arc<CancellationToken>,
 }
@@ -228,12 +264,43 @@ impl Inventory {
         Self {
             assets,
             by_id,
+            sorted: Default::default(),
             revoked: Arc::default(),
         }
     }
 
     fn get(&self, id: &str) -> Option<&Value> {
         self.by_id.get(id).map(|&i| &self.assets[i])
+    }
+
+    fn ordered(&self, order: Order) -> impl Iterator<Item = &Value> {
+        let indices = match order {
+            Order::Album => None,
+            Order::Oldest | Order::Newest => {
+                let newest = order == Order::Newest;
+                Some(self.sorted[usize::from(newest)].get_or_init(|| {
+                    let dates: Vec<_> = self
+                        .assets
+                        .iter()
+                        .map(|asset| asset["date"].as_str().and_then(api::capture_time))
+                        .collect();
+                    let id = |i: usize| self.assets[i]["id"].as_str().unwrap_or_default();
+                    let mut indices: Vec<_> = (0..self.assets.len()).collect();
+                    indices.sort_unstable_by(|&a, &b| {
+                        match (dates[a], dates[b]) {
+                            (Some(a), Some(b)) if newest => b.cmp(&a),
+                            (Some(a), Some(b)) => a.cmp(&b),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        }
+                        .then_with(|| id(a).cmp(id(b)))
+                    });
+                    indices
+                }))
+            }
+        };
+        (0..self.assets.len()).map(move |i| &self.assets[indices.map_or(i, |indices| indices[i])])
     }
 
     fn check(&self) -> Result<()> {
@@ -350,6 +417,8 @@ struct State {
     catalog_checked: Option<Instant>,
     probe_scheduled: bool,
     progress: BTreeMap<String, Progress>,
+    resume: BTreeMap<String, String>,
+    resume_dirty: Option<Instant>,
     memo: MemoList,
     commands: Option<mpsc::WeakSender<crate::controller::Command>>,
     worker: Option<Worker>,
@@ -490,7 +559,31 @@ fn read_saved(data: &Path) -> Result<(PathBuf, Option<Saved>)> {
     Ok((path, saved))
 }
 
-async fn write_saved(file: PathBuf, saved: Option<Saved>) -> Result<Option<Saved>> {
+fn read_resume(file: &Path, saved: Option<&Saved>) -> BTreeMap<String, String> {
+    let Some(saved) = saved.filter(|saved| !saved.denied) else {
+        return BTreeMap::new();
+    };
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file)
+        .ok()
+        .filter(|file| file.metadata().is_ok_and(|meta| meta.is_file()))
+        .and_then(|file| serde_json::from_reader::<_, Resume>(std::io::BufReader::new(file)).ok())
+        .filter(|resume| resume.scope == saved.scope)
+        .map(|mut resume| {
+            resume
+                .albums
+                .retain(|album, id| saved.allowed.contains(album) && valid_id(id));
+            resume.albums
+        })
+        .unwrap_or_default()
+}
+
+async fn write_private<T: Serialize + Send + 'static>(
+    file: PathBuf,
+    saved: Option<T>,
+) -> Result<Option<T>> {
     tokio::task::spawn_blocking(move || {
         let dir = file.parent().unwrap();
         if saved.is_none() {
@@ -528,7 +621,12 @@ impl Photos {
     pub(crate) async fn open(&self, data: &Path, cache: Cache) -> Result<()> {
         let _change = self.inner.change.lock().await;
         let data = data.to_owned();
-        let (file, saved) = tokio::task::spawn_blocking(move || read_saved(&data)).await??;
+        let (file, saved, resume) = tokio::task::spawn_blocking(move || {
+            let (file, saved) = read_saved(&data)?;
+            let resume = read_resume(&file.with_file_name("resume.json"), saved.as_ref());
+            Ok::<_, anyhow::Error>((file, saved, resume))
+        })
+        .await??;
         let store = Store::new(cache);
         let access = saved
             .as_ref()
@@ -553,6 +651,8 @@ impl Photos {
             }
             state.access = access;
             state.saved = saved;
+            state.resume = resume;
+            state.resume_dirty = None;
         }
         self.start_worker();
         Ok(())
@@ -594,7 +694,12 @@ impl Photos {
             .as_ref()
             .filter(|saved| !saved.denied)
             .map_or(&empty, |saved| &saved.offline);
-        json!({"configured":state.saved.is_some(), "epoch":state.epoch, "connection":state.connection, "progress":state.progress, "offline":offline})
+        let saved = state.saved.as_ref().filter(|saved| !saved.denied);
+        json!({"configured":state.saved.is_some(), "epoch":state.epoch,
+            "scope":state.saved.as_ref().map(|saved| saved.scope.as_str()).unwrap_or_default(),
+            "connection":state.connection, "progress":state.progress, "offline":offline,
+            "default_order":state.saved.as_ref().map(|saved| saved.default_order).unwrap_or_default(),
+            "orders":saved.map(|saved| &saved.orders).unwrap_or(&BTreeMap::new())})
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -714,11 +819,12 @@ impl Photos {
             Some(saved) => {
                 json!({"configured":true,"url":saved.url,"version":saved.version,"albums":saved.albums,
                 "allowed":saved.allowed,"scope":saved.scope,"offline":saved.offline,
-                "connection":state.connection,"progress":state.progress})
+                "connection":state.connection,"progress":state.progress,"default_order":saved.default_order,
+                "orders":if saved.denied { None } else { Some(&saved.orders) }.unwrap_or(&BTreeMap::new())})
             }
             None => {
                 json!({"configured":false,"url":"","version":"","albums":[],"allowed":[],"scope":"","offline":[],
-                "connection":Connection::Unknown,"progress":{}})
+                "connection":Connection::Unknown,"progress":{},"default_order":Order::default(),"orders":{}})
             }
         }
     }
@@ -726,6 +832,138 @@ impl Photos {
     pub(super) async fn config(&self) -> Result<Value> {
         self.browse_catalog().await?;
         Ok(self.config_value())
+    }
+
+    pub(super) async fn set_order(&self, album: Option<String>, order: &str) -> Result<Value> {
+        let order = match order {
+            "oldest" => Some(Order::Oldest),
+            "newest" => Some(Order::Newest),
+            "album" => Some(Order::Album),
+            "default" if album.is_some() => None,
+            _ => return Err(Error::Invalid("Invalid photo album order").into()),
+        };
+        let access = self.access()?;
+        let photos = self.clone();
+        run_owned(async move {
+            let _change = photos.inner.change.lock().await;
+            let mut saved = photos.current_saved(&access)?;
+            let changed = if let Some(mut album) = album {
+                album.make_ascii_lowercase();
+                photos.pinned(&access, &album)?;
+                match order {
+                    Some(order) => saved.orders.insert(album, order) != Some(order),
+                    None => saved.orders.remove(&album).is_some(),
+                }
+            } else {
+                let order = order.expect("the default order was validated");
+                std::mem::replace(&mut saved.default_order, order) != order
+            };
+            if changed {
+                let saved = photos.persist(saved).await?;
+                photos.inner.state.lock().unwrap().saved = Some(saved);
+                photos.notify(false);
+            }
+            Ok(photos.config_value())
+        })
+        .await?
+    }
+
+    fn order(&self, access: &Access, album: &str) -> Result<Order> {
+        let state = self.inner.state.lock().unwrap();
+        Self::pinned_in(&state, access, album)?;
+        Ok(state.saved.as_ref().unwrap().order(album))
+    }
+
+    pub(crate) fn resume_id(&self, epoch: u64, album: &str) -> Option<String> {
+        let state = self.inner.state.lock().unwrap();
+        if state.epoch != epoch {
+            return None;
+        }
+        let saved = state.saved.as_ref()?;
+        if saved.denied || !saved.allowed.contains(album) {
+            return None;
+        }
+        state.resume.get(album).cloned()
+    }
+
+    pub(crate) fn record_displayed(&self, epoch: u64, asset: &Value) {
+        let (Some(album), Some(id)) = (asset["album"].as_str(), asset["id"].as_str()) else {
+            return;
+        };
+        let mut state = self.inner.state.lock().unwrap();
+        if state.epoch != epoch
+            || !state
+                .saved
+                .as_ref()
+                .is_some_and(|saved| !saved.denied && saved.allowed.contains(album))
+        {
+            return;
+        }
+        match state.resume.get_mut(album) {
+            Some(last) if last.as_str() == id => return,
+            Some(last) => {
+                last.clear();
+                last.push_str(id);
+            }
+            None => {
+                state.resume.insert(album.to_owned(), id.to_owned());
+            }
+        }
+        state.resume_dirty.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) async fn checkpoint_resume(&self) -> Result<()> {
+        if self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .resume_dirty
+            .is_some_and(|since| since.elapsed() >= RESUME_CHECKPOINT)
+        {
+            self.flush_resume().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush_resume(&self) -> Result<()> {
+        if self.inner.state.lock().unwrap().resume_dirty.is_none() {
+            return Ok(());
+        }
+        let _change = self.inner.change.lock().await;
+        self.persist_resume().await
+    }
+
+    // The change lock orders writes with a connection switch or album revocation.
+    async fn persist_resume(&self) -> Result<()> {
+        let (file, resume) = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.resume_dirty.take().is_none() {
+                return Ok(());
+            }
+            let file = state
+                .file
+                .as_ref()
+                .ok_or(Error::Setup)?
+                .with_file_name("resume.json");
+            let resume = state.saved.as_ref().and_then(|saved| {
+                (!state.resume.is_empty()).then(|| Resume {
+                    scope: saved.scope.clone(),
+                    albums: state.resume.clone(),
+                })
+            });
+            (file, resume)
+        };
+        if let Err(error) = write_private(file, resume).await {
+            self.inner
+                .state
+                .lock()
+                .unwrap()
+                .resume_dirty
+                .get_or_insert_with(Instant::now);
+            return Err(error.context("Could not save photo presentation positions"));
+        }
+        Ok(())
     }
 
     async fn browse_catalog(&self) -> Result<()> {
@@ -792,7 +1030,9 @@ impl Photos {
             return Ok(
                 json!({"configured":same.is_some(),"url":base,"albums":albums,"version":version,
                 "allowed":same.map(|saved| &saved.allowed).unwrap_or(&allowed),"scope":same.map(|saved| saved.scope.as_str()).unwrap_or_default(),
-                "offline":same.map(|saved| &saved.offline).cloned().unwrap_or_default(),"connection":Connection::Online,"progress":{}}),
+                "offline":same.map(|saved| &saved.offline).cloned().unwrap_or_default(),"connection":Connection::Online,"progress":{},
+                "default_order":same.map(|saved| saved.default_order).unwrap_or_default(),
+                "orders":same.filter(|saved| !saved.denied).map(|saved| &saved.orders).unwrap_or(&BTreeMap::new())}),
             );
         }
         let available: HashSet<_> = albums
@@ -840,6 +1080,8 @@ impl Photos {
                     offline: BTreeSet::new(),
                     shows: Vec::new(),
                     denied: false,
+                    default_order: Order::default(),
+                    orders: BTreeMap::new(),
                 },
             };
             if unchanged {
@@ -869,7 +1111,7 @@ impl Photos {
             .file
             .clone()
             .ok_or(Error::Setup)?;
-        Ok(write_saved(file, Some(saved)).await?.unwrap())
+        Ok(write_private(file, Some(saved)).await?.unwrap())
     }
 
     // Called with `change` held. Commit settings first, then fence and invalidate
@@ -896,12 +1138,12 @@ impl Photos {
             || connection == Connection::Denied
         {
             // An observed denial must take effect even if the settings volume is read-only.
-            match write_saved(file, saved.clone()).await {
+            match write_private(file, saved.clone()).await {
                 Ok(saved) => (saved, None),
                 Err(error) => (saved, Some(error)),
             }
         } else {
-            (write_saved(file, saved).await?, None)
+            (write_private(file, saved).await?, None)
         };
         self.stop_worker().await;
         let gate = self.inner.cache_gate.lock().await;
@@ -922,6 +1164,15 @@ impl Photos {
                 .map(|saved| saved.allowed.clone())
                 .unwrap_or_default();
             let denied = saved.as_ref().is_some_and(|saved| saved.denied);
+            let count = state.resume.len();
+            if denied || new_scope != old_scope {
+                state.resume.clear();
+            } else {
+                state.resume.retain(|album, _| new_allowed.contains(album));
+            }
+            if state.resume.len() != count {
+                state.resume_dirty.get_or_insert_with(Instant::now);
+            }
             state.saved = saved;
             state.memo = MemoList::default();
             state.progress.clear();
@@ -946,7 +1197,9 @@ impl Photos {
         drop(gate);
         self.start_worker();
         self.notify(true);
+        let resume = self.persist_resume().await;
         cleanup?;
+        resume?;
         if let Some(error) = persistence_error {
             return Err(error);
         }
@@ -1092,6 +1345,9 @@ impl Photos {
 
     fn prune(saved: &mut Saved) {
         saved.offline.retain(|album| saved.allowed.contains(album));
+        saved
+            .orders
+            .retain(|album, _| saved.allowed.contains(album));
         saved.shows.retain_mut(|show| {
             show.refs
                 .retain(|reference| saved.allowed.contains(&reference.album));
@@ -1186,6 +1442,8 @@ impl Photos {
                 self.schedule_probe();
                 return Ok(inventory);
             }
+            self.schedule_probe();
+            return Err(Error::Offline.into());
         }
         let result = {
             let _slot = self.inner.network.acquire().await?;
@@ -1324,8 +1582,7 @@ impl Photos {
         if offset < total {
             let keys = AlbumKeys::new(access.store.keys(&prefix).await.unwrap_or_default());
             let items = inventory
-                .assets
-                .iter()
+                .ordered(self.order(&access, album)?)
                 .filter(matches)
                 .skip(offset)
                 .take(limit)
@@ -1376,23 +1633,42 @@ impl Photos {
         }
         let mut selected = (!matches!(mode, Resolve::Check)).then(|| vec![Vec::new(); refs.len()]);
         let mut count = 0;
+        let mixed = by_album.len() > 1;
         for (album, refs) in by_album {
-            let inventory = self.inventory(access, album).await?;
+            let inventory = match self.inventory(access, album).await {
+                Err(error)
+                    if matches!(mode, Resolve::Play)
+                        && mixed
+                        && matches!(
+                            error.downcast_ref::<Error>(),
+                            Some(Error::Offline | Error::Missing)
+                        ) =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
             let mut seen = HashSet::new();
             for (index, id) in refs {
-                let assets = match id {
-                    Some(id) => match inventory.get(id) {
-                        Some(asset) => std::slice::from_ref(asset),
-                        None if subset => continue,
+                let (single, whole) = if let Some(id) = id {
+                    match inventory.get(id) {
+                        Some(asset) => (Some(asset), None),
+                        None if !matches!(mode, Resolve::Check) => continue,
                         None => return Err(Error::Missing.into()),
-                    },
-                    None => inventory.assets.as_slice(),
-                };
-                for asset in assets {
-                    let Some(id) = asset["id"].as_str() else {
-                        continue;
+                    }
+                } else {
+                    let order = if matches!(mode, Resolve::Check) {
+                        Order::Album
+                    } else {
+                        self.order(access, album)?
                     };
-                    if seen.insert(id) {
+                    (None, Some(inventory.ordered(order)))
+                };
+                for asset in single.into_iter().chain(whole.into_iter().flatten()) {
+                    // Explicit playback references retain their order and multiplicity.
+                    if let Some(asset_id) = asset["id"].as_str()
+                        && (seen.insert(asset_id) || (id.is_some() && !subset))
+                    {
                         if count == MAX_SLIDES {
                             return Err(Error::Invalid(
                                 "This presentation contains too many assets",
@@ -1513,6 +1789,11 @@ impl Photos {
         let _gate = self.inner.cache_gate.lock().await;
         let pinned = self.pinned(&access, album)?;
         inventory.check()?;
+        if self.is_offline(&access)
+            && video::status(&access.store.keys(&prefix).await?, &prefix) != "full"
+        {
+            return Err(Error::Offline.into());
+        }
         self.inner
             .video
             .url(access.client, access.store, asset, &prefix, pinned)
@@ -1592,14 +1873,41 @@ impl Photos {
         .await?
     }
 
-    pub(super) async fn prepare_show(&self, mut show: Show) -> Result<Value> {
+    pub(super) async fn prepare_show(
+        &self,
+        mut show: Show,
+        start_id: Option<String>,
+        restart: bool,
+    ) -> Result<Value> {
         show.validate()?;
+        let album = match show.refs.as_slice() {
+            [reference] if reference.id.is_none() => Some(reference.album.as_str()),
+            _ => None,
+        };
+        let start_id = match start_id {
+            Some(id) if album.is_some() && valid_id(&id) => Some(id.to_ascii_lowercase()),
+            Some(_) => {
+                return Err(Error::Invalid("Select a start photo from one whole album").into());
+            }
+            None => None,
+        };
         let access = self.access()?;
-        let assets = self.resolve_refs(&access, &show.refs, Resolve::All).await?;
+        let assets = self
+            .resolve_refs(&access, &show.refs, Resolve::Play)
+            .await?;
+        if start_id
+            .as_deref()
+            .is_some_and(|id| !assets.iter().any(|asset| asset["id"].as_str() == Some(id)))
+        {
+            return Err(Error::Missing.into());
+        }
         if assets.is_empty() {
             return Err(Error::Invalid("The presentation has no available assets").into());
         }
-        let mut command = json!({"op":"photo_start","show":show,"epoch":access.epoch});
+        let mut command = json!({
+            "op":"photo_start","show":show,"epoch":access.epoch,
+            "album":album,"start_id":start_id,"restart":restart,
+        });
         command["assets"] = Value::Array(assets);
         Ok(command)
     }
@@ -1878,12 +2186,20 @@ pub(super) fn image_type(bytes: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, Router, extract::State as AxumState, response::IntoResponse, routing::get};
+    use axum::{
+        Json, Router,
+        extract::{Path as AxumPath, State as AxumState},
+        response::IntoResponse,
+        routing::get,
+    };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::{net::TcpListener, sync::Notify};
 
     const ALBUM: &str = "11111111-1111-4111-8111-111111111111";
     const ASSET: &str = "22222222-2222-4222-8222-222222222222";
+    const SECOND: &str = "33333333-3333-4333-8333-333333333333";
+    const UNDATED: &str = "44444444-4444-4444-8444-444444444444";
+    const OTHER_ALBUM: &str = "55555555-5555-4555-8555-555555555555";
     const KEY: &str = "photo-test-key";
 
     #[derive(Default)]
@@ -1907,14 +2223,30 @@ mod tests {
         let mock = Arc::new(Mock::default());
         let router = Router::new()
             .route("/api/server/version", get(|| async { Json(json!({"major":2,"minor":7,"patch":0})) }))
-            .route("/api/albums", get(|| async {
-                Json(json!([{"id":ALBUM,"albumName":"Selected","assetCount":1,"albumThumbnailAssetId":ASSET}]))
+            .route("/api/albums", get(|AxumState(mock): AxumState<Arc<Mock>>| async move {
+                let mut albums = vec![json!({"id":ALBUM,"albumName":"Selected","assetCount":1,"albumThumbnailAssetId":ASSET})];
+                if mock.inventory_stage.load(Ordering::Relaxed) == 3 {
+                    albums.push(json!({"id":OTHER_ALBUM,"albumName":"Another album","assetCount":1,"albumThumbnailAssetId":ASSET}));
+                }
+                Json(albums)
             }))
-            .route("/api/albums/{id}", get(|AxumState(mock): AxumState<Arc<Mock>>| async move {
+            .route("/api/albums/{id}", get(|AxumPath(id): AxumPath<String>, AxumState(mock): AxumState<Arc<Mock>>| async move {
                 if mock.fail_assets.load(Ordering::Relaxed) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 let stage = mock.inventory_stage.load(Ordering::Relaxed);
+                if id == OTHER_ALBUM {
+                    return Json(json!({"id":OTHER_ALBUM,"assets":[
+                        {"id":ASSET,"type":"IMAGE","fileCreatedAt":"2025-01-03T00:00:00Z"},
+                    ]})).into_response();
+                }
+                if stage == 3 {
+                    return Json(json!({"id":ALBUM,"assets":[
+                        {"id":ASSET,"type":"IMAGE","fileCreatedAt":"2025-01-03T00:00:00+02:00"},
+                        {"id":UNDATED,"type":"IMAGE"},
+                        {"id":SECOND,"type":"IMAGE","fileCreatedAt":"2025-01-02T21:59:59Z"},
+                    ]})).into_response();
+                }
                 Json(json!({"id":ALBUM,"assets":[{
                     "id":ASSET, "type":"IMAGE",
                     "originalFileName": if stage == 0 { "Photo.jpg" } else { "Renamed.jpg" },
@@ -1941,6 +2273,199 @@ mod tests {
         let photos = Photos::default();
         photos.open(dir.path(), cache.clone()).await.unwrap();
         (dir, cache, photos, url, mock, server)
+    }
+
+    fn show_refs(ids: &[Option<&str>]) -> Show {
+        Show {
+            refs: ids
+                .iter()
+                .map(|id| Reference {
+                    album: ALBUM.to_owned(),
+                    id: id.map(str::to_owned),
+                })
+                .collect(),
+            ..Show::default()
+        }
+    }
+
+    fn ids(items: &Value) -> Vec<&str> {
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn album_date_order_normalizes_offsets_and_sorts_equal_instants_consistently() {
+        let inventory = Inventory::new(vec![
+            json!({"id":"missing"}),
+            json!({"id":"later","date":"2024-02-29T14:00:00.001Z"}),
+            json!({"id":"same-b","date":"2024-02-29T16:00:00+02:00"}),
+            json!({"id":"earlier","date":"2024-02-29"}),
+            json!({"id":"same-a","date":"2024-02-29T14:00:00Z"}),
+        ]);
+        let order = |sort| {
+            inventory
+                .ordered(sort)
+                .map(|asset| asset["id"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(Order::Oldest),
+            ["earlier", "same-a", "same-b", "later", "missing"]
+        );
+        assert_eq!(
+            order(Order::Newest),
+            ["later", "same-a", "same-b", "earlier", "missing"]
+        );
+        assert_eq!(
+            order(Order::Album),
+            ["missing", "later", "same-b", "earlier", "same-a"]
+        );
+    }
+
+    #[tokio::test]
+    async fn album_order_applies_before_paging_and_leaves_manual_show_order_untouched() {
+        let (_dir, _cache, photos, url, mock, server) = setup().await;
+        mock.inventory_stage.store(3, Ordering::Relaxed);
+        photos
+            .configure(
+                "save",
+                url,
+                KEY.into(),
+                BTreeSet::from([ALBUM.to_owned(), OTHER_ALBUM.to_owned()]),
+            )
+            .await
+            .unwrap();
+        let oldest = photos.assets(ALBUM, 0, 1, Some("image")).await.unwrap();
+        assert_eq!(ids(&oldest["items"]), [SECOND]);
+        assert_eq!(oldest["total"], 3);
+
+        photos.set_order(None, "newest").await.unwrap();
+        let config = photos
+            .set_order(Some(ALBUM.to_owned()), "album")
+            .await
+            .unwrap();
+        assert_eq!(config["default_order"], "newest");
+        assert_eq!(config["orders"][ALBUM], "album");
+        let page = photos.assets(ALBUM, 1, 2, None).await.unwrap();
+        assert_eq!(ids(&page["items"]), [UNDATED, SECOND]);
+        let album = photos
+            .prepare_show(show_refs(&[None]), Some(SECOND.to_owned()), false)
+            .await
+            .unwrap();
+        assert_eq!(ids(&album["assets"]), [ASSET, UNDATED, SECOND]);
+        assert_eq!(album["start_id"], SECOND);
+        assert_eq!(album["show"]["layout"], "pan");
+
+        let config = photos
+            .set_order(Some(ALBUM.to_owned()), "default")
+            .await
+            .unwrap();
+        assert!(config["orders"].get(ALBUM).is_none());
+        let newest = photos
+            .prepare_show(show_refs(&[None]), None, false)
+            .await
+            .unwrap();
+        assert_eq!(ids(&newest["assets"]), [ASSET, SECOND, UNDATED]);
+        let manual = photos
+            .prepare_show(
+                show_refs(&[Some(SECOND), Some(ASSET), Some(SECOND)]),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(&manual["assets"]), [SECOND, ASSET, SECOND]);
+        assert!(
+            manual["album"].is_null(),
+            "manual presentations must not seek automatically"
+        );
+
+        let mut mixed = show_refs(&[Some(SECOND), Some(UNDATED)]);
+        mixed.refs.insert(
+            1,
+            Reference {
+                album: OTHER_ALBUM.to_owned(),
+                id: None,
+            },
+        );
+        let mixed = photos.prepare_show(mixed, None, false).await.unwrap();
+        assert_eq!(ids(&mixed["assets"]), [SECOND, ASSET, UNDATED]);
+        assert_eq!(mixed["assets"][1]["album"], OTHER_ALBUM);
+        assert!(
+            mixed["album"].is_null(),
+            "a mixed presentation must not seek automatically"
+        );
+
+        let error = photos
+            .prepare_show(show_refs(&[None]), Some(ALBUM.to_owned()), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Missing)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn album_resume_survives_offline_reopen_but_not_unsharing_or_replacing_connection() {
+        let (dir, cache, photos, url, mock, server) = setup().await;
+        let allowed = BTreeSet::from([ALBUM.to_owned()]);
+        photos
+            .configure("save", url.clone(), KEY.into(), allowed.clone())
+            .await
+            .unwrap();
+        photos.assets(ALBUM, 0, 1, None).await.unwrap();
+        let epoch = photos.epoch();
+        let settings = dir.path().join("immich/settings.json");
+        let before = fs::read(&settings).unwrap();
+        let asset = json!({"album":ALBUM,"id":ASSET});
+        photos.record_displayed(epoch, &asset);
+        photos.flush_resume().await.unwrap();
+        assert_eq!(fs::read(&settings).unwrap(), before);
+        drop(photos);
+
+        mock.fail_assets.store(true, Ordering::Relaxed);
+        let restored = Photos::default();
+        restored.open(dir.path(), cache).await.unwrap();
+        assert_eq!(
+            restored.resume_id(restored.epoch(), ALBUM).as_deref(),
+            Some(ASSET)
+        );
+        let album = restored
+            .prepare_show(show_refs(&[None]), None, false)
+            .await
+            .unwrap();
+        assert_eq!(ids(&album["assets"]), [ASSET]);
+        assert_eq!(restored.status()["connection"], "offline");
+        restored
+            .set_order(Some(ALBUM.to_owned()), "newest")
+            .await
+            .unwrap();
+
+        restored
+            .configure("save", url.clone(), KEY.into(), BTreeSet::new())
+            .await
+            .unwrap();
+        let config = restored
+            .configure("save", url.clone(), KEY.into(), allowed.clone())
+            .await
+            .unwrap();
+        assert!(config["orders"].get(ALBUM).is_none());
+        restored.record_displayed(epoch, &asset);
+        assert_eq!(restored.resume_id(restored.epoch(), ALBUM), None);
+        restored.record_displayed(restored.epoch(), &asset);
+        restored.flush_resume().await.unwrap();
+        restored
+            .configure("save", url, "replacement-key".into(), allowed)
+            .await
+            .unwrap();
+        assert_eq!(restored.resume_id(restored.epoch(), ALBUM), None);
+        server.abort();
     }
 
     #[tokio::test]

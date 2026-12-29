@@ -3,7 +3,6 @@ import { command, preloadMedia } from './api.js';
 import { CameraPicker } from './cameras.js';
 import { message, n, t } from './i18n.js';
 import { clipCount } from './lists.js';
-import { queueName } from './queue.js';
 import { Artwork, Icon, IconButton, LiveBadge, time } from './ui.js';
 
 const youtubeHost = /(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\.?$/i;
@@ -92,8 +91,8 @@ function LivePreview({ live, index, draft, busy, change, ...actions }) {
   </div>`;
 }
 
-function LinkPreview({ url, label, entry, previewTitles, busy, create, add, destinationName, hasAnchor, immediate }) {
-  const { key, index, list } = entry;
+function LinkPreview({ url, label, entry, busy, create, add, destinationName, hasAnchor, immediate }) {
+  const { index, list } = entry;
   const row = useRef(null);
   const [preview, setPreview] = useState(null);
 
@@ -104,10 +103,7 @@ function LinkPreview({ url, label, entry, previewTitles, busy, create, add, dest
       request = new AbortController();
       try {
         const result = await command({ op: 'preview', url, playlist: list }, request.signal);
-        if (!request.signal.aborted) {
-          if (list && result.title) previewTitles.set(key, result.title);
-          setPreview(result);
-        }
+        if (!request.signal.aborted) setPreview(result);
       } catch {
         // Actions remain available when optional metadata cannot be loaded.
       }
@@ -119,9 +115,8 @@ function LinkPreview({ url, label, entry, previewTitles, busy, create, add, dest
       unobserve?.();
       clearTimeout(timer);
       request?.abort();
-      if (list) previewTitles.delete(key);
     };
-  }, [url, key, list, previewTitles, immediate]);
+  }, [url, list, immediate]);
 
   const item = preview?.item;
   const kind = list ? t('YouTube playlist') : t('YouTube clip');
@@ -143,7 +138,7 @@ function LinkPreview({ url, label, entry, previewTitles, busy, create, add, dest
   </div>`;
 }
 
-export function PasteBox({ playlists, run, notify, active, showPlayback, inLibrary, targetKey, browseTarget, hasAnchor, disabledGlobalPaste, onPlaylistCreated, onAdded }) {
+export function PasteBox({ destination, run, notify, active, showPlayback, inLibrary, hasAnchor, disabledGlobalPaste, onPlaylistCreated, onAdded }) {
   const [text, setText] = useState('');
   const [pasted, setPasted] = useState(false);
   const [edits, setEdits] = useState({});
@@ -154,8 +149,6 @@ export function PasteBox({ playlists, run, notify, active, showPlayback, inLibra
   const cameraToggle = useRef(null);
   const focusOnReveal = useRef(false);
   const removedFocus = useRef(null);
-  const titles = useRef(null);
-  const previewTitles = titles.current ??= new Map();
   const { links, previews, singles, firstPlaylist, streams } = useMemo(() => {
     const links = pastedLinks(text);
     const singles = [];
@@ -176,8 +169,8 @@ export function PasteBox({ playlists, run, notify, active, showPlayback, inLibra
     });
     return { links, previews, singles, firstPlaylist, streams };
   }, [text]);
-  const target = targetKey || browseTarget || 'standalone';
-  const destinationName = playlists.find(({ key }) => key === target)?.name ?? queueName;
+  const target = destination?.key;
+  const destinationName = destination?.name;
   const cameraOpen = active && openCameraContext === target;
   const variant = inLibrary ? 'playlist' : 'playback';
   const cameraId = `${variant}-camera-picker`;
@@ -207,7 +200,7 @@ export function PasteBox({ playlists, run, notify, active, showPlayback, inLibra
     setEdits({});
     if (pasted) {
       const links = accepted ?? pastedLinks(value);
-      if (singleClip(links)) preloadMedia({ playlist: target === 'standalone' ? '' : target, url: links[0].url });
+      if (target && singleClip(links)) preloadMedia({ playlist: target, url: links[0].url });
     }
   }
 
@@ -257,13 +250,10 @@ export function PasteBox({ playlists, run, notify, active, showPlayback, inLibra
     }
   }, [active]);
 
-  async function create({ key, index }) {
+  async function create({ index }) {
     if (busy) return;
     setBusy(true);
-    const previewTitle = previewTitles.get(key);
-    const result = await run('playlist_import', {
-      url: links[index].url, ...(previewTitle && { preview_title: previewTitle }),
-    }, {
+    const result = await run('playlist_import', { url: links[index].url }, {
       success: t('Playlist created. Importing clips…'),
     });
     setBusy(false);
@@ -273,7 +263,7 @@ export function PasteBox({ playlists, run, notify, active, showPlayback, inLibra
   }
 
   async function add(indices, position, { play = false, playlist = false } = {}) {
-    if (!indices.length || busy) return;
+    if (!target || !indices.length || busy) return;
     setBusy(true);
     // The first Play now becomes the anchor; insert the rest in reverse after it.
     // Play next without a saved/current clip appends, so keep the input order.
@@ -309,21 +299,19 @@ export function PasteBox({ playlists, run, notify, active, showPlayback, inLibra
   }
 
   function submit() {
+    if (!target) return;
     if (firstPlaylist) create(firstPlaylist);
     else add(singles, 'end');
   }
 
-  const immediate = pasted && singleClip(links);
-  const heading = (!inLibrary || !targetKey) && (target === 'standalone'
-    ? t('Add to queue')
-    : html`${headingBefore}<bdi>${destinationName}</bdi>${headingAfter}`);
+  const immediate = pasted && links.length === 1;
+  const heading = target ? html`${headingBefore}<bdi>${destinationName}</bdi>${headingAfter}` : t('Add links');
 
   return html`<div class=${inLibrary ? 'paste playlist-paste' : 'card paste playback-paste'}>
     ${!inLibrary && html`<div class="paste-head"><h2 title=${destinationName}>${heading}</h2>${!disabledGlobalPaste && html`<span class="keyboard-hint">${t('Paste anywhere')}</span>`}</div>`}
-    <form class="paste-form" ref=${composer} tabIndex="-1" aria-label=${t('Add links to {destination}', { destination: destinationName })} onSubmit=${(event) => event.preventDefault()}>
-      ${inLibrary && !targetKey && html`<p class="paste-help">${heading}</p>`}
+    <form class="paste-form" ref=${composer} tabIndex="-1" aria-label=${target ? t('Add links to {destination}', { destination: destinationName }) : t('Add links')} onSubmit=${(event) => event.preventDefault()}>
       <div class="paste-compose">
-        <div class="paste-field"><${Icon} name="link" /><textarea ref=${input} value=${text} aria-label=${t('Links for {destination}', { destination: destinationName })}
+        <div class="paste-field"><${Icon} name="link" /><textarea ref=${input} value=${text} aria-label=${target ? t('Links for {destination}', { destination: destinationName }) : t('Add links')}
           aria-describedby=${!text || links.length ? helpId : undefined} aria-keyshortcuts=${links.length ? 'Enter Shift+Enter Escape' : undefined}
           rows=${!inLibrary && text.includes('\n') ? 3 : 1} placeholder=${t('Paste a link')} readOnly=${busy}
           inputmode="url" enterkeyhint="send" autocapitalize="off" autocorrect="off" spellcheck=${false}
@@ -335,22 +323,23 @@ export function PasteBox({ playlists, run, notify, active, showPlayback, inLibra
           ${text && html`<${IconButton} icon="close" label=${t('Clear links')} disabled=${busy} onClick=${() => { update(''); input.current.focus(); }} />`}
         </div>
         <button type="button" class="icon-button camera-toggle" ref=${cameraToggle} title=${t('Discover cameras')} aria-label=${t('Discover cameras')}
-          aria-expanded=${cameraOpen} aria-controls=${cameraOpen ? cameraId : undefined}
+          aria-expanded=${cameraOpen} aria-controls=${cameraOpen ? cameraId : undefined} disabled=${!target}
           onClick=${() => cameraOpen ? closeCameras() : setOpenCameraContext(target)}><${Icon} name="live" /></button>
       </div>
       ${!text ? html`<p class="paste-help" id=${helpId}>${t('YouTube clips, playlists and stream links')}</p>` : links.length > 0 && html`
         <span class="sr-only" id=${helpId}>${firstPlaylist
           ? t('Enter creates a new playlist. Shift+Enter adds a line. Escape clears links.')
           : t('Enter adds to the end. Shift+Enter adds a line. Escape clears links.')}</span>`}
-      ${bulkLabel && html`<div class="paste-bulk"><small>${bulkLabel}</small><${MediaActions} scope=${bulkLabel} indices=${singles} ...${actions} /></div>`}
-      ${text.trim() && (links.length ? html`
+      ${target && bulkLabel && html`<div class="paste-bulk"><small>${bulkLabel}</small><${MediaActions} scope=${bulkLabel} indices=${singles} ...${actions} /></div>`}
+      ${target && text.trim() && (links.length ? html`
         <div class="paste-preview" role="region" aria-label=${t('Link previews')} tabIndex="0">
           ${previews.map((entry) => {
             const { key, index } = entry;
             const { url, label, live } = links[index];
             return live
               ? html`<${LivePreview} key=${key} ...${{ live, index, change }} ...${actions} draft=${edits[index]} />`
-              : html`<${LinkPreview} key=${key} ...${{ url, label, entry, previewTitles, create, immediate }} ...${actions} />`;
+              : html`<${LinkPreview} key=${key} ...${{ url, label, entry, create }} ...${actions}
+                  immediate=${immediate && (entry.list || !firstPlaylist)} />`;
           })}
         </div>
       ` : html`<p class="field-error" role="status">${t('No YouTube or stream link found.')}</p>`)}

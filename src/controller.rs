@@ -2,6 +2,7 @@ mod health;
 mod history;
 mod intent;
 mod kodi;
+mod local;
 mod media;
 mod playback;
 mod playlists;
@@ -161,6 +162,7 @@ enum Update {
 
 struct Controller {
     options: Options,
+    local: Option<Arc<local::Sample>>,
     store: Store,
     lib: Library,
     cache: Cache,
@@ -274,8 +276,6 @@ pub async fn run(
     lib.prune_photos(&options.photos);
     lib.queue
         .retain(|i| i["local"] != true && i["presentation_music"] != true);
-    lib.standalone
-        .retain(|i| i["local"] != true && i["presentation_music"] != true);
     for list in &mut lib.playlists {
         list.items
             .retain(|i| i["local"] != true && i["presentation_music"] != true);
@@ -290,8 +290,12 @@ pub async fn run(
         let path = tokio::fs::canonicalize(path)
             .await
             .context("Could not locate the local sample")?;
-        ensure!(path.is_file(), "The local sample must be a regular file");
-        Some((path.clone(), media::local_item(&path)?))
+        ensure!(
+            tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()),
+            "The local sample must be a regular file"
+        );
+        let item = media::local_item(&path)?;
+        Some((Arc::new(local::Sample::new(path)), item))
     } else {
         None
     };
@@ -327,6 +331,7 @@ pub async fn run(
     let volume = lib.settings["volume"].as_u64().unwrap_or(55);
     let mut c = Controller {
         options,
+        local: sample.as_ref().map(|(sample, _)| sample.clone()),
         store,
         lib,
         cache,
@@ -414,8 +419,7 @@ pub async fn run(
     c.remember_position();
     c.publish(&state, true).await?;
     c.prepare_decoder();
-    if let Some((path, item)) = sample {
-        c.options.sample = Some(path);
+    if let Some((_, item)) = sample {
         let key = text(&item, "key").to_owned();
         c.lib.insert(item, "now", None)?;
         c.structural();
@@ -567,11 +571,13 @@ pub async fn run(
     } else {
         c.checkpoint()
     };
+    let photos_saved = c.options.photos.flush_resume().await;
     let cache = c.cache.clone();
     drop(c);
     drop(player_events);
     let (stopped, player) = tokio::join!(cache.shutdown(), &mut player_task.0);
     saved
+        .and(photos_saved)
         .and(stopped)
         .and(player.context("Player shutdown failed"))
 }
@@ -816,17 +822,19 @@ impl Controller {
             resolver: self.resolver.clone(),
             lock,
             tool: self.tool.clone(),
-            local: self.options.sample.clone(),
+            local: self.local.clone(),
             item,
             settings,
             device: self.device.clone(),
         }
     }
 
-    // Overlap the first decode check with stream resolution. Never delay an
-    // audio-only load or compete with the full display/audio benchmark.
+    // Overlap the first decode check with stream resolution. A local sample
+    // uses existing evidence rather than running a smoke test before we know
+    // whether the file even has H.264 video.
     fn prepare_decoder(&mut self) {
         if self.tier == Tier::Audio
+            || self.current().is_some_and(|item| item["local"] == true)
             || self.lib.settings["hwdec"] != true
             || !source::VideoPolicy::requested(&self.lib.settings, &self.device)
             || self.device["h264_verified"].is_boolean()
@@ -972,6 +980,7 @@ impl Controller {
             self.message = "Cache unavailable; streaming directly".into();
         } else if loaded.media["video"].is_null()
             && settings["mode"] != "audio"
+            && item["local"] != true
             && self.message.is_empty()
         {
             self.message = if cached {
@@ -1080,14 +1089,25 @@ impl Controller {
     }
 
     async fn stop(&mut self) -> Result<()> {
+        // Keep the reported clock (including an in-flight seek), not the
+        // position of the player after unloading it. Live sources reconnect.
+        let position = if self.current().is_some_and(|item| !live(item)) {
+            self.position()
+        } else {
+            0.
+        };
         self.disarm_import_autoplay();
         self.unload().await?;
         self.message.clear();
         self.reset_session();
         self.paused = true;
-        self.passive(Phase::Selected, Status::Idle, self.start_offset());
-        self.lib.active_playback_mut().repeats = 0;
-        self.dirty_lib = true;
+        self.passive(Phase::Selected, Status::Idle, position);
+        if let Some(playback) = self.lib.playback.get_mut(&self.lib.active_playlist)
+            && playback.repeats != 0
+        {
+            playback.repeats = 0;
+            self.dirty_lib = true;
+        }
         self.remember_position();
         self.checkpoint()
     }
@@ -1214,6 +1234,10 @@ impl Controller {
     }
 
     async fn command(&mut self, command: &Value) -> Result<Value> {
+        self.command_with_play_wake(command, true).await
+    }
+
+    async fn command_with_play_wake(&mut self, command: &Value, wake_play: bool) -> Result<Value> {
         // Remote navigation registers the press even when it only moves focus.
         if command["op"] != "remote" && is_user_operation(command) {
             self.note_interaction(Instant::now());
@@ -1247,6 +1271,13 @@ impl Controller {
                 "The current clip changed. Seek again on the new clip."
             );
         }
+        if command["op"] == "playlist_delete"
+            && text(command, "key") == self.lib.active_playlist
+            && self.soundtrack.has_playlist()
+        {
+            // Capture the real playlist selection, not the temporary music.
+            self.stop_slides().await?;
+        }
         if matches!(
             text(command, "op"),
             "remove" | "remove_many" | "clear" | "playlist_delete"
@@ -1257,7 +1288,7 @@ impl Controller {
             self.remember_position();
         }
         let before = self.recordable(command);
-        let mut result = self.execute(command).await?;
+        let mut result = self.execute(command, wake_play).await?;
         if let Some(token) = self.finish_history(before, text(command, "_client"), &result) {
             result["undo_token"] = json!(token);
         }
@@ -1268,8 +1299,7 @@ impl Controller {
         Ok(result)
     }
 
-    // Entry keys are stable when switching active playlists, but their backing
-    // storage moves between queue, standalone and a saved playlist.
+    // Switching playlists swaps their clip storage without changing entry keys.
     fn stream_details(&self, key: &str) -> Result<Value> {
         let item = self
             .lib
@@ -1327,7 +1357,7 @@ impl Controller {
         Ok(())
     }
 
-    async fn execute(&mut self, command: &Value) -> Result<Value> {
+    async fn execute(&mut self, command: &Value, wake_play: bool) -> Result<Value> {
         let op = text(command, "op");
         if matches!(
             op,
@@ -1408,13 +1438,13 @@ impl Controller {
             "tv_power" => self.tv_power_command(text(command, "action")).await?,
             "add" | "playlist_import" => return self.add(command).await,
             "cancel_import" => self.cancel_import(text(command, "key"))?,
-            "play" => self.play(command).await?,
             "pause" => {
                 self.set_wake(None);
                 self.set_paused(true).await?;
             }
             "toggle" if self.phase.wants_media() && !self.paused => self.set_paused(true).await?,
-            "toggle" => self.play(command).await?,
+            "play" | "toggle" if wake_play => self.play_intentionally(command).await?,
+            "play" | "toggle" => self.play(command).await?,
             "next" => {
                 let source = if command["_osd_wrap"] == true {
                     NextSource::Osd
@@ -2614,7 +2644,7 @@ mod tests {
         let (store, mut lib, _) = Store::open(&data.join("library.sqlite3")).unwrap();
         lib.configure(&json!({"mode":"video","hwdec":false}))
             .unwrap();
-        lib.playback.entry(String::new()).or_default().repeat = "all".into();
+        lib.active_playback_mut().repeat = "all".into();
         store.save(&lib, 0.).unwrap();
         drop(store);
         let sample = root.path().join("sample.mp4");
@@ -2641,6 +2671,7 @@ mod tests {
         let (state, mut snapshots) = watch::channel(Arc::new(crate::snapshot::Snapshot::default()));
         let (screen, captures) = mpsc::channel::<player::ScreenRequest>(1);
         let (_keys, cec) = mpsc::channel(1);
+        let database = options.data.join("library.sqlite3");
         let exercise = async move {
             let send = async |command| {
                 let (reply, result) = oneshot::channel();
@@ -2701,23 +2732,43 @@ mod tests {
                     .unwrap();
                 assert_eq!(repeated["current"], current);
             }
+            send(json!({"op":"pause"})).await;
+            send(json!({"op":"seek","position":1.75})).await;
             send(json!({"op":"stop"})).await;
             released().await;
             {
                 let stopped = snapshots.borrow();
                 assert_eq!(stopped["player"]["status"], "idle");
                 assert_eq!(stopped["current"], current);
-                assert_eq!(number(&stopped["player"], "position"), 0.);
+                assert_eq!(number(&stopped["player"], "position"), 1.75);
+                let (_, saved, checkpoint) = Store::open(&database).unwrap();
+                assert_eq!(saved.current.as_deref(), current.as_str());
+                assert_eq!(saved.queue[saved.index().unwrap()]["resume"], 1.75);
+                assert_eq!(saved.playback[&saved.active_playlist].repeats, 0);
+                assert_eq!(checkpoint, 1.75);
             }
             send(json!({"op":"play"})).await;
-            snapshots
-                .wait_for(|state| state["player"]["status"] == "playing")
-                .await
-                .unwrap();
+            {
+                let resumed = snapshots
+                    .wait_for(|state| state["player"]["status"] == "playing")
+                    .await
+                    .unwrap();
+                assert!(number(&resumed["player"], "position") >= 1.5);
+            }
             assert!(
                 capture().await.is_ok(),
                 "the queue entry could not be replayed"
             );
+            send(json!({"op":"stop"})).await;
+            send(json!({"op":"seek","position":0.,"key":current})).await;
+            {
+                let rewound = snapshots.borrow();
+                assert_eq!(rewound["player"]["status"], "idle");
+                assert_eq!(number(&rewound["player"], "position"), 0.);
+                let (_, saved, checkpoint) = Store::open(&database).unwrap();
+                assert!(saved.queue[saved.index().unwrap()].get("resume").is_none());
+                assert_eq!(checkpoint, 0.);
+            }
             let removed = send(json!({"op":"remove","key":current})).await;
             released().await;
             {
@@ -2759,7 +2810,7 @@ mod tests {
 
     #[test]
     fn cache_scope_uses_playable_media_ids_from_all_lists() {
-        let lib = Library {
+        let mut lib = Library {
             queue: vec![
                 json!({"key":"queue-key", "id":"shared"}),
                 json!({"key":"sample-key", "id":"sample", "local":true}),
@@ -2767,18 +2818,18 @@ mod tests {
                 json!({"key":"unavailable-key", "id":"relisted", "status":"deleted"}),
             ]
             .into(),
-            playlists: vec![Playlist {
-                key: "playlist-key".into(),
-                name: "Library".into(),
-                items: vec![
-                    json!({"key":"copy-key", "id":"shared"}),
-                    json!({"key":"saved-key", "id":"saved"}),
-                    json!({"key":"relisted-key", "id":"relisted"}),
-                ]
-                .into(),
-            }],
             ..Library::default()
         };
+        lib.playlists.push(Playlist {
+            key: "playlist-key".into(),
+            name: "Library".into(),
+            items: vec![
+                json!({"key":"copy-key", "id":"shared"}),
+                json!({"key":"saved-key", "id":"saved"}),
+                json!({"key":"relisted-key", "id":"relisted"}),
+            ]
+            .into(),
+        });
         assert_eq!(
             cache_item_ids(&lib),
             HashSet::from(["shared".into(), "saved".into(), "relisted".into()])

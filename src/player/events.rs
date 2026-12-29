@@ -200,6 +200,9 @@ impl Session {
         mpv: &mut Mpv,
         tx: &mpsc::Sender<Value>,
     ) -> io::Result<bool> {
+        if self.audio_release_reply(request, message, mpv) {
+            return Ok(false);
+        }
         if matches!(mpv.audio_fallback, AudioFallback::Preferred(Some(probe)) if probe == request) {
             mpv.audio_fallback = AudioFallback::Preferred(None);
             if self.active.as_ref().is_some_and(|a| a.started) {
@@ -338,11 +341,14 @@ impl Session {
         {
             clock_running = self.observe_pcm(mpv);
         }
-        if event == "idle" && self.holding {
-            // An error in the retired source can release the VO underneath us.
-            self.holding = false;
-            self.drained_audio = false;
-            self.status = "idle";
+        if event == "idle" {
+            self.probe_audio_release(mpv).await?;
+            if self.holding {
+                // An error in the retired source can release the VO underneath us.
+                self.holding = false;
+                self.drained_audio = false;
+                self.status = "idle";
+            }
         }
         let Some(active) = &mut self.active else {
             return Ok(false);

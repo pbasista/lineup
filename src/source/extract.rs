@@ -20,7 +20,7 @@ use tokio::{
 
 pub(super) use worker::Primer;
 
-use super::{clean_playlist_title, item, network, video_id};
+use super::{clean_playlist_title, item, network, playlist_import_name, video_id};
 
 const MAX_VIDEO_OUTPUT: usize = 6 * 1024 * 1024;
 const MAX_ENTRY_OUTPUT: usize = 64 * 1024;
@@ -32,7 +32,7 @@ pub(super) const RECOVERY_TIMEOUT: Duration = Duration::from_secs(17);
 // Let the controller see one item beyond its 1000-video limit.
 const MAX_ENTRIES: usize = 1001;
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
-const PLAYLIST_FIELDS: &str = "%(.{id,ie_key,title,channel,uploader,duration,availability,thumbnail,thumbnails,live_status,upload_date,view_count,like_count,dislike_count,playlist_title})j";
+const PLAYLIST_FIELDS: &str = "%(.{id,ie_key,title,channel,uploader,duration,availability,thumbnail,thumbnails,live_status,upload_date,view_count,like_count,dislike_count,playlist_title,playlist_channel,playlist_uploader})j";
 const VIDEO_FIELDS: &str = "%(.{id,ie_key,title,channel,uploader,duration,availability,thumbnail,thumbnails,live_status,upload_date,view_count,like_count,dislike_count,subtitles,automatic_captions})j";
 const FORMAT_FIELDS: &str = "%(formats.:.{format_id,format_note,url,protocol,ext,acodec,vcodec,width,height,fps,filesize,abr,tbr,language,language_preference,http_headers,dynamic_range,has_drm,rows,columns,fragments})j";
 static PLAYBACK: Semaphore = Semaphore::const_new(1);
@@ -543,7 +543,10 @@ async fn entries(stdout: impl AsyncRead + Unpin, tx: &mpsc::Sender<Value>) -> Re
                     .as_str()
                     .and_then(clean_playlist_title)
             {
-                item["playlist_title"] = Value::String(title);
+                let owner = ["playlist_channel", "playlist_uploader"]
+                    .into_iter()
+                    .find_map(|field| entry[field].as_str().and_then(clean_playlist_title));
+                item["_playlist_name"] = Value::String(playlist_import_name(title, owner));
             }
             tx.send(item)
                 .await
@@ -613,7 +616,7 @@ mod tests {
         writer
             .write_all(br#"{"id":"invalid","playlist_title":"Invalid entry"}
 {"id":"abcdefghijk","ie_key":"Other","playlist_title":"Other extractor"}
-{"id":"abcdefghijk","title":"First","ie_key":"Youtube","upload_date":"20240229","view_count":0,"playlist_title":" \tThe\n playlist "}
+{"id":"abcdefghijk","title":"First","channel":"Clip uploader","ie_key":"Youtube","upload_date":"20240229","view_count":0,"playlist_title":" \tThe\n playlist ","playlist_channel":"\t","playlist_uploader":" Curator "}
 "#)
             .await
             .unwrap();
@@ -638,11 +641,24 @@ mod tests {
         assert_eq!(first["upload_date"], "2024-02-29");
         assert_eq!(first["view_count"], 0);
         assert!(first.get("like_count").is_none());
-        assert_eq!(first["playlist_title"], "The playlist");
+        assert_eq!(first["_playlist_name"], "Curator - The playlist");
+        assert_eq!(first["channel"], "Clip uploader");
         assert!(second.get("view_count").is_none());
-        assert!(second.get("playlist_title").is_none());
-        assert!(third.get("playlist_title").is_none());
+        assert!(second.get("_playlist_name").is_none());
+        assert!(third.get("_playlist_name").is_none());
         assert_eq!(third["status"], "deleted");
+    }
+
+    #[tokio::test]
+    async fn playlist_without_owner_does_not_use_clip_uploader() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let entry =
+            br#"{"id":"abcdefghijk","title":"Track","uploader":"Singer","playlist_title":"Songs"}
+"#;
+        assert_eq!(entries(entry.as_slice(), &tx).await.unwrap(), 1);
+        let clip = rx.recv().await.unwrap();
+        assert_eq!(clip["_playlist_name"], "Songs");
+        assert_eq!(clip["channel"], "Singer");
     }
 
     #[tokio::test]

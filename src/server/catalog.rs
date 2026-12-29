@@ -1,4 +1,4 @@
-//! Read-only projection of the Queue and saved playlists for LAN remotes.
+//! Read-only projection of keyed playlists for LAN remotes and downloads.
 use serde_json::Value;
 
 use super::valid_key;
@@ -17,10 +17,6 @@ pub(super) fn public_clip(item: &Value) -> bool {
         && !matches!(text(item, "status"), "private" | "deleted" | "unavailable")
 }
 
-pub(super) fn saved_key(key: &str) -> bool {
-    key != "standalone" && valid_key(key)
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Playlist<'a> {
     pub key: &'a str,
@@ -29,22 +25,6 @@ pub(super) struct Playlist<'a> {
 }
 
 impl<'a> Playlist<'a> {
-    // The empty key always means Queue. The active list's authoritative
-    // contents are in `queue`, even when it is a named playlist.
-    pub fn queue(state: &'a Snapshot) -> Self {
-        Self {
-            key: "",
-            name: "Queue",
-            items: items(
-                &state[if state.active_playlist().is_empty() {
-                    "queue"
-                } else {
-                    "standalone"
-                }],
-            ),
-        }
-    }
-
     pub fn resume(self, state: &Snapshot, playable: fn(&Value) -> bool) -> Option<&'a Value> {
         let current = if self.key == state.active_playlist() {
             state["current"].as_str()
@@ -62,21 +42,15 @@ impl<'a> Playlist<'a> {
     }
 }
 
-pub(super) fn saved_playlists(state: &Snapshot) -> impl Iterator<Item = Playlist<'_>> {
-    let active = state.active_playlist();
-    state.saved_playlists().filter_map(move |list| {
-        saved_key(&list.key).then(|| Playlist {
-            key: &list.key,
-            name: &list.name,
-            items: if list.key == active {
-                items(state.queue())
-            } else {
-                list.items()
-            },
-        })
-    })
-}
-
 pub(super) fn playlists(state: &Snapshot) -> impl Iterator<Item = Playlist<'_>> {
-    std::iter::once(Playlist::queue(state)).chain(saved_playlists(state))
+    let active = state.active_playlist();
+    state.saved_playlists().map(move |list| Playlist {
+        key: &list.key,
+        name: &list.name,
+        items: if list.key == active {
+            items(state.queue())
+        } else {
+            list.items()
+        },
+    })
 }

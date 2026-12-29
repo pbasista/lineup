@@ -1,20 +1,94 @@
-import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
+import { Component, html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
 import { photoImageUrl, photoRequest, usePhotoQuery } from './api.js';
+import { ConfirmAction } from './confirm.js';
 import { CacheIcon, Choice, Icon, IconButton, OptionButtons, time } from './ui.js';
 import { PhotoControls } from './playback.js';
-import { maxPhotoRefs, newShow, PhotoEditor, photoRefKey } from './photo-editor.js';
+import { LivePhotoVideos, maxPhotoRefs, newShow, PhotoEditor, photoPlaybackProblem, photoRefKey, playPhotoShow } from './photo-editor.js';
+import { PhotoOrder, photoOrders } from './photo-settings.js';
 import { locale, message, n, t } from './i18n.js';
 
 const empty = [];
-const pageSize = 30;
-const albumPageSize = 8;
+const pageSize = 48;
+const albumBatch = 24;
+const emptyFeed = { pages: empty, count: 0, total: null, error: null };
 const filters = [['all', t('All media')], ['image', t('Photos')], ['video', t('Videos')]];
 const cacheText = { full: t('Fully cached on LineUp'), partial: t('Partially cached on LineUp'), none: t('Not cached on LineUp') };
 const photoDate = new Intl.DateTimeFormat(locale, { dateStyle: 'medium' });
 const number = new Intl.NumberFormat(locale).format;
-const pageRange = (start, end, total) => t('{start}–{end} of {total}', { start: number(start), end: number(end), total: number(total) });
 const assetQuery = (album, offset, limit, type) => `assets?${new URLSearchParams({ album, offset, limit, ...(type !== 'all' && { type }) })}`;
 const assetTitle = (asset) => asset.title || (asset.type === 'video' ? t('Untitled video') : t('Untitled photo'));
+const assetAt = (pages, index) => pages[Math.floor(index / pageSize)]?.[index % pageSize];
+
+const showAlbum = ({ refs }) => refs.length === 1 && !refs[0].id ? refs[0].album : null;
+
+function shortenName(name, limit) {
+  if (name.length <= limit) return name;
+  const characters = Array.from(name);
+  return characters.length > limit ? `${characters.slice(0, limit - 1).join('').trimEnd()}…` : name;
+}
+
+function selectionName(refs, albums) {
+  const ids = new Set(refs.map(({ album }) => album));
+  const names = Array.from(ids, (id) => albums.get(id)?.name?.replace(/\p{Cc}+/gu, ' ').trim() || t('Untitled album'));
+  const combined = names.join(' + ');
+  const shortened = shortenName(combined, 120);
+  if (names.length === 1 || combined === shortened) return shortened;
+  // Leave room for the second album even if the first has a very long name.
+  names[0] = shortenName(names[0], 58);
+  return shortenName(names.join(' + '), 120);
+}
+
+function useScrollMore(enabled, next, root, rootMargin = '280px') {
+  const sentinel = useRef(null);
+  useEffect(() => {
+    const node = sentinel.current;
+    if (!enabled || !node) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) next();
+    }, { root: root?.current ?? node.closest('.tab-panel'), rootMargin });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [enabled, next, root, rootMargin]);
+  return sentinel;
+}
+
+function useAssetFeed(key, album, filter, enabled) {
+  const [stored, setStored] = useState(emptyFeed);
+  const [requested, setRequested] = useState(null);
+  const feed = stored.key === key ? stored : emptyFeed;
+  const { pages, count, total, error } = feed;
+  const more = total == null || count < total;
+  const loading = enabled && more && !error && (!pages.length || (requested?.key === key && requested.count === count));
+  const next = useCallback(() => setRequested({ key, count }), [key, count]);
+
+  useEffect(() => {
+    if (!loading) return;
+    const controller = new AbortController();
+    const overlap = Number(count > 0);
+    const path = assetQuery(album, count - overlap, pageSize + overlap, filter);
+    photoRequest(path, undefined, controller.signal).then(({ items, total }) => {
+      if (controller.signal.aborted) return;
+      // An overlapping item detects an album that shifted while we were scrolling.
+      if ((overlap && items[0]?.id !== assetAt(pages, count - 1).id) || items.length - overlap !== Math.min(pageSize, total - count)) {
+        setStored({ ...feed, key, changed: true, error: t('The album changed while browsing.') });
+        return;
+      }
+      const page = overlap ? items.slice(1) : items;
+      const ids = feed.ids ?? new Set();
+      if (page.some(({ id }) => ids.has(id))) {
+        setStored({ ...feed, key, changed: true, error: t('The album changed while browsing.') });
+        return;
+      }
+      for (const { id } of page) ids.add(id);
+      setStored({ key, ids, pages: [...pages, page], count: count + page.length, total, error: null });
+    }, (failure) => {
+      if (!controller.signal.aborted) setStored({ ...feed, key, error: message(failure.message) });
+    });
+    return () => controller.abort();
+  }, [loading, key, album, filter, feed, pages, count]);
+
+  return { ...feed, loading, more, next, retry: () => setStored({ ...feed, error: null }) };
+}
 
 function PhotoImage({ album, id, type, preview, eager }) {
   const [unavailable, setUnavailable] = useState(false);
@@ -26,7 +100,7 @@ function PhotoImage({ album, id, type, preview, eager }) {
   </span>`;
 }
 
-function OnTV({ presentation, connected, run, showTV }) {
+function OnTV({ presentation, connected, run, showTV, queueLength }) {
   const [target, setTarget] = useState(null);
   const { active, paused, loading, video, standby, index, count, name, title, album, id, error, interval } = presentation;
   if (!active && !error) return null;
@@ -45,7 +119,7 @@ function OnTV({ presentation, connected, run, showTV }) {
       ${error && html`<small class="photo-field-error" role="status">${message(error)}</small>`}
     </div>
     <div class="photo-live-actions">
-      <${PhotoControls} ...${{ presentation, connected, run }} />
+      <${PhotoControls} ...${{ presentation, connected, run, queueLength }} />
       <div class="actions">
         ${count > 1 && html`<form class="actions photo-jump" onSubmit=${jump}>
           <label class="sr-only" for="photo-jump-index">${t('Slide number')}</label><input id="photo-jump-index" type="number" required min="1" max=${count} step="1" value=${target ?? index + 1} disabled=${!connected} onInput=${(event) => setTarget(event.currentTarget.value)} />
@@ -54,10 +128,11 @@ function OnTV({ presentation, connected, run, showTV }) {
         <button type="button" onClick=${showTV}><${Icon} name="screen" />${t('TV preview')}</button>
       </div>
     </div>
+    <${LivePhotoVideos} ...${{ presentation, connected, run }} />
   </section>`;
 }
 
-function AssetDetails({ asset, album, index, count, canMove, move, loading, pageError, retry, playlists, connected, dismiss, notify, showPlaylists }) {
+function AssetDetails({ asset, album, index, count, canMove, move, loading, pageError, retry, playlists, connected, play, playDisabled, playbackProblem, dismiss, notify, showPlaylists, offlineReady }) {
   const heading = useRef(null);
   const title = assetTitle(asset);
   const video = asset.type === 'video';
@@ -91,17 +166,15 @@ function AssetDetails({ asset, album, index, count, canMove, move, loading, page
     }
   }
   async function useAsset(action) {
-    if (actionsDisabled) return;
+    if (actionsDisabled || (action === 'play' && playDisabled)) return;
     setBusy(action);
     setError('');
     try {
-      if (video) {
-        await photoRequest('play', { album: album.id, id: asset.id, ...(action === 'enqueue' && { enqueue: true }), ...(action === 'save' && { playlist }) });
-        notify(action === 'play' ? t('Immich video sent to the TV.') : action === 'enqueue' ? t('Immich video added to the queue.') : t('Immich video saved to the playlist.'));
+      if (action === 'play') {
+        await play(asset);
       } else {
-        const show = { ...newShow(), name: t('Photo'), refs: [{ album: album.id, id: asset.id }], interval: 0, layout: 'fit', music: null };
-        await photoRequest('play', { show });
-        notify(t('Immich photo sent to the TV.'));
+        await photoRequest('play', { album: album.id, id: asset.id, ...(action === 'enqueue' ? { enqueue: true } : { playlist }) });
+        notify(action === 'enqueue' ? t('Immich video added to the active playlist.') : t('Immich video saved to the playlist.'));
       }
       dismiss();
     } catch (failure) {
@@ -126,53 +199,147 @@ function AssetDetails({ asset, album, index, count, canMove, move, loading, page
         <div class="actions"><button type="button" disabled=${actionsDisabled} onClick=${() => {
           heading.current.focus({ preventScroll: true });
           retry();
-        }}><${Icon} name="refresh" />${t('Retry loading album page')}</button></div>
+        }}><${Icon} name="refresh" />${t('Retry loading album')}</button></div>
       </div>`}
       <div class="photo-status"><span class="tag" dir="auto">${album.name}</span>${asset.duration > 0 && html`<small>${time(asset.duration)}</small>`}
         ${Number.isFinite(taken) && html`<small>${photoDate.format(taken)}</small>`}
-        ${cacheText[asset.cache] && html`<${CacheIcon} coverage=${asset.cache} label=${cacheText[asset.cache]} />`}</div>
+        <${PhotoCache} asset=${asset} offlineReady=${offlineReady} /></div>
       ${video && html`<div class="stack">
         <div class="actions">
-          <button type="button" class="primary" disabled=${actionsDisabled} onClick=${() => useAsset('play')}><${Icon} name="play" />${busy === 'play' ? t('Starting…') : t('Play video on TV')}</button>
-          <button type="button" disabled=${actionsDisabled} onClick=${() => useAsset('enqueue')}><${Icon} name="listPlus" />${busy === 'enqueue' ? t('Adding…') : t('Add to queue')}</button>
+          <button type="button" class="primary" disabled=${actionsDisabled || playDisabled} onClick=${() => useAsset('play')}><${Icon} name="play" />${busy === 'play' ? t('Starting…') : t('Play video on TV')}</button>
+          <button type="button" disabled=${actionsDisabled || !playlists.length} onClick=${() => useAsset('enqueue')}><${Icon} name="listPlus" />${busy === 'enqueue' ? t('Adding…') : t('Add to active playlist')}</button>
         </div>
         ${playlists.length ? html`<form class="photo-save-video" onSubmit=${(event) => { event.preventDefault(); if (playlist) useAsset('save'); }}>
           <label class="field">${t('Save in a playlist')}<${Choice} value=${playlist} options=${[['', t('Choose playlist')], ...playlists.map(({ key, name }) => [key, name])]} update=${setPlaylist} disabled=${actionsDisabled} /></label>
           <button type="submit" disabled=${actionsDisabled || !playlists.some(({ key }) => key === playlist)}><${Icon} name="save" />${busy === 'save' ? t('Saving…') : t('Save video')}</button>
         </form>` : html`<div class="actions"><small class="muted">${t('Create a playlist before saving videos.')}</small><button type="button" disabled=${Boolean(busy)} onClick=${() => { dismiss(); showPlaylists(); }}>${t('Open Playlists')}</button></div>`}
       </div>`}
-      ${!video && html`<div class="actions"><button type="button" class="primary" disabled=${actionsDisabled} onClick=${() => useAsset('play')}><${Icon} name="screen" />${busy ? t('Starting…') : t('Show photo on TV')}</button><small class="muted">${t('Stays on screen until you stop the slideshow.')}</small></div>`}
+      ${!video && html`<div class="actions"><button type="button" class="primary" disabled=${actionsDisabled || playDisabled} onClick=${() => useAsset('play')}><${Icon} name="screen" />${busy ? t('Starting…') : t('Show photo on TV')}</button></div>`}
+      ${playbackProblem && html`<small class="muted">${playbackProblem}</small>`}
       ${error && html`<p class="photo-message error" role="alert"><${Icon} name="alert" /><span>${error}</span></p>`}
   </section>`;
 }
 
-function AlbumPicker({ albums, selected, choose, disabled, imageVersion }) {
-  const [offset, setOffset] = useState(() => Math.max(0, Math.floor(albums.findIndex(({ id }) => id === selected) / albumPageSize)));
-  const page = Math.min(offset, Math.ceil(albums.length / albumPageSize) - 1);
-  const start = page * albumPageSize;
-  const end = Math.min(start + albumPageSize, albums.length);
-  return html`<section class="stack photo-albums" aria-label=${t('Choose an Immich album')}>
-    <ul class="photo-album-grid">${albums.slice(start, end).map(({ id, name, count, cover }) => html`<li key=${id}>
-      <button type="button" class="photo-album-card" aria-pressed=${id === selected} disabled=${disabled} onClick=${() => choose(id)}>
-        <${PhotoImage} key=${`${cover}/${imageVersion}`} album=${id} id=${cover} />
-        <span class="photo-album-title" dir="auto" title=${name}>${name || t('Untitled album')}</span>
-        ${typeof count === 'number' && html`<small>${n('{count} item', '{count} items', count)}</small>`}
-      </button>
-    </li>`)}</ul>
-    ${albums.length > albumPageSize && html`<nav class="photo-pager" aria-label=${t('Pages of albums')}>
-      <${IconButton} icon="left" label=${t('Previous albums')} disabled=${disabled || page === 0} onClick=${() => setOffset(page - 1)} />
-      <small>${pageRange(start + 1, end, albums.length)}</small>
-      <${IconButton} icon="right" label=${t('Next albums')} disabled=${disabled || end === albums.length} onClick=${() => setOffset(page + 1)} />
-    </nav>`}
-  </section>`;
+function AlbumPicker({ albums, browsed, positions, choose, toggle, active, disabled, selectionDisabled, imageVersion }) {
+  const [filter, setFilter] = useState('');
+  const [limit, setLimit] = useState(albumBatch);
+  const list = useRef(null);
+  const untitled = t('Untitled album');
+  const query = filter.trim().toLocaleLowerCase(locale);
+  const visible = useMemo(() => query ? albums.filter(({ name }) => (name || untitled).toLocaleLowerCase(locale).includes(query)) : albums,
+    [albums, query, untitled]);
+  const next = useCallback(() => setLimit(limit + albumBatch), [limit]);
+  const more = limit < visible.length;
+  const sentinel = useScrollMore(active && more, next, list, '88px');
+  return html`<div class="stack photo-albums">
+    <small class="muted">${t('Tap a cover to browse, + to add an album, or its number to remove it.')}</small>
+    ${(albums.length > 8 || filter) && html`<label class="field photo-album-search">${t('Filter albums')}<input type="search" value=${filter} onInput=${(event) => {
+      setFilter(event.currentTarget.value);
+      setLimit(albumBatch);
+      if (list.current) list.current.scrollTo(0, 0);
+    }} /></label>`}
+    ${visible.length ? html`<ul class="photo-album-grid" ref=${list} aria-label=${t('Albums')}>${visible.slice(0, limit).map(({ id, name, count, cover }) => {
+      const album = name || untitled;
+      const position = positions.get(id);
+      const picked = position != null;
+      const partial = position === null;
+      const label = picked ? t('Remove {album} from selection (position {position})', { album, position: number(position) })
+        : partial ? t('Replace selected items from {album} with the whole album', { album }) : t('Add {album} to selection', { album });
+      return html`<li key=${id}>
+        <button type="button" class="photo-album-card" aria-current=${id === browsed ? 'true' : undefined}
+          aria-label=${t('Browse {album}', { album })} disabled=${disabled} onClick=${() => choose(id)}>
+          <${PhotoImage} key=${`${cover}/${imageVersion}`} album=${id} id=${cover} />
+          <span class="photo-album-title" dir="auto" title=${album}>${album}</span>
+          ${partial ? html`<small>${t('Some items selected')}</small>` : typeof count === 'number' && html`<small>${n('{count} item', '{count} items', count)}</small>`}
+        </button>
+        <button type="button" class="photo-album-pick" data-selected=${picked} disabled=${selectionDisabled}
+          aria-label=${label} title=${label} onClick=${() => toggle(id)}>${picked ? number(position) : html`<${Icon} name="plus" />`}</button>
+      </li>`;
+    })}
+    ${more && html`<li ref=${sentinel} class="photo-scroll-end" aria-hidden="true"></li>`}</ul>`
+      : html`<p class="muted" role="status">${t('No matching albums.')}</p>`}
+  </div>`;
 }
 
-function PageButtons({ page, total, move, disabled, label }) {
-  return html`<nav class="photo-pager" aria-label=${label}>
-    <${IconButton} icon="left" label=${t('Previous photo page')} disabled=${disabled || page === 0} onClick=${() => move(page - 1)} />
-    <small>${pageRange(page * pageSize + 1, Math.min((page + 1) * pageSize, total), total)}</small>
-    <${IconButton} icon="right" label=${t('Next photo page')} disabled=${disabled || (page + 1) * pageSize >= total} onClick=${() => move(page + 1)} />
-  </nav>`;
+function AlbumPermissions({ albums, allowed, update, active, disabled }) {
+  const [filter, setFilter] = useState('');
+  const [limit, setLimit] = useState(albumBatch);
+  const list = useRef(null);
+  const query = filter.trim().toLocaleLowerCase(locale);
+  const visible = useMemo(() => query ? albums.filter(({ name }) => name?.toLocaleLowerCase(locale).includes(query)) : albums, [albums, query]);
+  const next = useCallback(() => setLimit(limit + albumBatch), [limit]);
+  const more = limit < visible.length;
+  const sentinel = useScrollMore(active && more, next, list, '88px');
+  return html`<fieldset class="photo-album-permissions stack" disabled=${disabled}>
+    <legend>${t('Albums visible in LineUp')} <span class="count">${number(allowed.size)}</span></legend>
+    <p class="muted">${t('Only checked albums can be browsed or played. You can leave all albums unchecked.')}</p>
+    ${albums.length > 8 && html`<label class="field">${t('Filter albums')}<input type="search" value=${filter} onInput=${(event) => {
+      setFilter(event.currentTarget.value);
+      setLimit(albumBatch);
+      if (list.current) list.current.scrollTop = 0;
+    }} /></label>`}
+    ${visible.length ? html`<div class="photo-album-checklist" ref=${list}>${visible.slice(0, limit).map(({ id, name, count }) => html`
+      <label class="switch" key=${id}>
+        <input type="checkbox" checked=${allowed.has(id)} onChange=${(event) => {
+          const next = new Set(allowed);
+          if (event.currentTarget.checked) next.add(id); else next.delete(id);
+          update(next);
+        }} />
+        <span dir="auto">${name || t('Untitled album')}</span>${Number.isFinite(count) && html`<span class="tag">${number(count)}</span>`}
+      </label>`)}
+      ${more && html`<div ref=${sentinel} class="photo-scroll-end" aria-hidden="true"></div>`}
+    </div>` : html`<p class="muted">${query ? t('No matching albums.') : t('No albums were reported by this account.')}</p>`}
+  </fieldset>`;
+}
+
+function AlbumSharing({ active, connected, connection, close, saved, notify }) {
+  const config = usePhotoQuery('config', active && connected);
+  const [chosen, setChosen] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [error, setError] = useState('');
+  const heading = useRef(null);
+  const allowed = useMemo(() => new Set(config.data?.allowed ?? empty), [config.data]);
+  const next = chosen ?? allowed;
+  const removing = [...allowed].some((id) => !next.has(id));
+  const changed = removing || next.size !== allowed.size;
+  const disabled = !connected || connection === 'offline' || busy;
+  useLayoutEffect(() => heading.current.focus(), []);
+
+  async function save() {
+    if (disabled || !changed) return;
+    setError('');
+    setBusy(true);
+    try {
+      await photoRequest('config', { action: 'save', url: config.data.url, allowed: [...next] });
+      saved();
+      notify(t('Album access saved.'));
+    } catch (failure) {
+      setError(message(failure.message));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return html`<section class="stack" aria-labelledby="photo-sharing-title">
+    <header class="photo-card-head"><h4 id="photo-sharing-title" ref=${heading} tabIndex="-1">${t('Share albums')}</h4>
+      <button type="button" disabled=${busy} onClick=${close}><${Icon} name="back" />${t('Back to albums')}</button></header>
+    ${config.loading && html`<p class="muted" role="status">${t('Loading albums…')}</p>`}
+    ${config.error && html`<div class="actions">
+      <p class="photo-message error" role="alert"><${Icon} name="alert" /><span>${message(config.error)}</span></p>
+      <button type="button" disabled=${!connected} onClick=${config.refresh}>${t('Retry')}</button>
+    </div>`}
+    ${config.data?.configured && html`<div class="stack">
+      <${AlbumPermissions} albums=${config.data.albums ?? empty} allowed=${next} ...${{ active, disabled }}
+        update=${(next) => { setConfirm(false); setChosen(next); }} />
+      <div class="actions">${removing ? html`<${ConfirmAction} icon="save" text=${t('Save album access…')} label=${t('Save album access')}
+        armed=${confirm} ...${{ busy, disabled }} action=${t('Save album access')} cancelLabel=${t('Cancel album access changes')}
+        onToggle=${() => setConfirm(!confirm)} onConfirm=${save} />`
+        : html`<button type="button" class="primary" disabled=${disabled || !changed} onClick=${save}><${Icon} name="save" />${busy ? t('Saving…') : t('Save album access')}</button>`}</div>
+      ${confirm && html`<p class="photo-message warning"><${Icon} name="alert" /><span>${t('LineUp will remove offline media for deselected albums and stop sharing them with controllers.')}</span></p>`}
+    </div>`}
+    ${error && html`<p class="photo-message error" role="alert"><${Icon} name="alert" /><span>${error}</span></p>`}
+  </section>`;
 }
 
 function OfflineAlbum({ pinned, progress, disabled, busy, toggle }) {
@@ -192,173 +359,285 @@ function OfflineAlbum({ pinned, progress, disabled, busy, toggle }) {
   </div>`;
 }
 
-function PhotoTile({ asset, album, selected, anchor, disabled, select, inspect, imageVersion }) {
-  const { type, id, duration, revision, cache } = asset;
+function PhotoCache({ asset, offlineReady }) {
+  const coverage = offlineReady ? 'full' : asset.cache;
+  return cacheText[coverage] && html`<${CacheIcon} ...${{ coverage }} label=${cacheText[coverage]} />`;
+}
+
+function PhotoTile({ asset, album, selected, anchor, selectDisabled, playDisabled, rangeMode, select, play, inspect, imageVersion, offlineReady }) {
+  const { type, id, duration, revision } = asset;
   const title = assetTitle(asset);
+  const video = type === 'video';
+  const action = rangeMode ? t('Select {title}', { title }) : t('Show {title} on TV', { title });
   return html`<li class="photo-tile" data-selected=${selected}>
-    <button type="button" class="photo-tile-select" aria-pressed=${selected} aria-label=${t('Select {title}', { title })} disabled=${disabled} onClick=${select}>
-      <${PhotoImage} key=${`${revision ?? ''}/${imageVersion}`} album=${album} id=${id} type=${type} />
-      <span class="photo-tile-selected"><${Icon} name=${selected ? 'check' : 'plus'} /></span>
-      ${anchor && html`<span class="photo-tile-range">${t('Range start')}</span>`}
-      ${type === 'video' && html`<span class="photo-tile-video"><${Icon} name="play" />${duration > 0 ? time(duration) : t('Video')}</span>`}
-    </button>
+    <div class="photo-tile-media">
+      <button type="button" class="photo-tile-play" aria-disabled=${playDisabled} aria-label=${action} title=${action} onClick=${play}>
+        <${PhotoImage} key=${`${revision ?? ''}/${imageVersion}`} album=${album} id=${id} type=${type} />
+        ${anchor && html`<span class="photo-tile-range">${t('Range start')}</span>`}
+        ${video && html`<span class="photo-tile-video"><${Icon} name="play" />${duration > 0 ? time(duration) : t('Video')}</span>`}
+      </button>
+      <${IconButton} className="photo-tile-selected" icon=${selected ? 'check' : 'plus'} active=${selected}
+        label=${selected ? t('Deselect {title}', { title }) : t('Select {title}', { title })} disabled=${selectDisabled} onClick=${select} />
+    </div>
     <div class="photo-tile-caption">
       <div class="row-copy"><strong dir="auto" title=${title}>${title}</strong></div>
-      ${cacheText[cache] && html`<${CacheIcon} coverage=${cache} label=${cacheText[cache]} />`}
-      <${IconButton} icon=${type === 'video' ? 'play' : 'expand'} label=${type === 'video' ? t('Video actions for {title}', { title }) : t('Preview {title}', { title })} data-inspect=${id} onClick=${inspect} />
+      <${PhotoCache} ...${{ asset, offlineReady }} />
+      <${IconButton} icon="expand" label=${video ? t('Video actions for {title}', { title }) : t('Preview {title}', { title })} data-inspect=${id} onClick=${inspect} />
     </div>
   </li>`;
 }
 
+class AssetBatch extends Component {
+  shouldComponentUpdate(next) {
+    const { items, imageVersion, offlineReady, selectDisabled, playDisabled, rangeMode, anchorId, whole, selection } = this.props;
+    return items !== next.items || imageVersion !== next.imageVersion || offlineReady !== next.offlineReady ||
+      selectDisabled !== next.selectDisabled || playDisabled !== next.playDisabled || rangeMode !== next.rangeMode ||
+      anchorId !== next.anchorId || whole !== next.whole || selection !== next.selection;
+  }
+
+  render({ items, start, album, imageVersion, offlineReady, selectDisabled, playDisabled, rangeMode, anchorId, whole, selection }) {
+    return items.map((asset, offset) => {
+      const index = start + offset;
+      return html`<${PhotoTile} key=${asset.id} ...${{ asset, album, imageVersion, offlineReady, selectDisabled, playDisabled, rangeMode }}
+        selected=${whole || selection.has(photoRefKey({ album, id: asset.id }))} anchor=${rangeMode && anchorId === asset.id}
+        select=${(event) => this.props.select(event, asset, index)} play=${(event) => this.props.play(event, asset, index)}
+        inspect=${() => this.props.inspect(asset, index)} />`;
+    });
+  }
+}
+
 function PhotoWorkspace({ snapshot, active, connected, notify, showPlaylists, showPhotoSettings }) {
-  const { immich, playlists = empty } = snapshot;
-  const visible = active && connected;
-  const albums = usePhotoQuery('albums', visible);
-  const shows = usePhotoQuery('shows', visible);
-  const [chosenAlbum, setChosenAlbum] = useState('');
+  const { immich, presentation } = snapshot;
+  const playlists = useMemo(() => snapshot.playlists?.filter(({ key }) => key) ?? empty, [snapshot.playlists]);
+  const connection = immich.connection;
+  const denied = connection === 'denied';
+  const visible = active && connected && !denied;
+  const albums = usePhotoQuery('albums', visible, immich.epoch);
+  const shows = usePhotoQuery('shows', visible, immich.epoch);
+  // Open the album on TV for a new controller, without moving a browser
+  // that's already browsing or editing when another client starts a show.
+  const [chosenAlbum, setChosenAlbum] = useState(presentation?.show_album ?? '');
   const [filter, setFilter] = useState('all');
-  const [page, setPage] = useState(0);
-  const [show, setShow] = useState(newShow);
+  const [sharing, setSharing] = useState(false);
+  const [draft, setDraft] = useState(null);
   const [dirty, setDirty] = useState(false);
+  const [nameEdited, setNameEdited] = useState(false);
+  const [followsAlbum, setFollowsAlbum] = useState(true);
   const [editorBusy, setEditorBusy] = useState(false);
   const [inspected, setInspected] = useState(null);
-  const [rangeMode, setRangeMode] = useState(false);
-  const [anchor, setAnchor] = useState(null);
-  const [rangeBusy, setRangeBusy] = useState(false);
+  const [rangeKey, setRangeKey] = useState(null);
+  const [rangeAnchor, setRangeAnchor] = useState(null);
   const [pinBusy, setPinBusy] = useState(false);
-  const [albumPlayBusy, setAlbumPlayBusy] = useState(false);
-  const [imageVersion, setImageVersion] = useState(0);
-  const rangeRequest = useRef(null);
+  const [playBusy, setPlayBusy] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [changedOrder, setChangedOrder] = useState(null);
   const metadata = useRef(new Map());
   const gallery = useRef(null);
   const grid = useRef(null);
-  const focusPage = useRef(false);
   const restoreAsset = useRef(null);
-  const connection = immich.connection;
-  const denied = connection === 'denied';
+  const restoreGallery = useRef(false);
+
   const albumList = denied ? empty : albums.data ?? empty;
   const albumMap = useMemo(() => new Map(albumList.map((album) => [album.id, album])), [albumList]);
   const album = albumMap.get(chosenAlbum) ?? albumList[0];
+  const albumDraft = useMemo(() => newShow(album), [album]);
+  const livePolicy = presentation?.active ? presentation.videos : null;
+  const liveAlbum = presentation?.active ? presentation.show_album : null;
+  const liveSaved = presentation?.active ? presentation.show_id : null;
+  const liveGeneration = presentation?.active ? presentation.show_generation : null;
+  const seenGeneration = useRef(liveGeneration);
+  const show = useMemo(() => {
+    if (draft) return draft;
+    return livePolicy && !liveSaved && liveAlbum && liveAlbum === showAlbum(albumDraft) && livePolicy !== albumDraft.videos
+      ? { ...albumDraft, videos: livePolicy } : albumDraft;
+  }, [draft, albumDraft, liveAlbum, liveSaved, livePolicy]);
   const progress = album && immich.progress?.[album.id];
+  const offlineReady = progress?.state === 'ready';
   const pinned = album && (immich.offline ?? empty).includes(album.id);
-  const inspecting = active && inspected?.album.id === album?.id ? inspected : null;
+  const defaultOrder = immich.default_order ?? 'oldest';
+  const savedOrder = immich.orders?.[album?.id] ?? 'default';
+  const override = changedOrder?.album === album?.id && changedOrder?.before === savedOrder ? changedOrder.value : savedOrder;
+  const order = override === 'default' ? defaultOrder : override;
+  const orderOptions = useMemo(() => [['default', t('Use default ({order})', { order: photoOrders.find(([id]) => id === defaultOrder)?.[1] })], ...photoOrders], [defaultOrder]);
+  const assetKey = `${immich.epoch}/${album?.id}/${filter}/${order}/${revision}`;
+  const inspecting = active && inspected?.key === assetKey ? inspected : null;
+  const managing = sharing && !denied;
+  const feed = useAssetFeed(assetKey, album?.id, filter, visible && Boolean(album) && !managing);
+  const total = feed.total ?? (filter === 'all' ? album?.count : null);
   const target = inspecting?.target;
-  // Keep the gallery page at the displayed item until a cross-page move succeeds.
-  const assetPage = target == null ? page : Math.floor(target / pageSize);
-  const assetOffset = assetPage * pageSize;
-  const assets = usePhotoQuery(album ? assetQuery(album.id, assetOffset, pageSize, filter) : '', visible && Boolean(album), progress?.state === 'ready');
-  const items = assets.data?.items ?? empty;
-  const total = assets.data?.total ?? (filter === 'all' ? album?.count ?? 0 : 0);
-  const inspectCount = target == null ? assets.data?.total ?? inspecting?.count : inspecting.count;
-  const targetAsset = target == null ? null : items[target - assetOffset];
-  const pageError = target == null ? null : assets.error ? message(assets.error)
-    : !assets.loading && assets.data && !targetAsset ? t('The album changed while browsing.') : null;
-  const mediaVersion = `${imageVersion}/${connection}/${progress?.state === 'ready'}`;
-  const selection = useMemo(() => new Set(show.refs.map(photoRefKey)), [show.refs]);
-  const whole = album && selection.has(album.id);
-  const blocked = rangeBusy || editorBusy;
-
-  useEffect(() => () => rangeRequest.current?.abort(), []);
-  useLayoutEffect(() => {
-    if (focusPage.current) {
-      gallery.current?.focus();
-      focusPage.current = false;
-    }
-  }, [page]);
-  useLayoutEffect(() => {
-    if (targetAsset) {
-      setPage(assetPage);
-      setInspected({ album, asset: targetAsset, index: target, count: total });
-    }
-  }, [album, assetPage, target, targetAsset, total]);
-  useLayoutEffect(() => {
-    if (!inspected && restoreAsset.current) {
-      if (active) {
-        const button = grid.current?.querySelector(`[data-inspect="${CSS.escape(restoreAsset.current)}"]`);
-        (button ?? gallery.current)?.focus();
+  const targetAsset = target == null ? null : assetAt(feed.pages, target);
+  const pageError = target == null ? null : feed.error ?? (!feed.more && !targetAsset ? t('The album changed while browsing.') : null);
+  const sentinel = useScrollMore(visible && Boolean(album) && !managing && !inspecting && feed.more && !feed.loading && !feed.error, feed.next);
+  const rangeMode = rangeKey === assetKey;
+  const anchor = rangeAnchor?.key === assetKey ? rangeAnchor : null;
+  const imageVersion = `${revision}/${connection}`;
+  const { selection, positions } = useMemo(() => {
+    const selection = new Set();
+    const positions = new Map();
+    for (let index = 0; index < show.refs.length; index++) {
+      const ref = show.refs[index];
+      if (!ref.id) {
+        positions.set(ref.album, index + 1);
+      } else {
+        selection.add(photoRefKey(ref));
+        if (!positions.has(ref.album)) positions.set(ref.album, null);
       }
+    }
+    return { selection, positions };
+  }, [show.refs]);
+  const albumPosition = positions.get(album?.id);
+  const whole = albumPosition != null;
+  const albumUsesDraft = whole && show.refs.length === 1;
+  const separateSelection = show.refs.length > 0 && !albumUsesDraft;
+  const draftProblem = photoPlaybackProblem(show, playlists);
+  const playbackProblem = albumUsesDraft ? draftProblem : '';
+  const selectionProblem = separateSelection ? draftProblem || (show.refs.some(({ album }) => !albumMap.has(album))
+    ? t('Remove unavailable albums or share them from the Photos tab.') : '') : '';
+  const draftBusy = editorBusy || Boolean(playBusy);
+  const canPlay = connected && !draftBusy && !playbackProblem && !(filter === 'all' && feed.total === 0);
+  const selectDisabled = draftBusy || whole;
+
+  // Seed the first album once. Browsing thereafter never changes the draft.
+  useLayoutEffect(() => {
+    if (!draft && album) setDraft(show);
+  }, [draft, album, show]);
+
+  // Follow changes to the current live policy, not edits, saves or newly started shows.
+  useLayoutEffect(() => {
+    const sameShow = seenGeneration.current === liveGeneration;
+    seenGeneration.current = liveGeneration;
+    if (!sameShow || !draft || dirty || draftBusy || !livePolicy || draft.videos === livePolicy) return;
+    if (liveSaved ? draft.id === liveSaved : followsAlbum && !draft.id && liveAlbum && showAlbum(draft) === liveAlbum) {
+      setDraft({ ...draft, videos: livePolicy });
+    }
+  }, [liveGeneration, livePolicy, liveAlbum, liveSaved]);
+
+  useEffect(() => {
+    if (changedOrder && (immich.orders?.[changedOrder.album] ?? 'default') !== changedOrder.before) setChangedOrder(null);
+  }, [immich.orders, changedOrder]);
+  useLayoutEffect(() => {
+    if (targetAsset) setInspected({ key: assetKey, index: target, asset: targetAsset });
+  }, [assetKey, target, targetAsset]);
+  useLayoutEffect(() => {
+    if (active && !inspecting && (inspected || restoreAsset.current)) {
+      const button = restoreAsset.current && grid.current?.querySelector(`[data-inspect="${CSS.escape(restoreAsset.current)}"]`);
+      (button || gallery.current)?.focus();
       restoreAsset.current = null;
     }
-  }, [active, inspected]);
-  useEffect(() => {
-    if (!inspecting && assets.data && page > 0 && page * pageSize >= total) setPage(Math.max(0, Math.ceil(total / pageSize) - 1));
-  }, [inspecting, page, total, assets.data]);
+    if (active && !managing && restoreGallery.current) {
+      gallery.current?.focus();
+      restoreGallery.current = false;
+    }
+  }, [active, inspected, inspecting, managing]);
   useEffect(() => {
     if (inspected && !inspecting) setInspected(null);
   }, [inspected, inspecting]);
-  useEffect(() => {
-    if (!active) rangeRequest.current?.abort();
-  }, [active]);
 
   function retainLabels(refs) {
     const keep = new Set(refs.map(photoRefKey));
     for (const key of metadata.current.keys()) if (!keep.has(key)) metadata.current.delete(key);
   }
   function change(patch) {
-    if (patch.refs) retainLabels(patch.refs);
-    setShow((previous) => ({ ...previous, ...patch }));
+    if (patch.name != null) setNameEdited(true);
+    if (patch.refs) {
+      retainLabels(patch.refs);
+      if (!show.id && !nameEdited && patch.name == null && patch.refs.length) {
+        patch = { ...patch, name: selectionName(patch.refs, albumMap) };
+      }
+    }
+    setDraft((previous) => ({ ...(previous ?? show), ...patch }));
     setDirty(true);
   }
-  function load(next, imported = false) {
-    retainLabels(next.refs);
-    setShow({ ...newShow(), ...next });
-    setAnchor(null);
-    setRangeMode(false);
-    setDirty(imported);
+  function resetRange() {
+    setRangeKey(null);
+    setRangeAnchor(null);
   }
-  function resetPage() {
-    setPage(0);
-    setAnchor(null);
-    setRangeMode(false);
+  function load(next, { imported = false, followAlbum = false } = {}) {
+    retainLabels(next.refs);
+    setDraft(next);
+    resetRange();
+    setDirty(imported);
+    if (!followAlbum) setNameEdited(imported || Boolean(next.id));
+    setFollowsAlbum(followAlbum);
   }
   function chooseAlbum(id) {
     if (album?.id === id) return;
     setChosenAlbum(id);
-    resetPage();
+    resetRange();
+  }
+  function closeSharing() {
+    restoreGallery.current = true;
+    setSharing(false);
   }
   function dismissAsset() {
-    setInspected((current) => {
-      if (current !== inspected) return current;
-      restoreAsset.current = current.asset.id;
-      return null;
-    });
-  }
-  function inspectAsset(asset, index) {
-    setChosenAlbum(album.id);
-    setInspected({ album, asset, index: assetOffset + index, count: total });
+    restoreAsset.current = inspecting.asset.id;
+    setInspected(null);
   }
   function canMoveAsset(step) {
     const next = inspecting.index + step;
-    return target == null && next >= 0 && next < inspectCount && (connected || Boolean(items[next - assetOffset]));
+    return target == null && next >= 0 && next < (feed.total ?? 0) && (connected || next < feed.count);
   }
   function moveAsset(step) {
     const index = inspecting.index + step;
-    const asset = items[index - assetOffset];
-    if (asset) setInspected({ album, asset, index, count: total });
-    else setInspected({ ...inspecting, target: index });
+    const asset = assetAt(feed.pages, index);
+    if (asset) setInspected({ key: assetKey, index, asset });
+    else {
+      setInspected({ ...inspecting, target: index });
+      feed.next();
+    }
   }
-  function pageTo(next, focus = false) {
-    focusPage.current = focus;
-    setPage(next);
+  function reloadAssets() {
+    setRevision((value) => value + 1);
+    resetRange();
   }
-  function review() { document.getElementById('photo-editor')?.focus(); }
   function refresh() {
     albums.refresh();
     shows.refresh();
-    if (album) assets.refresh();
-    setImageVersion((current) => current + 1);
+    reloadAssets();
   }
-  async function playAlbum() {
-    if (!connected || albumPlayBusy) return;
-    setAlbumPlayBusy(true);
+  function retryAssets() {
+    if (feed.changed || (target != null && target >= feed.total)) {
+      if (inspecting) dismissAsset();
+      reloadAssets();
+    } else {
+      feed.retry();
+    }
+  }
+  function canUseSavedShow() {
+    return Boolean(show.id && !dirty && (shows.loading || shows.error || !Array.isArray(shows.data) || shows.data.some(({ id }) => id === show.id)));
+  }
+  async function startAlbum(action, asset) {
+    const selection = albumUsesDraft ? show : albumDraft;
+    const forceVideo = asset?.type === 'video' && (selection.videos === 'skip' || selection.videos === 'poster');
+    setPlayBusy(action);
     try {
-      const name = Array.from(album.name || t('Album slideshow')).slice(0, 120).join('');
-      await photoRequest('play', { show: { ...newShow(), name, refs: [{ album: album.id }], music: null } });
-      notify(t('Album slideshow sent to the TV.'));
+      await playPhotoShow(forceVideo ? { ...selection, videos: 'play' } : selection,
+        { ...(asset && { start_id: asset.id }), ...(action === 'restart' && { restart: true }) }, albumUsesDraft && !forceVideo && canUseSavedShow());
+      if (albumUsesDraft && !dirty && !show.id) setFollowsAlbum(true);
+      notify(asset ? asset.type === 'video' ? t('Immich video sent to the TV.') : t('Immich photo sent to the TV.') : t('Album slideshow sent to the TV.'));
+    } finally {
+      setPlayBusy('');
+    }
+  }
+  async function playAlbum(action, asset) {
+    if (!canPlay) return;
+    try {
+      await startAlbum(action, asset);
+    } catch (error) {
+      notify(message(error.message), { error: true });
+    }
+  }
+  async function playSelection() {
+    if (!connected || draftBusy || !separateSelection || selectionProblem) return;
+    setPlayBusy('selection');
+    try {
+      await playPhotoShow(show, {}, canUseSavedShow());
+      if (!dirty && !show.id) setFollowsAlbum(true);
+      notify(t('Slideshow sent to the TV.'));
     } catch (error) {
       notify(message(error.message), { error: true });
     } finally {
-      setAlbumPlayBusy(false);
+      setPlayBusy('');
     }
   }
   async function togglePin(enabled) {
@@ -366,7 +645,6 @@ function PhotoWorkspace({ snapshot, active, connected, notify, showPlaylists, sh
     setPinBusy(true);
     try {
       await photoRequest('offline', { album: album.id, enabled });
-      assets.refresh();
       notify(enabled ? t('Offline album download requested.') : t('Offline album copy unpinned.'));
     } catch (error) {
       notify(message(error.message), { error: true });
@@ -374,134 +652,161 @@ function PhotoWorkspace({ snapshot, active, connected, notify, showPlaylists, sh
       setPinBusy(false);
     }
   }
-  function replaceAlbum() {
-    const first = show.refs.findIndex((ref) => ref.album === album.id);
-    const refs = show.refs.filter((ref) => ref.album !== album.id);
-    if (!whole) {
-      if (refs.length === maxPhotoRefs) { notify(n('Limit: {count} selection per presentation.', 'Limit: {count} selections per presentation.', maxPhotoRefs), { error: true }); return; }
-      refs.splice(first < 0 ? refs.length : first, 0, { album: album.id });
-    }
-    setRangeMode(false);
-    setAnchor(null);
-    change({ refs });
-  }
-  function add(items) {
-    const refs = show.refs.slice();
-    const added = [];
-    for (const asset of items) {
-      const ref = { album: album.id, id: asset.id };
-      const key = photoRefKey(ref);
-      if (!selection.has(key)) {
-        refs.push(ref);
-        added.push([key, asset]);
-      }
-    }
-    if (refs.length > maxPhotoRefs) throw new Error(n('Limit: {count} selection per presentation.', 'Limit: {count} selections per presentation.', maxPhotoRefs));
-    if (!added.length) return;
-    for (const [key, item] of added) metadata.current.set(key, item);
-    change({ refs });
-  }
-  function addPage() {
-    try { add(items); } catch (error) { notify(error.message, { error: true }); }
-  }
-  async function selectRange(start, end) {
-    const low = Math.min(start.index, end.index);
-    const high = Math.max(start.index, end.index);
-    if (high - low + 1 > maxPhotoRefs) throw new Error(n('Select at most {count} item in a range.', 'Select at most {count} items in a range.', maxPhotoRefs));
-    const withinPage = low >= assetOffset && high < assetOffset + items.length;
-    if (withinPage && items[start.index - assetOffset]?.id === start.id) {
-      add(items.slice(low - assetOffset, high - assetOffset + 1));
+  function toggleAlbum(id) {
+    if (draftBusy) return;
+    const first = show.refs.findIndex((ref) => ref.album === id);
+    if (first < 0 && show.refs.length === maxPhotoRefs) {
+      notify(n('Limit: {count} selection per presentation.', 'Limit: {count} selections per presentation.', maxPhotoRefs), { error: true });
       return;
     }
-    const controller = new AbortController();
-    rangeRequest.current = controller;
-    setRangeBusy(true);
-    try {
-      const selected = [];
-      for (let offset = low; offset <= high; offset += 100) {
-        const limit = Math.min(100, high + 1 - offset);
-        const { items } = await photoRequest(assetQuery(album.id, offset, limit, filter), undefined, controller.signal);
-        for (const item of items) selected.push(item);
+    const refs = first < 0 ? [...show.refs, { album: id }] : show.refs.filter((ref) => ref.album !== id);
+    if (positions.get(id) === null) refs.splice(first, 0, { album: id });
+    if (id === album.id) resetRange();
+    change({ refs });
+  }
+  function addRange(low, high) {
+    const added = [];
+    for (let index = low; index <= high; index++) {
+      const asset = assetAt(feed.pages, index);
+      const key = photoRefKey({ album: album.id, id: asset.id });
+      if (selection.has(key)) continue;
+      if (show.refs.length + added.length === maxPhotoRefs) {
+        notify(n('Limit: {count} selection per presentation.', 'Limit: {count} selections per presentation.', maxPhotoRefs), { error: true });
+        return false;
       }
-      if (controller.signal.aborted) return;
-      if (selected.length !== high - low + 1 || selected[start.index - low]?.id !== start.id || selected[end.index - low]?.id !== end.id) {
-        setAnchor(null);
-        assets.refresh();
-        throw new Error(t('The album changed while selecting this range. Pick a new start and end.'));
-      }
-      add(selected);
-    } catch (error) {
-      if (!controller.signal.aborted) throw error;
-    } finally {
-      rangeRequest.current = null;
-      setRangeBusy(false);
+      added.push([key, asset]);
     }
-  }
-  async function select(event, asset, index) {
-    if (whole || blocked) return;
-    const current = { album: album.id, id: asset.id, index: assetOffset + index };
-    const from = anchor?.album === album.id ? anchor : null;
-    try {
-      if (from && (rangeMode || event.shiftKey)) {
-        await selectRange(from, current);
-        setRangeMode(false);
-      } else if (!rangeMode) {
-        const key = photoRefKey(current);
-        if (selection.has(key)) change({ refs: show.refs.filter((ref) => photoRefKey(ref) !== key) });
-        else add([asset]);
+    if (added.length) {
+      const refs = show.refs.slice();
+      for (const [key, asset] of added) {
+        refs.push({ album: album.id, id: asset.id });
+        metadata.current.set(key, asset);
       }
-      setAnchor(current);
-    } catch (error) { notify(message(error.message), { error: true }); }
+      change({ refs });
+    }
+    return true;
   }
+  function select(event, asset, index) {
+    if (selectDisabled) return;
+    if (anchor && (rangeMode || event.shiftKey)) {
+      const low = Math.min(anchor.index, index);
+      const high = Math.max(anchor.index, index);
+      if (high - low + 1 > maxPhotoRefs) {
+        notify(n('Select at most {count} item in a range.', 'Select at most {count} items in a range.', maxPhotoRefs), { error: true });
+        return;
+      }
+      if (!addRange(low, high)) return;
+      setRangeKey(null);
+    } else if (!rangeMode) {
+      const key = photoRefKey({ album: album.id, id: asset.id });
+      if (selection.has(key)) change({ refs: show.refs.filter((ref) => photoRefKey(ref) !== key) });
+      else if (!addRange(index, index)) return;
+    }
+    setRangeAnchor({ key: assetKey, id: asset.id, index });
+  }
+
+  function reviewSelection() {
+    const editor = document.getElementById('photo-editor');
+    editor.focus({ preventScroll: true });
+    editor.scrollIntoView({ block: 'start' });
+  }
+
+  const albumActions = html`
+    <button type="button" class=${separateSelection ? undefined : 'primary'} disabled=${!canPlay} onClick=${() => playAlbum('resume')}><${Icon} name="play" />${playBusy === 'resume' ? t('Starting…')
+      : albumUsesDraft ? t('Play or resume album') : t('Play just this album')}</button>
+    <button type="button" disabled=${!canPlay} onClick=${() => playAlbum('restart')}><${Icon} name="restart" />${playBusy === 'restart' ? t('Starting…') : t('Restart album')}</button>`;
 
   return html`<div class="photo-workspace">
     <section class="card photo-card stack" aria-labelledby="photo-gallery-title">
       <header class="photo-card-head" ref=${gallery} tabIndex="-1"><div><p class="eyebrow">${t('Shared from Immich')}</p><h3 id="photo-gallery-title">${t('Albums')}</h3></div>
-        <div class="actions"><${IconButton} icon="refresh" label=${t('Refresh photos and cache status')} disabled=${!connected || blocked} onClick=${refresh} />
-          <${IconButton} icon="settings" label=${t('Open Immich settings')} onClick=${showPhotoSettings} /></div>
+        <div class="actions">
+          ${!denied && !managing && !inspecting && html`<button type="button" disabled=${!connected || pinBusy} onClick=${() => setSharing(true)}><${Icon} name="library" />${t('Share albums')}</button>`}
+          <${IconButton} icon="refresh" label=${t('Refresh photos and cache status')} disabled=${!connected || managing || Boolean(inspecting)} onClick=${refresh} />
+          <${IconButton} icon="settings" label=${t('Open Immich settings')} onClick=${showPhotoSettings} />
+        </div>
       </header>
       ${!connected && html`<p class="photo-message warning" role="status"><${Icon} name="alert" /><span>${t('Waiting for this browser to reconnect to LineUp.')}</span></p>`}
       ${connected && connection === 'offline' && html`<p class="photo-message warning" role="status"><${Icon} name="alert" /><span>${t('Immich is offline. Previously loaded albums and media cached on LineUp may still be available.')}</span></p>`}
-      ${connected && connection === 'denied' && html`<p class="photo-message warning" role="status"><${Icon} name="alert" /><span>${t('Immich denied access. Test or replace the API key in Settings.')}</span></p>`}
-      ${albums.error && html`<p class="photo-message error" role="alert"><${Icon} name="alert" /><span>${message(albums.error)}</span></p>`}
-      ${!denied && !album && (albums.loading ? html`<p class="muted" role="status">${t('Loading albums…')}</p>` : albums.data && html`<div class="empty-state"><${Icon} name="photo" /><p>${t('No albums are shared with LineUp.')}</p><button type="button" onClick=${showPhotoSettings}>${t('Select albums in Settings')}</button></div>`)}
-      ${inspecting ? html`<${AssetDetails} asset=${inspecting.asset} album=${inspecting.album} index=${inspecting.index} count=${inspectCount}
-        ...${{ playlists, connected, notify, showPlaylists, pageError }} canMove=${canMoveAsset} move=${moveAsset}
-        loading=${target != null && !pageError} retry=${assets.refresh} dismiss=${dismissAsset} />`
-        : album && html`<div class="stack">
-        ${albumList.length > 1 && html`<${AlbumPicker} albums=${albumList} selected=${album.id} choose=${chooseAlbum} disabled=${rangeBusy || pinBusy || !connected} imageVersion=${mediaVersion} />`}
-        <div class="photo-album-tools">
-          <button type="button" class="primary" disabled=${!connected || albumPlayBusy} onClick=${playAlbum}><${Icon} name="play" />${albumPlayBusy ? t('Starting…') : t('Play album')}</button>
-          <${OfflineAlbum} ...${{ pinned, progress }} disabled=${!connected} busy=${pinBusy} toggle=${togglePin} />
-        </div>
-        <div class="photo-selection stack">
-          <div class="actions" role="group" aria-label=${t('Album selection')}>
-            <button type="button" disabled=${blocked} aria-pressed=${Boolean(whole)} onClick=${replaceAlbum}><${Icon} name="library" />${whole ? t('Remove whole album') : t('Add whole album')}</button>
-            <button type="button" disabled=${blocked || whole || !items.length} onClick=${addPage}><${Icon} name="selectAll" />${t('Select page')}</button>
-            <button type="button" disabled=${blocked || whole || !items.length} aria-pressed=${rangeMode} onClick=${() => { setRangeMode(!rangeMode); setAnchor(null); }}><${Icon} name="grip" />${t('Select range')}</button>
-            <button type="button" class="photo-review" onClick=${review}><${Icon} name="arrow" />${t('Review selection')} <span class="count">${number(show.refs.length)}</span></button>
+      ${connected && denied && html`<p class="photo-message warning" role="status"><${Icon} name="alert" /><span>${t('Immich denied access. Test or replace the API key in Settings.')}</span></p>`}
+      ${managing && html`<${AlbumSharing} key=${immich.epoch} ...${{ active, connected, connection, notify }} close=${closeSharing} saved=${() => {
+        albums.refresh();
+        shows.refresh();
+        closeSharing();
+      }} />`}
+      ${inspecting && html`<${AssetDetails} asset=${inspecting.asset} ...${{ album, playlists, connected, notify, showPlaylists, pageError, offlineReady }}
+        index=${inspecting.index} count=${feed.total ?? 0} canMove=${canMoveAsset} move=${moveAsset} loading=${target != null && !pageError}
+        play=${(asset) => startAlbum('item', asset)} playDisabled=${!canPlay} playbackProblem=${playbackProblem} retry=${retryAssets} dismiss=${dismissAsset} />`}
+      <div class="stack" hidden=${managing || Boolean(inspecting)}>
+        ${albums.error && html`<p class="photo-message error" role="alert"><${Icon} name="alert" /><span>${message(albums.error)}</span></p>`}
+        ${!denied && !album && (albums.loading ? html`<p class="muted" role="status">${t('Loading albums…')}</p>` : albums.data && html`<div class="empty-state"><${Icon} name="photo" /><p>${t('No albums are shared with LineUp.')}</p></div>`)}
+        ${album && html`<div class="stack">
+          ${albumList.length > 1 && html`<${AlbumPicker} albums=${albumList} browsed=${album.id} positions=${positions} choose=${chooseAlbum} toggle=${toggleAlbum}
+            active=${active && !managing && !inspecting} disabled=${pinBusy || !connected} selectionDisabled=${draftBusy} imageVersion=${imageVersion} />`}
+          <div class="stack photo-album-play">
+            <div class="actions">
+              ${separateSelection ? html`<button type="button" class="primary" disabled=${!connected || draftBusy || Boolean(selectionProblem)}
+                onClick=${playSelection}><${Icon} name="play" />${playBusy === 'selection' ? t('Starting…') : t('Play selection')}</button>` : albumActions}
+              <button type="button" class="photo-review" onClick=${reviewSelection}><${Icon} name="arrow" />${t('Review selection')} <span class="count">${number(show.refs.length)}</span></button>
+            </div>
+            ${selectionProblem && html`<small class="muted">${selectionProblem}</small>`}
+            ${albumUsesDraft && html`<small class="muted">${playbackProblem || t('Play and restart use this album’s draft settings.')}</small>`}
           </div>
-          <small class="muted" role="status">${rangeBusy ? t('Selecting range…') : whole ? t('The whole album is in your presentation. Remove it to select individual items.')
-            : rangeMode ? anchor ? t('Choose the last item. You can change pages.') : t('Choose the first item in the range.')
-            : t('Tap a photo to select it. Shift-click or choose Select range to add a series of photos and videos.')}</small>
-        </div>
-        <div class="photo-gallery-meta">
-          <h4 dir="auto">${album.name || t('Untitled album')} <span class="count">${number(total)}</span></h4>
-          <div class="actions"><${OptionButtons} label=${t('Filter album media')} value=${filter} options=${filters} disabled=${rangeBusy || !connected} update=${(next) => {
-            setFilter(next);
-            resetPage();
-          }} />
-          ${total > pageSize && html`<${PageButtons} ...${{ page, total }} label=${t('Album pages')} disabled=${rangeBusy || !connected} move=${pageTo} />`}</div>
-        </div>
-        ${assets.error && html`<p class="photo-message error" role="alert"><${Icon} name="alert" /><span>${message(assets.error)}</span></p>`}
-        ${!items.length && (assets.loading ? html`<p class="muted" role="status">${t('Loading album…')}</p>` : assets.data && html`<p class="muted">${filter === 'all' ? t('No photos or videos in this album.') : t('No media matches this filter.')}</p>`)}
-        ${items.length > 0 && html`<ul class="photo-grid" aria-label=${t('Album photos and videos')} ref=${grid}>${items.map((asset, index) => html`<${PhotoTile} key=${asset.id} asset=${asset} imageVersion=${mediaVersion} album=${album.id}
-          selected=${Boolean(whole || selection.has(photoRefKey({ album: album.id, id: asset.id })))} anchor=${rangeMode && anchor?.id === asset.id}
-          disabled=${blocked || Boolean(whole)} select=${(event) => select(event, asset, index)} inspect=${() => inspectAsset(asset, index)} />`)}</ul>`}
-        ${total > pageSize && items.length > 0 && html`<${PageButtons} ...${{ page, total }} label=${t('More album pages')} disabled=${rangeBusy || !connected} move=${(next) => pageTo(next, true)} />`}
-      </div>`}
+          <div class="photo-album-tools">
+            ${separateSelection && html`<div class="stack photo-album-play">
+              <h4 dir="auto">${album.name || t('Untitled album')}</h4>
+              <div class="actions">${albumActions}</div>
+              <small class="muted">${t('Album and item playback leave your selection unchanged.')}</small>
+            </div>`}
+            <${OfflineAlbum} ...${{ pinned, progress }} disabled=${!connected} busy=${pinBusy} toggle=${togglePin} />
+          </div>
+          <div class="photo-selection stack">
+            ${(albumList.length === 1 || !whole) && html`<div class="actions" role="group" aria-label=${t('Album selection')}>
+              ${albumList.length === 1 && html`<button type="button" disabled=${draftBusy} onClick=${() => toggleAlbum(album.id)}><${Icon} name="library" />${whole ? t('Remove whole album')
+                : albumPosition === null ? t('Replace with whole album') : t('Add whole album')}</button>`}
+              ${!whole && html`<button type="button" disabled=${draftBusy || !feed.count} onClick=${() => addRange(0, feed.count - 1)}><${Icon} name="selectAll" />${t('Select loaded items')}</button>
+              <button type="button" disabled=${draftBusy || !feed.count} aria-pressed=${rangeMode} onClick=${() => {
+                setRangeKey(rangeMode ? null : assetKey);
+                setRangeAnchor(null);
+              }}><${Icon} name="grip" />${t('Select range')}</button>`}
+            </div>`}
+            <small class="muted" role="status">${rangeMode ? anchor ? t('Scroll to the last item in the range and select it.') : t('Choose the first item in the range.')
+              : whole ? t('The whole album is in your presentation. Remove it to select individual items.')
+              : t('Tap an item to show it on TV. Use + to add it to your presentation, or Shift-click or choose Select range to add a series.')}</small>
+          </div>
+          <div class="photo-gallery-meta">
+            <h4 dir="auto">${album.name || t('Untitled album')} ${total != null && html`<span class="count">${number(total)}</span>`}</h4>
+            <div class="actions">
+              <${OptionButtons} label=${t('Filter album media')} value=${filter} options=${filters} disabled=${!connected} update=${(next) => {
+                setFilter(next);
+                resetRange();
+              }} />
+              <${PhotoOrder} key=${album.id} label=${t('Album order')} album=${album.id} value=${override} options=${orderOptions}
+                disabled=${!connected} notify=${notify} update=${(data) => {
+                  setChangedOrder({ album: album.id, before: savedOrder, value: data.orders?.[album.id] ?? 'default' });
+                  resetRange();
+                }} />
+            </div>
+          </div>
+          ${feed.count > 0 && html`<ul key=${assetKey} class="photo-grid" aria-label=${t('Album photos and videos')} ref=${grid}>
+            ${feed.pages.map((items, chunk) => html`<${AssetBatch} key=${chunk} start=${chunk * pageSize} album=${album.id}
+              ...${{ items, offlineReady, selectDisabled, rangeMode, whole, selection, select }} imageVersion=${`${imageVersion}/${offlineReady}`} anchorId=${anchor?.id}
+              playDisabled=${rangeMode ? selectDisabled : !canPlay} play=${(event, asset, index) => {
+                if (rangeMode || event.shiftKey) select(event, asset, index);
+                else playAlbum('item', asset);
+              }} inspect=${(asset, index) => setInspected({ key: assetKey, asset, index })} />`)}
+          </ul>`}
+          ${feed.loading && html`<p class="muted" role="status">${feed.count ? t('Loading more media…') : t('Loading album…')}</p>`}
+          ${feed.total === 0 && html`<p class="muted">${filter === 'all' ? t('No photos or videos in this album.') : t('No media matches this filter.')}</p>`}
+          ${feed.error && html`<div class="actions">
+            <p class="photo-message error" role="alert"><${Icon} name="alert" /><span>${feed.error}</span></p>
+            <button type="button" disabled=${!connected} onClick=${retryAssets}>${t('Retry loading album')}</button>
+          </div>`}
+          ${feed.more && html`<div ref=${sentinel} class="photo-scroll-end" aria-hidden="true"></div>`}
+        </div>`}
+      </div>
     </section>
-    ${!denied && html`<${PhotoEditor} ...${{ show, dirty, load, change, playlists, connected, shows, notify }} albums=${albumMap} metadata=${metadata.current} blocked=${rangeBusy} onBusy=${setEditorBusy} />`}
+    ${!denied && html`<${PhotoEditor} ...${{ show, dirty, load, change, albumDraft, playlists, connected, shows, notify }}
+      albums=${albumMap} metadata=${metadata.current} blocked=${Boolean(playBusy)} onBusy=${setEditorBusy} />`}
   </div>`;
 }
 
@@ -509,8 +814,8 @@ export default function Photos({ snapshot, active, connected, run, notify, showP
   const { immich, presentation } = snapshot;
   return html`<div class="view-stack">
     ${!immich?.configured && html`<header class="view-heading"><div><h2>${t('Photos')}</h2><p>${t('Show photos and videos from an Immich server on the TV, with or without music.')}</p></div><span class="view-icon"><${Icon} name="photo" /></span></header>`}
-    ${presentation && html`<${OnTV} ...${{ presentation, connected, run, showTV }} />`}
-    ${immich?.configured ? html`<${PhotoWorkspace} key=${immich.epoch} ...${{ snapshot, active, connected, notify, showPhotoSettings, showPlaylists }} />`
+    ${presentation && html`<${OnTV} ...${{ presentation, connected, run, showTV }} queueLength=${snapshot.queue?.length} />`}
+    ${immich?.configured ? html`<${PhotoWorkspace} key=${immich.scope} ...${{ snapshot, active, connected, notify, showPhotoSettings, showPlaylists }} />`
       : html`<section class="card photo-card empty-state"><${Icon} name="photo" />
           <h3>${connected ? t('Connect Immich') : t('Waiting for LineUp')}</h3>
           <p>${connected ? t('You’ll need the server address and an API key to choose which albums to share.') : t('Photos will appear when the controller reconnects.')}</p>

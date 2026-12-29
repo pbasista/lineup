@@ -289,8 +289,10 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
         <${SelectField} label=${t('Show on TV in audio mode')} value=${settings.scenes ?? 'auto'} options=${[['auto', t('Automatic')], ['artwork', t('Artwork only')], ['clips', t('Scene clips')]]} update=${(scenes) => update({ scenes })} />
       </div>
       ${savedSinkUnavailable && html`<p class="muted">${t('Reconnect the saved audio output, or select Automatic or another available output.')}</p>`}
+      <${Switch} label=${t('Boost quiet audio in slideshow videos')} checked=${settings.slideshow_audio_boost ?? false} update=${(slideshow_audio_boost) => update({ slideshow_audio_boost })} />
       <${Switch} label=${t('Use hardware decoding when available')} checked=${settings.hwdec ?? true} update=${(hwdec) => update({ hwdec })} />
       <${Switch} label=${t('Resume playback automatically after restart')} checked=${settings.autoplay ?? false} update=${(autoplay) => update({ autoplay })} />
+      <${Switch} label=${t('Wake TV and switch input on Play')} checked=${settings.wake_on_play ?? true} update=${(wake_on_play) => update({ wake_on_play })} />
       <form class="settings-form" onSubmit=${applyTimers}>
         <label class="field">${t('Dim idle screen (seconds)')}<input type="number" min="0" max="100000" step="1" required aria-describedby="tv-timer-help" value=${dim ?? settings.dim_seconds ?? 300} onInput=${(event) => setDim(event.currentTarget.value)} /></label>
         <label class="field">${t('TV standby (idle seconds)')}<input type="number" min="0" max="86400" step="1" required aria-describedby="tv-timer-help" value=${sleep ?? settings.sleep_seconds ?? 0} onInput=${(event) => setSleep(event.currentTarget.value)} /></label>

@@ -179,6 +179,7 @@ function App() {
   const [activityOpen, setActivityOpen] = useState(false);
   const [active, setActive] = useState(tabFromLocation);
   const browser = usePlaylistBrowser(snapshot, active, connection === 'live');
+  const playlistKey = browser.playlist?.key;
   const [captureRequest, setCaptureRequest] = useState(0);
   const [photoSetupRequest, setPhotoSetupRequest] = useState(0);
   const [visited] = useState(() => new Set(['playback']));
@@ -191,10 +192,10 @@ function App() {
   const navigate = useCallback((id) => {
     if (tabFromLocation() !== id) {
       history.pushState(null, '', `#${id}`);
-      if (id === 'playlists' && connection === 'live') preloadMedia({ playlist: browser.playlist.key });
+      if (id === 'playlists' && connection === 'live' && playlistKey) preloadMedia({ playlist: playlistKey });
     }
     setActive(id);
-  }, [browser.playlist.key, connection]);
+  }, [playlistKey, connection]);
   const showPlayback = useCallback(() => navigate('playback'), [navigate]);
   const showPlaylists = useCallback(() => navigate('playlists'), [navigate]);
   const showPhotos = () => { navigate('photos'); document.getElementById('tab-photos').focus(); };

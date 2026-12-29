@@ -19,7 +19,9 @@ use crate::{
 };
 
 pub const LIMIT: usize = 5000;
-pub(crate) const MAX_PLAYLISTS: usize = 256;
+// Older libraries could hold 256 saved lists in addition to the Queue.
+pub(crate) const MAX_PLAYLISTS: usize = 257;
+const DEFAULT_PLAYLIST: &str = "Queue";
 pub(crate) const PREFERENCE_LIMIT: usize = 8;
 pub(crate) const MAX_SLEEP_SECONDS: u64 = 86_400;
 pub fn key() -> String {
@@ -31,13 +33,14 @@ pub fn text<'a>(v: &'a Value, k: &str) -> &'a str {
 pub fn number(v: &Value, k: &str) -> f64 {
     v[k].as_f64().unwrap_or_default()
 }
-fn defaults() -> Value {
+pub(crate) fn defaults() -> Value {
     json!({
         "mode":"auto","max_height":0,"hwdec":true,"volume":55,
         "categories":["sponsor","intro","outro","selfpromo","interaction"],
         "scenes":"auto","tv_theme":"dark","tv_language":Language::default().code(),"cache_percent":20,"cache_gib":0,
-        "audio_device":"auto","autoplay":false,"dim_seconds":300,"sleep_seconds":0,"remote_map":{},
-        "audio_preferences":[],"subtitle_preferences":[],"subtitles_enabled":false
+        "audio_device":"auto","autoplay":false,"wake_on_play":true,"dim_seconds":300,"sleep_seconds":0,"remote_map":{},
+        "audio_preferences":[],"subtitle_preferences":[],"subtitles_enabled":false,
+        "slideshow_audio_boost":false
     })
 }
 
@@ -144,6 +147,16 @@ pub struct Playlist {
     pub name: String,
     pub items: Clips,
 }
+
+impl Playlist {
+    fn empty_queue() -> Self {
+        Self {
+            key: key(),
+            name: DEFAULT_PLAYLIST.into(),
+            items: Clips::default(),
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Playback {
@@ -174,8 +187,6 @@ impl Playback {
 pub struct Library {
     pub queue: Clips,
     #[serde(default)]
-    pub standalone: Clips,
-    #[serde(default)]
     pub active_playlist: String,
     #[serde(default)]
     pub playback: HashMap<String, Playback>,
@@ -186,18 +197,26 @@ pub struct Library {
 }
 impl Default for Library {
     fn default() -> Self {
+        let playlist = Playlist::empty_queue();
         Self {
             queue: Clips::default(),
-            standalone: Clips::default(),
-            active_playlist: String::new(),
+            active_playlist: playlist.key.clone(),
+            playlists: vec![playlist],
             playback: HashMap::new(),
-            playlists: vec![],
             settings: defaults(),
             current: None,
             revision: 0,
         }
     }
 }
+
+#[derive(Deserialize)]
+struct StoredLibrary {
+    #[serde(flatten)]
+    library: Library,
+    standalone: Option<Clips>,
+}
+
 pub struct Store(Connection);
 impl Store {
     pub fn open(path: &Path) -> Result<(Self, Library, f64)> {
@@ -210,13 +229,19 @@ impl Store {
             .optional()?;
         let store = Self(db);
         let Some((body, pos)) = saved else {
-            return Ok((store, Library::default(), 0.));
+            let lib = Library::default();
+            store.save(&lib, 0.)?;
+            return Ok((store, lib, 0.));
         };
-        let mut lib: Library = serde_json::from_str(&body).context("Read saved library")?;
+        let StoredLibrary {
+            library: mut lib,
+            standalone,
+        } = serde_json::from_str(&body).context("Read saved library")?;
         ensure!(lib.settings.is_object(), "Invalid saved playback settings");
-        let playback_migrated = lib.restore_playback(pos);
+        let playlists_migrated = lib.migrate_playlists(standalone)?;
+        lib.restore_playback(pos);
         let settings_migrated = lib.migrate_settings();
-        if playback_migrated || settings_migrated {
+        if playlists_migrated || settings_migrated {
             store.save(&lib, pos)?;
         }
         Ok((store, lib, pos))
@@ -396,8 +421,14 @@ impl Library {
             settings["subtitle_preferences"] = json!([]);
             changed = true;
         }
-        if !settings["subtitles_enabled"].is_boolean() {
-            settings["subtitles_enabled"] = json!(false);
+        for key in ["subtitles_enabled", "slideshow_audio_boost"] {
+            if !settings[key].is_boolean() {
+                settings[key] = json!(false);
+                changed = true;
+            }
+        }
+        if !settings["wake_on_play"].is_boolean() {
+            settings["wake_on_play"] = json!(true);
             changed = true;
         }
         if settings["sleep_seconds"]
@@ -410,32 +441,60 @@ impl Library {
         changed
     }
 
-    fn restore_playback(&mut self, position: f64) -> bool {
+    fn migrate_playlists(&mut self, standalone: Option<Clips>) -> Result<bool> {
+        let legacy_queue_active = self.active_playlist.is_empty();
         let settings = self.settings.as_object_mut().unwrap();
         let repeat = settings.remove("repeat");
         let shuffle = settings.remove("shuffle");
-        let migrated = repeat.is_some() || shuffle.is_some();
-        let shuffle = shuffle.is_some_and(|v| v == true);
-        if self.active_playlist.is_empty() && !self.playback.contains_key("") {
+        let playback = self.playback.remove("");
+        let migrated = legacy_queue_active
+            || standalone.is_some()
+            || playback.is_some()
+            || repeat.is_some()
+            || shuffle.is_some();
+        let playback = playback.or_else(|| {
+            if !legacy_queue_active {
+                return None;
+            }
             let repeat = match repeat.as_ref().and_then(Value::as_str) {
                 Some("all") => "all",
                 Some("one") => "one",
                 _ => "off",
             };
-            if repeat != "off" || shuffle {
-                self.playback.insert(
-                    String::new(),
-                    Playback {
-                        repeat: repeat.into(),
-                        reshuffle: shuffle,
-                        ..Playback::default()
-                    },
-                );
+            let reshuffle = shuffle.is_some_and(|value| value == true);
+            (repeat != "off" || reshuffle).then(|| Playback {
+                repeat: repeat.into(),
+                reshuffle,
+                ..Playback::default()
+            })
+        });
+        let items = standalone.unwrap_or_default();
+        let has_playback = playback.as_ref().is_some_and(|state| {
+            state.current.is_some()
+                || state.repeat != "off"
+                || state.repeat_limit != 0
+                || state.repeats != 0
+                || state.reshuffle
+        });
+        if legacy_queue_active || !items.is_empty() || has_playback {
+            let name = self.unique_name(DEFAULT_PLAYLIST, None)?;
+            let key = key();
+            if legacy_queue_active {
+                self.active_playlist.clone_from(&key);
             }
-            if shuffle {
-                shuffle_items(&mut self.queue, self.current.as_deref());
+            if let Some(playback) = playback {
+                self.playback.insert(key.clone(), playback);
             }
+            self.playlists.insert(0, Playlist { key, name, items });
         }
+        ensure!(
+            self.playlists.iter().any(|p| p.key == self.active_playlist),
+            "Active playlist not found"
+        );
+        Ok(migrated)
+    }
+
+    fn restore_playback(&mut self, position: f64) {
         // Older versions only saved the active clip's position, in the SQL row.
         // That column also carries the most recent checkpoint of a current clip.
         if let Some(index) = self.index() {
@@ -443,7 +502,6 @@ impl Library {
             let current = self.current.clone();
             self.active_playback_mut().current = current;
         }
-        migrated
     }
 
     // The active list lives in queue, not in its saved slot. Walk physical
@@ -451,7 +509,6 @@ impl Library {
     pub(crate) fn all_items(&self) -> impl Iterator<Item = &Value> {
         self.queue
             .iter()
-            .chain(&self.standalone)
             .chain(self.playlists.iter().flat_map(|p| &p.items))
     }
 
@@ -460,15 +517,12 @@ impl Library {
         matches: impl Fn(&Value) -> bool + Copy + 'a,
     ) -> impl Iterator<Item = &'a mut Value> {
         std::iter::once(&mut self.queue)
-            .chain(std::iter::once(&mut self.standalone))
             .chain(self.playlists.iter_mut().map(|p| &mut p.items))
             .flat_map(move |clips| clips.matching_mut(matches))
     }
 
     pub fn size(&self) -> usize {
-        self.queue.len()
-            + self.standalone.len()
-            + self.playlists.iter().map(|p| p.items.len()).sum::<usize>()
+        self.queue.len() + self.playlists.iter().map(|p| p.items.len()).sum::<usize>()
     }
     pub(crate) fn prune_photos(&mut self, photos: &Photos) -> bool {
         fn prune(items: &mut Clips, playback: Option<&mut Playback>, photos: &Photos) {
@@ -493,9 +547,6 @@ impl Library {
             self.playback.get_mut(&self.active_playlist),
             photos,
         );
-        if !self.active_playlist.is_empty() {
-            prune(&mut self.standalone, self.playback.get_mut(""), photos);
-        }
         for list in &mut self.playlists {
             if list.key != self.active_playlist {
                 prune(&mut list.items, self.playback.get_mut(&list.key), photos);
@@ -524,19 +575,14 @@ impl Library {
     }
 
     pub(crate) fn clear_missing_cursor(&mut self, selector: &str) -> Result<()> {
-        let playlist = match selector {
-            "" => return Ok(()), // The selected clip of the active list is handled by the player.
-            "standalone" => "",
-            key => key,
-        };
-        if playlist != self.active_playlist
+        if !self.is_active(selector)
             && let Some(key) = self.list_cursor(selector)
             && !self
                 .items_view(selector)?
                 .iter()
                 .any(|item| item["key"] == key)
         {
-            let state = self.playback.get_mut(playlist).unwrap();
+            let state = self.playback_for_mut(selector).unwrap();
             state.current = None;
             state.repeats = 0;
         }
@@ -549,10 +595,10 @@ impl Library {
     }
 
     fn resolve_key<'a>(selector: &'a str, active: &'a str) -> &'a str {
-        match selector {
-            "" => active,
-            "standalone" => "",
-            key => key,
+        if selector.is_empty() {
+            active
+        } else {
+            selector
         }
     }
 
@@ -566,8 +612,6 @@ impl Library {
     pub fn items(&mut self, k: &str) -> Result<&mut Clips> {
         if self.is_active(k) {
             Ok(&mut self.queue)
-        } else if k == "standalone" {
-            Ok(&mut self.standalone)
         } else {
             Ok(&mut self.list(k)?.items)
         }
@@ -575,8 +619,6 @@ impl Library {
     pub fn items_view(&self, k: &str) -> Result<&[Value]> {
         if self.is_active(k) {
             Ok(&self.queue)
-        } else if k == "standalone" {
-            Ok(&self.standalone)
         } else {
             self.playlists
                 .iter()
@@ -612,21 +654,16 @@ impl Library {
     }
 
     /// Switches the storage and cursor, leaving player transport to the caller.
-    /// Unlike `items`, `playlist` is a stable key: "" is the standalone queue.
+    /// Unlike `items`, `playlist` must be a stable, nonempty key.
     pub fn switch_playlist(&mut self, playlist: &str) -> Result<()> {
         if self.active_playlist == playlist {
             return Ok(());
         }
         let index = |k: &str| {
-            if k.is_empty() {
-                Ok(None)
-            } else {
-                self.playlists
-                    .iter()
-                    .position(|p| p.key == k)
-                    .map(Some)
-                    .context("Playlist not found")
-            }
+            self.playlists
+                .iter()
+                .position(|p| p.key == k)
+                .context("Playlist not found")
         };
         let incoming = index(playlist)?;
         let outgoing = index(&self.active_playlist)?;
@@ -643,18 +680,8 @@ impl Library {
                 },
             );
         }
-        std::mem::swap(
-            &mut self.queue,
-            outgoing.map_or(&mut self.standalone, |index| {
-                &mut self.playlists[index].items
-            }),
-        );
-        std::mem::swap(
-            &mut self.queue,
-            incoming.map_or(&mut self.standalone, |index| {
-                &mut self.playlists[index].items
-            }),
-        );
+        std::mem::swap(&mut self.queue, &mut self.playlists[outgoing].items);
+        std::mem::swap(&mut self.queue, &mut self.playlists[incoming].items);
         if let Some(playback) = self.playback.get_mut(playlist) {
             if let Some(key) = &playback.current
                 && self.queue.iter().any(|item| item["key"] == *key)
@@ -666,6 +693,28 @@ impl Library {
         }
         Ok(())
     }
+    pub(crate) fn remove_playlist(&mut self, key: &str) -> Result<()> {
+        let index = self
+            .playlists
+            .iter()
+            .position(|p| p.key == key)
+            .context("Playlist not found")?;
+        if self.active_playlist == key {
+            let replacement = if let Some(list) = self.playlists.iter().find(|p| p.key != key) {
+                list.key.clone()
+            } else {
+                let list = Playlist::empty_queue();
+                let key = list.key.clone();
+                self.playlists.push(list);
+                key
+            };
+            self.switch_playlist(&replacement)?;
+        }
+        self.playlists.remove(index);
+        self.playback.remove(key);
+        Ok(())
+    }
+
     pub(crate) fn saved_items<'a>(&'a self, playlist: &'a Playlist) -> &'a Clips {
         if playlist.key == self.active_playlist {
             &self.queue
@@ -820,7 +869,11 @@ impl Library {
                 "max_height" => v.as_u64().is_some_and(|x| x <= 8640),
                 "cache_gib" | "dim_seconds" => v.as_u64().is_some_and(|x| x <= 100000),
                 "sleep_seconds" => v.as_u64().is_some_and(|x| x <= MAX_SLEEP_SECONDS),
-                "hwdec" | "autoplay" | "subtitles_enabled" => v.is_boolean(),
+                "hwdec"
+                | "autoplay"
+                | "wake_on_play"
+                | "subtitles_enabled"
+                | "slideshow_audio_boost" => v.is_boolean(),
                 "audio_preferences" => valid_preferences(v, valid_audio_preference),
                 "subtitle_preferences" => valid_preferences(v, valid_subtitle_preference),
                 "audio_device" => v.as_str().is_some_and(|x| {
@@ -1076,7 +1129,7 @@ mod tests {
         for public in [
             library.queue.public().to_string(),
             library
-                .saved_items(&library.playlists[0])
+                .saved_items(&library.playlists[1])
                 .public()
                 .to_string(),
         ] {
@@ -1096,16 +1149,17 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(body["queue"][0]["stream_url"], url);
-        assert_eq!(body["playlists"][0]["items"][0]["stream_url"], url);
-        assert_eq!(body["standalone"], json!([]));
+        assert_eq!(body["playlists"][1]["items"][0]["stream_url"], url);
+        assert!(body.get("standalone").is_none());
         let (_, restored, _) = Store::open(&path).unwrap();
         assert_eq!(restored.queue[0]["stream_url"], url);
-        assert_eq!(restored.playlists[0].items[0]["stream_url"], url);
+        assert_eq!(restored.playlists[1].items[0]["stream_url"], url);
     }
 
     #[test]
     fn public_lists_follow_swaps_and_only_changed_lists_drop_their_projection() {
         let mut library = Library::default();
+        let initial = library.active_playlist.clone();
         library.queue.push(json!({"key":"queue","id":"shared"}));
         let saved = library
             .add_list(
@@ -1120,16 +1174,16 @@ mod tests {
             .add_list("Other", vec![json!({"key":"other"})])
             .unwrap();
         let queue = library.queue.public();
-        let old_saved = library.saved_items(&library.playlists[0]).public();
-        let other = library.saved_items(&library.playlists[1]).public();
+        let old_saved = library.saved_items(&library.playlists[1]).public();
+        let other = library.saved_items(&library.playlists[2]).public();
         assert!(Arc::ptr_eq(&queue, &library.queue.public()));
 
         library.switch_playlist(&saved).unwrap();
-        assert!(Arc::ptr_eq(&queue, &library.standalone.public()));
+        assert!(Arc::ptr_eq(&queue, &library.playlists[0].items.public()));
         assert!(Arc::ptr_eq(&old_saved, &library.queue.public()));
         assert!(Arc::ptr_eq(
             &old_saved,
-            &library.saved_items(&library.playlists[0]).public()
+            &library.saved_items(&library.playlists[1]).public()
         ));
 
         for video in library.matching_items_mut(|item| item["key"] == "video") {
@@ -1151,20 +1205,20 @@ mod tests {
         assert_eq!(library.queue[1]["stream_url"], new_url);
 
         library.prune_photos(&Photos::default());
-        library.switch_playlist("").unwrap();
+        library.switch_playlist(&initial).unwrap();
         assert!(Arc::ptr_eq(&queue, &library.queue.public()));
         assert!(Arc::ptr_eq(
             &edited,
-            &library.saved_items(&library.playlists[0]).public()
+            &library.saved_items(&library.playlists[1]).public()
         ));
         assert!(Arc::ptr_eq(
             &other,
-            &library.saved_items(&library.playlists[1]).public()
+            &library.saved_items(&library.playlists[2]).public()
         ));
 
         library.items(&saved).unwrap().retain(|item| !live(item));
         assert_eq!(edited[1]["provider"], "live");
-        let retained = library.saved_items(&library.playlists[0]).public();
+        let retained = library.saved_items(&library.playlists[1]).public();
         assert_eq!(
             retained.as_array().unwrap().as_slice(),
             &edited.as_array().unwrap()[..1]
@@ -1210,9 +1264,9 @@ mod tests {
             let mut copy = Library::default();
             let expected = json!({"names":[name],"valid":5,"invalid":0});
             assert_eq!(copy.import(&data, false, &Value::Null).unwrap(), expected);
-            assert!(copy.playlists.is_empty());
+            assert_eq!(copy.playlists.len(), 1);
             assert_eq!(copy.import(&data, true, &Value::Null).unwrap(), expected);
-            let restored = &copy.playlists[0].items;
+            let restored = &copy.playlists[1].items;
             assert_eq!(restored[1]["id"], "abcd1234ABC");
             assert_eq!(restored[1]["start"], 42.);
             let cameras = [0, 2, 3, 4].into_iter().zip(intervals);
@@ -1252,7 +1306,7 @@ mod tests {
             library.import(&doc, true, &Value::Null).unwrap(),
             json!({"names":["Cameras"],"valid":1,"invalid":5})
         );
-        let item = &library.playlists[0].items[0];
+        let item = &library.playlists[1].items[0];
         assert_eq!(item["title"], "camera.test");
         assert_eq!(item["channel"], "RTSP");
         assert_eq!(item["status"], "queued");
@@ -1283,7 +1337,7 @@ mod tests {
             library.import(data, true, &Value::Null).unwrap(),
             json!({"names":["Imported"],"valid":3,"invalid":2})
         );
-        let items = &library.playlists[0].items;
+        let items = &library.playlists[1].items;
         assert_eq!(items[0]["title"], "camera.test");
         assert_eq!(items[1]["title"], "Camera, west");
         assert_eq!(items[1]["stream_url"], "https://feed.test/stream?token=abc");
@@ -1302,7 +1356,7 @@ mod tests {
             library.export(&k, true).unwrap(),
             "#EXTM3U\n#EXTINF:-1,Camera  #EXTVLCOPT:injected still one line\nrtsp://camera.test/feed\n"
         );
-        library.playlists[0].items[0]["stream_url"] =
+        library.items(&k).unwrap()[0]["stream_url"] =
             json!("rtsp://camera.test/feed\n#EXTVLCOPT:injected");
         assert_eq!(
             library.export(&k, true).unwrap_err().to_string(),
@@ -1314,19 +1368,19 @@ mod tests {
     fn exchange() {
         let mut l = Library::default();
         let a = entry("abcd1234ABC", 42.);
-        l.add_list("日本", vec![a.clone(), a]).unwrap();
-        let s = l.export("", false).unwrap();
+        let key = l.add_list("日本", vec![a.clone(), a]).unwrap();
+        let s = l.export(&key, false).unwrap();
         l.import(&s, false, &Value::Null).unwrap();
-        assert_eq!(l.playlists.len(), 1);
+        assert_eq!(l.playlists.len(), 2);
         l.import(&s, true, &Value::Null).unwrap();
-        let p = &l.playlists[1];
+        let p = &l.playlists[2];
         assert_eq!(p.name, "日本 (2)");
         assert_eq!(p.items[1]["start"], 42.);
         assert_ne!(p.items[0]["key"], p.items[1]["key"]);
         let m = l.export(&p.key, true).unwrap();
         let mut b = Library::default();
         b.import(&m, true, &Value::Null).unwrap();
-        assert_eq!(b.playlists[0].items[0]["start"].as_f64(), Some(42.));
+        assert_eq!(b.playlists[1].items[0]["start"].as_f64(), Some(42.));
     }
     #[test]
     fn duplicate_long_unicode_name_is_still_portable() {
@@ -1339,11 +1393,11 @@ mod tests {
         let mut copy = Library::default();
         copy.import(&library.export("", false).unwrap(), true, &Value::Null)
             .unwrap();
-        assert_ne!(copy.playlists[0].name, copy.playlists[1].name);
+        assert_ne!(copy.playlists[2].name, copy.playlists[3].name);
         let m3u = copy.export("", true).unwrap();
         let mut imported = Library::default();
         imported.import(&m3u, true, &Value::Null).unwrap();
-        assert_eq!(imported.playlists[0].items[1]["start"], 1.25);
+        assert_eq!(imported.playlists[1].items[1]["start"], 1.25);
     }
     #[test]
     fn private_playlist_entries_exchange_only_references_and_require_matching_authorization() {
@@ -1355,10 +1409,10 @@ mod tests {
         let mut item = immich_item(&asset, "previous_scope");
         item["start"] = json!(12.5);
         let mut original = Library::default();
-        original
+        let list = original
             .add_list("Mixed", vec![item, entry("0123456789A", 0.)])
             .unwrap();
-        let exported = original.export("", false).unwrap();
+        let exported = original.export(&list, false).unwrap();
         let mut doc: Value = serde_json::from_str(&exported).unwrap();
         let private = &mut doc["playlists"][0]["items"][0];
         assert_eq!(
@@ -1377,11 +1431,11 @@ mod tests {
         let mut copy = Library::default();
         let result = copy.import(&doc, false, &Value::Null).unwrap();
         assert_eq!(result, json!({"names":["Mixed"],"valid":1,"invalid":2}));
-        assert!(copy.playlists.is_empty());
+        assert_eq!(copy.playlists.len(), 1);
         let trusted = json!({"scope":"current_scope","assets":[asset]});
         let result = copy.import(&doc, true, &trusted).unwrap();
         assert_eq!(result, json!({"names":["Mixed"],"valid":2,"invalid":1}));
-        let restored = &copy.playlists[0].items[0];
+        let restored = &copy.playlists[1].items[0];
         assert_eq!(restored["scope"], "current_scope");
         assert_eq!(restored["title"], "Family video");
         assert_eq!(
@@ -1545,10 +1599,30 @@ mod tests {
     }
 
     #[test]
+    fn wake_on_play_migrates_on_and_preserves_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.sqlite3");
+        let (store, mut lib, _) = Store::open(&db).unwrap();
+        assert_eq!(lib.settings["wake_on_play"], true);
+        lib.settings.as_object_mut().unwrap().remove("wake_on_play");
+        store.save(&lib, 0.).unwrap();
+        drop(store);
+
+        let (store, mut lib, _) = Store::open(&db).unwrap();
+        assert_eq!(lib.settings["wake_on_play"], true);
+        assert!(lib.configure(&json!({"wake_on_play":"false"})).is_err());
+        lib.configure(&json!({"wake_on_play":false})).unwrap();
+        store.save(&lib, 0.).unwrap();
+        drop(store);
+        assert_eq!(Store::open(&db).unwrap().1.settings["wake_on_play"], false);
+    }
+
+    #[test]
     fn resetting_inactive_positions_preserves_start_offsets_and_both_cursors_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("library.sqlite3");
         let (store, mut lib, _) = Store::open(&db).unwrap();
+        let original = lib.active_playlist.clone();
         lib.queue =
             vec![json!({"key":"queue","id":"shared","start":17.5,"resume":42,"plays":3})].into();
         lib.current = Some("queue".into());
@@ -1570,12 +1644,12 @@ mod tests {
         // A stale request for the newly selected clip, or the right clip in
         // the wrong list, cannot change its resume position.
         assert!(lib.reset_position(&saved, "current").is_err());
-        assert!(lib.reset_position("standalone", "current").is_err());
+        assert!(lib.reset_position(&original, "current").is_err());
         assert!(lib.reset_position(&saved, "live").is_err());
         assert_eq!(lib.queue[0]["resume"], 50);
         assert!(lib.reset_position(&saved, "other").unwrap());
-        assert!(lib.reset_position("standalone", "queue").unwrap());
-        assert!(!lib.reset_position("standalone", "queue").unwrap());
+        assert!(lib.reset_position(&original, "queue").unwrap());
+        assert!(!lib.reset_position(&original, "queue").unwrap());
         store.save(&lib, 51.).unwrap();
 
         let (_, lib, position) = Store::open(&db).unwrap();
@@ -1586,9 +1660,10 @@ mod tests {
         assert_eq!(lib.queue[0]["resume"], 51.);
         assert!(lib.queue[1].get("resume").is_none());
         assert_eq!(lib.queue[1]["start"], 8);
-        assert!(lib.standalone[0].get("resume").is_none());
-        assert_eq!(lib.standalone[0]["start"], 17.5);
-        assert_eq!(lib.standalone[0]["plays"], 3);
+        let old = &lib.items_view(&original).unwrap()[0];
+        assert!(old.get("resume").is_none());
+        assert_eq!(old["start"], 17.5);
+        assert_eq!(old["plays"], 3);
     }
 
     #[test]
@@ -1596,6 +1671,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("library.sqlite3");
         let (store, mut lib, _) = Store::open(&db).unwrap();
+        let original = lib.active_playlist.clone();
         lib.queue = vec![json!({"key":"queue","id":"0123456789A","resume":42})].into();
         lib.current = Some("queue".into());
         let saved = lib
@@ -1611,10 +1687,10 @@ mod tests {
         lib.active_playback_mut().repeats = 3;
         assert!(lib.switch_playlist("missing").is_err());
         assert_eq!(lib.size(), 2);
-        assert!(lib.playlists[0].items.is_empty());
-        assert_eq!(lib.items_view("standalone").unwrap()[0]["key"], "queue");
+        assert!(lib.playlists[1].items.is_empty());
+        assert_eq!(lib.items_view(&original).unwrap()[0]["key"], "queue");
         assert_eq!(
-            lib.saved_items(&lib.playlists[0]).public()[0]["resume"],
+            lib.saved_items(&lib.playlists[1]).public()[0]["resume"],
             17.
         );
         assert_eq!(
@@ -1625,7 +1701,7 @@ mod tests {
         drop(store);
 
         let (_, mut lib, _) = Store::open(&db).unwrap();
-        lib.switch_playlist("").unwrap();
+        lib.switch_playlist(&original).unwrap();
         assert_eq!(lib.current.as_deref(), Some("queue"));
         assert_eq!(lib.items_view(&saved).unwrap()[0]["resume"], 19.);
         assert_eq!(lib.items_view("").unwrap()[0]["resume"], 42);
@@ -1652,7 +1728,100 @@ mod tests {
     }
 
     #[test]
-    fn old_global_playback_settings_migrate_to_standalone() {
+    fn fresh_database_reopens_with_the_same_ordinary_playlist_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.sqlite3");
+        let (store, lib, _) = Store::open(&db).unwrap();
+        let original = lib.active_playlist;
+        assert!(!original.is_empty());
+        drop(store);
+
+        let (_, mut lib, _) = Store::open(&db).unwrap();
+        assert_eq!(lib.playlists.len(), 1);
+        assert_eq!(lib.active_playlist, original);
+        lib.edit(&json!({"op":"playlist_rename","key":original,"name":"Road trip"}))
+            .unwrap();
+        let other = lib.add_list("Other", vec![]).unwrap();
+        lib.switch_playlist(&other).unwrap();
+        lib.switch_playlist(&original).unwrap();
+        assert_eq!(lib.list(&original).unwrap().name, "Road trip");
+    }
+
+    #[test]
+    fn legacy_inactive_queue_migrates_only_when_it_has_content_or_options() {
+        let dir = tempfile::tempdir().unwrap();
+        for (index, clips, prefs) in [
+            (0, json!([]), json!({})),
+            (1, json!([]), json!({"repeat":"all","repeat_limit":2})),
+            (
+                2,
+                json!([{"key":"first","plays":2},{"key":"second","plays":4,"resume":55}]),
+                json!({"current":"second","repeat":"one","repeats":2,"reshuffle":true}),
+            ),
+        ] {
+            let path = dir.path().join(format!("legacy-{index}.sqlite3"));
+            let (store, _, _) = Store::open(&path).unwrap();
+            let legacy = json!({
+                "active_playlist":"named", "queue":[{"key":"selected","plays":3}],
+                "standalone":clips, "playlists":[{"key":"named","name":"Queue","items":[]}],
+                "settings":defaults(), "current":"selected", "revision":7,
+                "playback":{"":prefs,"named":{"repeat_limit":9}}
+            });
+            store
+                .0
+                .execute(
+                    "INSERT OR REPLACE INTO state VALUES(1,?,?)",
+                    (legacy.to_string(), 31.),
+                )
+                .unwrap();
+            drop(store);
+
+            let (store, lib, position) = Store::open(&path).unwrap();
+            assert_eq!(position, 31.);
+            assert_eq!(lib.revision, 7);
+            assert_eq!(lib.active_playlist, "named");
+            assert_eq!(lib.current.as_deref(), Some("selected"));
+            assert_eq!(lib.queue[0]["resume"], 31.);
+            assert_eq!(lib.queue[0]["plays"], 3);
+            assert_eq!(lib.playback["named"].repeat_limit, 9);
+            assert!(!lib.playback.contains_key(""));
+            if index == 0 {
+                assert_eq!(lib.playlists.len(), 1);
+                assert_eq!(lib.playlists[0].name, "Queue");
+            } else {
+                let queue = &lib.playlists[0];
+                assert_eq!(lib.playlists.len(), 2);
+                assert_eq!(queue.name, "Queue (2)");
+                assert_eq!(lib.playlists[1].name, "Queue");
+                assert_eq!(lib.playlists[1].key, "named");
+                assert!(!queue.key.is_empty());
+                assert_eq!(queue.items.as_slice(), clips.as_array().unwrap());
+                let options = &lib.playback[&queue.key];
+                if index == 1 {
+                    assert_eq!(options.repeat_limit, 2);
+                } else {
+                    assert_eq!(options.current.as_deref(), Some("second"));
+                    assert_eq!(options.repeat, "one");
+                    assert_eq!(options.repeats, 2);
+                    assert!(options.reshuffle);
+                }
+            }
+
+            let keys: Vec<_> = lib.playlists.into_iter().map(|list| list.key).collect();
+            let saved: String = store
+                .0
+                .query_row("SELECT body FROM state", [], |row| row.get(0))
+                .unwrap();
+            let saved: Value = serde_json::from_str(&saved).unwrap();
+            assert!(saved.get("standalone").is_none());
+            drop(store);
+            let (_, lib, _) = Store::open(&path).unwrap();
+            assert!(lib.playlists.into_iter().map(|list| list.key).eq(keys));
+        }
+    }
+
+    #[test]
+    fn old_global_playback_settings_migrate_without_reordering_the_active_playlist() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("library.sqlite3");
         let (store, _, _) = Store::open(&db).unwrap();
@@ -1662,17 +1831,22 @@ mod tests {
         });
         store
             .0
-            .execute("INSERT INTO state VALUES(1,?,?)", (old.to_string(), 37.))
+            .execute(
+                "INSERT OR REPLACE INTO state VALUES(1,?,?)",
+                (old.to_string(), 37.),
+            )
             .unwrap();
         drop(store);
 
         let (_, lib, _) = Store::open(&db).unwrap();
         assert!(lib.settings.get("repeat").is_none());
         assert!(lib.settings.get("shuffle").is_none());
-        assert_eq!(lib.playback[""].repeat, "one");
-        assert!(lib.playback[""].reshuffle);
-        assert_eq!(lib.queue[0]["key"], "current");
-        assert_eq!(lib.queue[0]["resume"], 37.);
+        assert_eq!(lib.playlists[0].key, lib.active_playlist);
+        assert_eq!(lib.playback[&lib.active_playlist].repeat, "one");
+        assert!(lib.playback[&lib.active_playlist].reshuffle);
+        assert_eq!(lib.queue[0]["key"], "first");
+        assert_eq!(lib.queue[1]["key"], "current");
+        assert_eq!(lib.queue[1]["resume"], 37.);
     }
 
     #[test]
@@ -1682,9 +1856,9 @@ mod tests {
         let id = a["key"].clone();
         l.queue = vec![a, entry("0123456789B", 0.)].into();
         let keys = HashSet::from([id.as_str().unwrap()]);
-        assert!(l.reorder("standalone", &keys, None, Some(1)).is_err());
+        assert!(l.reorder("", &keys, None, Some(1)).is_err());
         assert_eq!(l.queue[0]["key"], id);
-        assert!(l.reorder("standalone", &keys, None, Some(0)).unwrap());
+        assert!(l.reorder("", &keys, None, Some(0)).unwrap());
         assert_eq!(l.queue[1]["key"], id);
     }
 }

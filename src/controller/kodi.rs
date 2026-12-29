@@ -75,14 +75,6 @@ impl KodiPlaylistEdit {
     }
 }
 
-fn selector(playlist: &str) -> &str {
-    if playlist.is_empty() {
-        "standalone"
-    } else {
-        playlist
-    }
-}
-
 fn clip_index(items: &[Value], key: &str) -> Result<usize> {
     items
         .iter()
@@ -96,7 +88,6 @@ impl Controller {
     pub(super) async fn kodi_playlist(&mut self, request: KodiPlaylistEdit) -> Result<Value> {
         request.validate(&self.lib)?;
         let active = request.active;
-        let playlist = selector(&active);
         let mut transport = Ok(());
         let (before, mut result) = match request.edit {
             KodiEdit::Add { urls, position } => {
@@ -131,17 +122,16 @@ impl Controller {
                 shuffle,
                 repeat,
             } => {
-                let target = selector(&playlist);
-                self.validate_playlist_play(target, Some(&key))?;
+                self.validate_playlist_play(&playlist, Some(&key))?;
                 self.note_interaction(Instant::now());
                 let before = self.capture_kodi_open(&playlist, shuffle);
                 let was_active = playlist == active;
                 let prior_key = self.lib.current.clone();
                 let prior_transport = (self.phase, self.paused, self.position());
-                self.prepare_playlist_switch(target).await?;
+                self.prepare_playlist_switch(&playlist).await?;
                 self.cancel_channel_preview();
                 transport = self
-                    .play_prepared_playlist(target, Some(&key), restart)
+                    .play_prepared_playlist(&playlist, Some(&key), restart)
                     .await;
                 // A failed send can follow a committed selection. If so, finish
                 // and journal the whole edit, rather than losing part of it.
@@ -152,10 +142,10 @@ impl Controller {
                 {
                     return transport.map(|()| json!({}));
                 }
-                self.update_playlist_options(target, repeat.map(KodiRepeat::as_str), None, None);
+                self.update_playlist_options(&playlist, repeat.map(KodiRepeat::as_str), None, None);
                 let shuffled = shuffle
                     && self.shuffle_playlist(
-                        target,
+                        &playlist,
                         was_active.then_some(prior_key.as_deref()).flatten(),
                     );
                 if shuffled || !was_active {
@@ -167,10 +157,10 @@ impl Controller {
                 let command = match edit {
                     KodiEdit::Remove { key } => {
                         clip_index(&self.lib.queue, &key)?;
-                        json!({"op":"remove","key":key,"playlist":playlist})
+                        json!({"op":"remove","key":key,"playlist":active})
                     }
-                    KodiEdit::Clear => json!({"op":"clear","playlist":playlist}),
-                    KodiEdit::Shuffle => json!({"op":"shuffle","playlist":playlist}),
+                    KodiEdit::Clear => json!({"op":"clear","playlist":active}),
+                    KodiEdit::Shuffle => json!({"op":"shuffle","playlist":active}),
                     KodiEdit::Repeat { mode } => {
                         let repeat = mode.unwrap_or_else(|| {
                             match self.lib.playback.get(&active).map(|p| p.repeat.as_str()) {
@@ -179,7 +169,7 @@ impl Controller {
                                 _ => KodiRepeat::One,
                             }
                         });
-                        json!({"op":"playlist_options","playlist":playlist,"repeat":repeat.as_str()})
+                        json!({"op":"playlist_options","playlist":active,"repeat":repeat.as_str()})
                     }
                     _ => unreachable!(),
                 };
@@ -188,7 +178,7 @@ impl Controller {
                     self.remember_position();
                 }
                 let before = self.recordable(&command);
-                let result = self.execute(&command).await?;
+                let result = self.execute(&command, true).await?;
                 (before, result)
             }
         };
@@ -208,15 +198,15 @@ mod tests {
     fn an_edit_requires_the_observed_playlist_and_revision() {
         let mut lib = Library::default();
         let request = KodiPlaylistEdit {
-            active: String::new(),
-            revision: 0,
+            active: lib.active_playlist.clone(),
+            revision: lib.revision,
             edit: KodiEdit::Clear,
         };
         let saved = lib.add_list("Saved", vec![]).unwrap();
         assert!(request.validate(&lib).is_ok());
         lib.switch_playlist(&saved).unwrap();
         assert!(request.validate(&lib).is_err());
-        lib.switch_playlist("").unwrap();
+        lib.switch_playlist(&request.active).unwrap();
         lib.revision += 1;
         assert!(request.validate(&lib).is_err());
     }

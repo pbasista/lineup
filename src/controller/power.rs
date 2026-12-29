@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::Instant};
 
-use super::{Controller, Phase, playback::Status};
+use super::{Controller, Phase, media, playback::Status};
 use crate::server::TvPowerAction::{self, Standby, Wake as WakeTv};
 
 // The CEC worker has its own, shorter deadlines. This backstop also covers
@@ -47,6 +47,7 @@ pub(super) struct TvPower {
     available: bool,
     output: TvOutput,
     request: Option<Request>,
+    play_wake_pending: bool,
     failure: Option<Failure>,
     resume_without_display: bool,
 }
@@ -103,11 +104,34 @@ impl TvPower {
             Standby => STANDBY_TIMEOUT,
             WakeTv => WAKE_TIMEOUT,
         };
+        self.play_wake_pending = false;
         self.request = Some(Request {
             action,
             until: now + timeout,
         });
         self.failure = None;
+    }
+
+    fn wake_for_play(&mut self, tx: Option<&mpsc::Sender<bool>>, now: Instant) -> bool {
+        self.play_wake_pending = false;
+        if !self.available {
+            return false;
+        }
+        match self.target() {
+            Some(WakeTv) => return false,
+            Some(Standby) => {
+                // Finish observing the older standby request before reversing it.
+                self.play_wake_pending = true;
+                return false;
+            }
+            None => {}
+        }
+        if tx.is_some_and(|tx| tx.try_send(true).is_ok()) {
+            self.started(WakeTv, now);
+            true
+        } else {
+            false
+        }
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -243,6 +267,23 @@ impl Controller {
         Ok(true)
     }
 
+    pub(super) async fn play_intentionally(&mut self, command: &Value) -> Result<()> {
+        self.play(command).await?;
+        if self.current().is_some_and(|item| !media::unavailable(item)) {
+            self.wake_tv_for_play();
+        }
+        Ok(())
+    }
+
+    pub(super) fn wake_tv_for_play(&mut self) {
+        if self.lib.settings["wake_on_play"] == true {
+            // Keep CEC off the transport's critical path, including when a
+            // TV never answers or an adapter disconnects.
+            self.tv_power
+                .wake_for_play(self.options.tv_power_tx.as_ref(), Instant::now());
+        }
+    }
+
     pub(super) async fn tv_power_command(&mut self, action: &str) -> Result<()> {
         let action = match action {
             "standby" => Standby,
@@ -302,6 +343,7 @@ impl Controller {
             }
             "tv_unavailable" => {
                 self.tv_power.available = false;
+                self.tv_power.play_wake_pending = false;
                 self.tv_power.output = TvOutput::On;
                 let failure = self.fail_tv_power().await;
                 let paused = self.abandon_tv_resume().await;
@@ -337,12 +379,28 @@ impl Controller {
                 .is_some_and(mpsc::Sender::is_closed)
         {
             self.tv_power_event("tv_unavailable").await?;
-        } else if self.tv_power.expired(now) {
-            self.fail_tv_power().await?;
-        } else {
-            return Ok(false);
+            return Ok(true);
         }
-        Ok(true)
+        let expired = self.tv_power.expired(now);
+        if expired {
+            self.fail_tv_power().await?;
+        }
+        if self.tv_power.play_wake_pending && self.tv_power.target().is_none() {
+            // Do not fire a deferred wake after playback stops or is opted out.
+            if self.lib.settings["wake_on_play"] != true
+                || !((self.phase.wants_media() && !self.paused)
+                    || self.wake.is_some()
+                    || self.slides.blocks_idle_standby())
+            {
+                self.tv_power.play_wake_pending = false;
+            } else if self
+                .tv_power
+                .wake_for_play(self.options.tv_power_tx.as_ref(), now)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(expired)
     }
 
     async fn fail_tv_power(&mut self) -> Result<()> {
@@ -511,6 +569,36 @@ mod tests {
         assert_eq!(waiting.after(Wake::Power, false), Some(Wake::Display));
     }
 
+    #[test]
+    fn play_wake_is_nonblocking_and_coalesces_with_power_requests() {
+        let now = Instant::now();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut power = TvPower::default();
+        assert!(!power.wake_for_play(Some(&tx), now), "adapter not ready");
+        assert!(rx.try_recv().is_err());
+
+        power.available = true;
+        tx.try_send(false).unwrap();
+        assert!(!power.wake_for_play(Some(&tx), now), "worker queue full");
+        assert_eq!(power.status(), "on");
+        assert!(!rx.try_recv().unwrap(), "do not replace queued standby");
+
+        power.started(Standby, now);
+        assert!(!power.wake_for_play(Some(&tx), now));
+        assert!(rx.try_recv().is_err());
+        assert!(power.play_wake_pending);
+        assert!(power.report(TvOutput::Standby));
+        assert!(power.wake_for_play(Some(&tx), now));
+        assert!(rx.try_recv().unwrap());
+        assert!(!power.wake_for_play(Some(&tx), now), "already waking");
+        assert!(rx.try_recv().is_err());
+
+        assert!(power.report(TvOutput::On));
+        drop(rx);
+        assert!(!power.wake_for_play(Some(&tx), now), "worker disconnected");
+        assert_eq!(power.status(), "on");
+    }
+
     #[tokio::test]
     #[ignore = "requires a private display, mpv and LINEUP_NULL_AUDIO=1"]
     async fn tv_power_preserves_position_but_never_overrides_a_user_pause_or_stop() {
@@ -560,6 +648,27 @@ mod tests {
                 .await
                 .unwrap();
             let current = snapshots.borrow()["current"].clone();
+            assert!(
+                tv_power_rx.try_recv().is_err(),
+                "startup playback is passive"
+            );
+            let command = async |value: Value| {
+                let (reply, result) = oneshot::channel();
+                commands.send((value.into(), reply)).await.unwrap();
+                result.await.unwrap().unwrap()
+            };
+            command(json!({"op":"pause"})).await;
+            command(json!({"op":"play"})).await;
+            assert!(tv_power_rx.try_recv().unwrap());
+            snapshots
+                .wait_for(|s| s["tv"]["power"] == "waking" && s["player"]["status"] == "playing")
+                .await
+                .unwrap();
+            send("tv_on").await;
+            snapshots
+                .wait_for(|s| s["tv"]["power"] == "on" && s["player"]["status"] == "playing")
+                .await
+                .unwrap();
             power("standby").await.unwrap();
             power("standby").await.unwrap();
             assert!(power("wake").await.is_err());
@@ -626,6 +735,17 @@ mod tests {
                 .unwrap();
             assert!(resumed >= position && resumed - position < 1.);
             assert!(!resume_requested.load(Ordering::Acquire));
+            assert!(
+                tv_power_rx.try_recv().is_err(),
+                "passive resume does not send another wake"
+            );
+            command(json!({"op":"settings","patch":{"wake_on_play":false}})).await;
+            command(json!({"op":"pause"})).await;
+            command(json!({"op":"play"})).await;
+            assert!(
+                tv_power_rx.try_recv().is_err(),
+                "opt-out leaves the TV alone"
+            );
             // A subsequent ordinary key is a barrier for the power events on
             // this same channel; no sleeps or assumptions about timer cadence.
             for (events, barrier, status) in [

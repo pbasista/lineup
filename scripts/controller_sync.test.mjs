@@ -68,7 +68,7 @@ test('coalesced patches update the queue, while a gap replaces the stream before
 test('playlist patches reuse unchanged clips, share the active queue and reflect deletion and order', (t) => {
   const sync = controller(t);
   const [stream] = sync.streams;
-  stream.send('message', { playlists: [
+  stream.send('message', { active_playlist: 'a', queue: [{ key: '1' }], playlists: [
     { key: 'a', name: 'One', items: [{ key: '1' }] },
     { key: 'b', name: 'Two', items: [{ key: '2' }] },
     { key: 'c', name: 'Three', items: [] },
@@ -85,9 +85,45 @@ test('playlist patches reuse unchanged clips, share the active queue and reflect
   assert.equal(snapshot.playlists[1].items, old.items);
   assert.equal(snapshot.playlists[2].items, snapshot.queue);
   assert.equal(old.name, 'One');
-  stream.send('patch', { playlist_delta: [{ key: 'a', name: 'Renamed', items: [] }] }, '5:6');
-  assert.deepEqual(sync.state.snapshot.playlists, [{ key: 'a', name: 'Renamed', items: [] }]);
-  assert.equal(snapshot.playlists[1].items[0].key, '1');
+  stream.send('patch', { active_playlist: 'a', queue: [{ key: '1' }], playlist_delta: [{ key: 'a', name: 'Renamed' }] }, '5:6');
+  assert.deepEqual(sync.state.snapshot.playlists, [{ key: 'a', name: 'Renamed', items: [{ key: '1' }] }]);
+});
+
+test('deleting the last playlist and undoing and redoing its replacement keep the active clips in sync', (t) => {
+  const sync = controller(t);
+  const [stream] = sync.streams;
+  const items = [{ key: 'clip' }];
+  stream.send('message', {
+    active_playlist: 'original', current: 'clip', queue: items,
+    playlists: [{ key: 'original', name: 'My mix', items }],
+  }, '1');
+  const replacement = { key: 'replacement', name: 'Queue', items: null };
+  stream.send('patch', {
+    active_playlist: replacement.key, current: null, queue: [], playlist_delta: [replacement],
+  }, '1:2');
+  assert.equal(sync.state.snapshot.active_playlist, replacement.key);
+  assert.deepEqual(sync.state.snapshot.playlists, [{ ...replacement, items: [] }]);
+  assert.equal(sync.state.snapshot.playlists[0].items, sync.state.snapshot.queue);
+  assert.equal(sync.state.snapshot.current, null);
+
+  stream.send('patch', {
+    active_playlist: 'original', current: 'clip', queue: items,
+    playlist_delta: [{ key: 'original', name: 'My mix', items: null }],
+  }, '2:3');
+  assert.equal(sync.state.snapshot.active_playlist, 'original');
+  assert.deepEqual(sync.state.snapshot.playlists, [{ key: 'original', name: 'My mix', items }]);
+  assert.equal(sync.state.snapshot.current, 'clip');
+
+  const newItems = [{ key: 'new-clip' }];
+  stream.send('patch', {
+    active_playlist: replacement.key, current: 'new-clip', queue: newItems,
+    playlist_delta: [{ ...replacement, name: 'Radio' }],
+  }, '3:5');
+  assert.equal(sync.state.connection, 'live');
+  assert.equal(sync.state.snapshot.active_playlist, replacement.key);
+  assert.deepEqual(sync.state.snapshot.playlists, [{ ...replacement, name: 'Radio', items: newItems }]);
+  assert.equal(sync.state.snapshot.playlists[0].items, sync.state.snapshot.queue);
+  assert.equal(sync.state.snapshot.current, 'new-clip');
 });
 
 test('missing playlist baselines force a resync without applying the rest of the patch', (t) => {

@@ -15,6 +15,7 @@ pub(super) fn routes() -> Router<WebState> {
     Router::new()
         .route("/api/photos/config", get(config).post(configure))
         .route("/api/photos/offline", post(offline))
+        .route("/api/photos/order", post(order))
         .route("/api/photos/albums", get(albums))
         .route("/api/photos/assets", get(assets))
         .route("/api/photos/image/{album}/{id}", get(image))
@@ -95,6 +96,23 @@ async fn offline(State(web): State<WebState>, req: Request) -> HttpResult<Json<V
     let request: Offline = body(&web, req).await?;
     web.photos
         .set_offline(request.album, request.enabled)
+        .await
+        .map(Json)
+        .map_err(photo_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Order {
+    album: Option<String>,
+    order: String,
+}
+
+async fn order(State(web): State<WebState>, req: Request) -> HttpResult<Json<Value>> {
+    let _request = web.photos.request().ok_or_else(ApiError::busy)?;
+    let request: Order = body(&web, req).await?;
+    web.photos
+        .set_order(request.album, &request.order)
         .await
         .map(Json)
         .map_err(photo_error)
@@ -196,6 +214,9 @@ async fn update_show(State(web): State<WebState>, req: Request) -> HttpResult<Js
 enum Play {
     Show {
         show: Box<Show>,
+        start_id: Option<String>,
+        #[serde(default)]
+        restart: bool,
     },
     Video {
         album: String,
@@ -218,7 +239,15 @@ async fn play(
         peer.ip(),
     );
     let mut command = match body(&web, req).await? {
-        Play::Show { show } => web.photos.prepare_show(*show).await.map_err(photo_error)?,
+        Play::Show {
+            show,
+            start_id,
+            restart,
+        } => web
+            .photos
+            .prepare_show(*show, start_id, restart)
+            .await
+            .map_err(photo_error)?,
         Play::Video {
             album,
             id,

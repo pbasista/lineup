@@ -101,10 +101,7 @@ pub(crate) struct PlaylistMetadata {
 fn decode_playlist_oembed(body: &[u8]) -> Option<PlaylistMetadata> {
     let data: Value = serde_json::from_slice(body).ok()?;
     let title = data["title"].as_str().and_then(clean_playlist_title);
-    let author = data["author_name"]
-        .as_str()
-        .map(|name| clean_text(name, 192))
-        .filter(|name| !name.is_empty());
+    let author = data["author_name"].as_str().and_then(clean_playlist_title);
     Some(PlaylistMetadata {
         title,
         author,
@@ -143,9 +140,49 @@ fn decode_count_label(stats: &Value) -> Option<u32> {
     (unit == if count == 1 { "video" } else { "videos" }).then_some(count)
 }
 
-fn decode_playlist_count(body: &[u8]) -> Option<u32> {
+fn playlist_label(value: &Value) -> Option<String> {
+    if let Some(text) = value
+        .as_str()
+        .or_else(|| value["simpleText"].as_str())
+        .or_else(|| value["content"].as_str())
+    {
+        return clean_playlist_title(text);
+    }
+    let runs = value["runs"].as_array()?;
+    if let [run] = runs.as_slice() {
+        return clean_playlist_title(run["text"].as_str()?);
+    }
+    let text: String = runs.iter().filter_map(|run| run["text"].as_str()).collect();
+    clean_playlist_title(&text)
+}
+
+fn page_header_owner(header: &Value) -> Option<String> {
+    let rows = header.pointer("/metadata/contentMetadataViewModel/metadataRows")?;
+    rows.as_array()?
+        .iter()
+        .filter_map(|row| row["metadataParts"].as_array())
+        .flatten()
+        .map(|part| &part["text"])
+        .filter(|text| {
+            text["commandRuns"].as_array().is_some_and(|runs| {
+                runs.iter().any(|run| {
+                    run.pointer("/onTap/innertubeCommand/browseEndpoint/browseId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with("UC"))
+                })
+            })
+        })
+        .find_map(playlist_label)
+}
+
+fn decode_playlist_page(body: &[u8]) -> Option<PlaylistMetadata> {
     #[derive(Deserialize)]
     struct InitialData {
+        #[serde(default)]
+        metadata: Value,
+        #[serde(default)]
+        header: Value,
+        #[serde(default)]
         sidebar: Value,
         #[serde(default)]
         alerts: Value,
@@ -158,26 +195,44 @@ fn decode_playlist_count(body: &[u8]) -> Option<u32> {
         .into_iter::<InitialData>()
         .next()?
         .ok()?;
-    // The total can include entries hidden from viewers when YouTube warns
-    // that videos are unavailable. Do not promise that number of clips.
-    if !data.alerts.is_null()
-        && data
-            .alerts
-            .as_array()
-            .is_none_or(|alerts| !alerts.is_empty())
-    {
-        return None;
-    }
-    // Read the playlist's own advertised total, not the number of entries
-    // delivered on the page (which may be only the first batch).
-    decode_count_label(
-        data.sidebar.pointer(
-            "/playlistSidebarRenderer/items/0/playlistSidebarPrimaryInfoRenderer/stats/0",
-        )?,
-    )
+    let header = &data.header["playlistHeaderRenderer"];
+    let page_header = &data.header["pageHeaderRenderer"]["content"]["pageHeaderViewModel"];
+    let sidebar = data.sidebar["playlistSidebarRenderer"]["items"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let primary = sidebar
+        .iter()
+        .find_map(|item| item.get("playlistSidebarPrimaryInfoRenderer"))
+        .unwrap_or(&Value::Null);
+    let title = playlist_label(&data.metadata["playlistMetadataRenderer"]["title"])
+        .or_else(|| playlist_label(&header["title"]))
+        .or_else(|| playlist_label(&page_header["title"]["dynamicTextViewModel"]["text"]))
+        .or_else(|| playlist_label(&primary["title"]));
+    // Only the playlist header/owner is authoritative; never consult video renderers.
+    let author = playlist_label(&header["ownerText"])
+        .or_else(|| {
+            sidebar.iter().find_map(|item| {
+                item.pointer(
+                    "/playlistSidebarSecondaryInfoRenderer/videoOwner/videoOwnerRenderer/title",
+                )
+                .and_then(playlist_label)
+            })
+        })
+        .or_else(|| page_header_owner(page_header));
+    // Warnings about hidden videos can make the advertised total inaccurate.
+    let count = if data.alerts.is_null() || data.alerts.as_array().is_some_and(Vec::is_empty) {
+        decode_count_label(&primary["stats"][0])
+    } else {
+        None
+    };
+    Some(PlaylistMetadata {
+        title,
+        author,
+        count,
+    })
 }
 
-async fn playlist_count(url: &str, id: &str) -> Option<u32> {
+async fn playlist_page(url: &str, id: &str) -> Option<PlaylistMetadata> {
     // Mixes are generated recommendations, not playlists with stable sizes.
     if id.starts_with("RD") {
         return None;
@@ -188,7 +243,7 @@ async fn playlist_count(url: &str, id: &str) -> Option<u32> {
         .ok()?
         .get(url)
         .query(&[("hl", "en"), ("ucbcb", "1")]);
-    decode_playlist_count(&bounded_body(request, MAX_PLAYLIST_PAGE).await?)
+    decode_playlist_page(&bounded_body(request, MAX_PLAYLIST_PAGE).await?)
 }
 
 pub(crate) async fn playlist_preview(id: &str) -> PlaylistMetadata {
@@ -196,12 +251,14 @@ pub(crate) async fn playlist_preview(id: &str) -> PlaylistMetadata {
         return PlaylistMetadata::default();
     }
     let playlist = format!("https://{HOST}/playlist?list={id}");
-    let (embed, count) = tokio::join!(oembed(&playlist), playlist_count(&playlist, id));
-    let mut metadata = embed
-        .as_deref()
-        .and_then(decode_playlist_oembed)
-        .unwrap_or_default();
-    metadata.count = count;
+    let (page, embed) = tokio::join!(playlist_page(&playlist, id), oembed(&playlist));
+    let mut metadata = page.unwrap_or_default();
+    if (metadata.title.is_none() || metadata.author.is_none())
+        && let Some(embed) = embed.as_deref().and_then(decode_playlist_oembed)
+    {
+        metadata.title = metadata.title.or(embed.title);
+        metadata.author = metadata.author.or(embed.author);
+    }
     metadata
 }
 
@@ -265,6 +322,50 @@ mod tests {
     }
 
     #[test]
+    fn playlist_page_prefers_the_playlist_owner_to_any_clip_uploader() {
+        let page = format!(
+            "<script>var ytInitialData = {};</script>",
+            serde_json::json!({
+                "metadata": {"playlistMetadataRenderer":{"title":"Night tracks"}},
+                "contents": [{"videoRenderer":{"longBylineText":{"simpleText":"Clip uploader"}}}],
+                "sidebar": {"playlistSidebarRenderer":{"items":[
+                    {"playlistSidebarPrimaryInfoRenderer":{"title":{"simpleText":"Night tracks"}}},
+                    {"playlistSidebarSecondaryInfoRenderer":{"videoOwner":{"videoOwnerRenderer":{
+                        "title":{"runs":[{"text":"  Playlist owner "}]}
+                    }}}}
+                ]}}
+            })
+        );
+        let metadata = decode_playlist_page(page.as_bytes()).unwrap();
+        assert_eq!(metadata.title.as_deref(), Some("Night tracks"));
+        assert_eq!(metadata.author.as_deref(), Some("Playlist owner"));
+
+        let page = br#"<script>var ytInitialData = {
+            "header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{
+                "title":{"dynamicTextViewModel":{"text":{"content":"Modern playlist"}}},
+                "metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[
+                    {"text":{"content":"15 videos"}},
+                    {"text":{"content":"Channel owner","commandRuns":[{"onTap":{
+                        "innertubeCommand":{"browseEndpoint":{"browseId":"UC1234567890"}}
+                    }}]}}
+                ]}]}}
+            }}}},
+            "contents":[{"videoRenderer":{"longBylineText":{"simpleText":"Clip uploader"}}}]
+        };</script>"#;
+        let metadata = decode_playlist_page(page).unwrap();
+        assert_eq!(metadata.title.as_deref(), Some("Modern playlist"));
+        assert_eq!(metadata.author.as_deref(), Some("Channel owner"));
+
+        let page = br#"<script>var ytInitialData = {
+            "metadata":{"playlistMetadataRenderer":{"title":"Owner not shown"}},
+            "contents":[{"videoRenderer":{"longBylineText":{"simpleText":"Clip uploader"}}}]
+        };</script>"#;
+        let metadata = decode_playlist_page(page).unwrap();
+        assert_eq!(metadata.title.as_deref(), Some("Owner not shown"));
+        assert!(metadata.author.is_none());
+    }
+
+    #[test]
     fn playlist_count_uses_only_exact_playlist_totals_without_availability_warnings() {
         let page = |stats, alerts| {
             let data = serde_json::json!({
@@ -280,14 +381,17 @@ mod tests {
         let count = serde_json::json!({"runs":[{"text":"1,234"},{"text":" videos"}]});
         let stats = serde_json::json!([count, {"simpleText":"735,463 views"}]);
         let html = page(stats.clone(), Value::Null);
-        assert_eq!(decode_playlist_count(html.as_bytes()), Some(1234));
+        assert_eq!(
+            decode_playlist_page(html.as_bytes()).unwrap().count,
+            Some(1234)
+        );
         let html = page(
             stats,
             serde_json::json!([{"alertWithButtonRenderer":{"text":{
                 "simpleText":"5 unavailable videos are hidden"
             }}}]),
         );
-        assert_eq!(decode_playlist_count(html.as_bytes()), None);
+        assert_eq!(decode_playlist_page(html.as_bytes()).unwrap().count, None);
         for (label, expected) in [
             ("0 videos", Some(0)),
             ("1 video", Some(1)),
@@ -298,10 +402,13 @@ mod tests {
             ("735,463 views", None),
         ] {
             let html = page(serde_json::json!([{"simpleText":label}]), Value::Null);
-            assert_eq!(decode_playlist_count(html.as_bytes()), expected);
+            assert_eq!(
+                decode_playlist_page(html.as_bytes()).unwrap().count,
+                expected
+            );
         }
         let html = page(serde_json::json!([]), Value::Null);
-        assert_eq!(decode_playlist_count(html.as_bytes()), None);
+        assert_eq!(decode_playlist_page(html.as_bytes()).unwrap().count, None);
     }
 
     #[tokio::test]

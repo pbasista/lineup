@@ -1,7 +1,6 @@
 import { html, useCallback, useLayoutEffect, useMemo, useState } from './vendor/preact-htm.module.js';
 import { preloadMedia } from './api.js';
 import { locale, message, n, t } from './i18n.js';
-import { importsForList, listTarget, queueName } from './queue.js';
 import { Artwork, Icon, IconButton } from './ui.js';
 
 const empty = [];
@@ -11,16 +10,14 @@ export const clipCount = (count) => n('{count} clip', '{count} clips', count);
 // Browsing belongs to this tab, not to the shared player. Both views must
 // target the same list even when another controller changes playback.
 export function usePlaylistBrowser(snapshot, tab, connected) {
-  const { queue = empty, standalone = empty, playlists = empty, active_playlist: active = '', imports = empty } = snapshot;
+  const { playlists: lists = empty, active_playlist: active, imports = empty } = snapshot;
   const [selection, setSelection] = useState(null);
   const [addition, setAddition] = useState(null);
-  const lists = useMemo(() => [
-    { key: '', name: queueName, items: active ? standalone : queue },
-    ...playlists.map((list) => list.key === active && list.items !== queue ? { ...list, items: queue } : list),
-  ], [active, playlists, queue, standalone]);
   const displayed = selection && lists.find(({ key }) => key === selection.key);
-  const playlist = displayed || lists.find(({ key }) => key === active) || lists[0];
-  const playlistImports = useMemo(() => importsForList(imports, playlist.key, active), [imports, playlist.key, active]);
+  const playlist = displayed || lists.find(({ key }) => key === active);
+  const playlistKey = playlist?.key;
+  const playlistImports = useMemo(() => playlistKey && imports.length
+    ? imports.filter(({ target }) => target === playlistKey) : empty, [imports, playlistKey]);
   const choose = useCallback((key) => setSelection({ key }), []);
   const open = useCallback((key) => {
     choose(key);
@@ -32,11 +29,11 @@ export function usePlaylistBrowser(snapshot, tab, connected) {
     if (selection?.pending && displayed) choose(displayed.key);
     else if (selection && !selection.pending && !displayed) setSelection(null);
   }, [selection, displayed, choose]);
-  useLayoutEffect(() => { setAddition(null); }, [playlist.key, tab]);
-  const hasAnchor = Boolean((playlist.key === active && snapshot.current) || snapshot.playback?.[playlist.key]?.current);
-  return { lists, playlist, playlistImports, selection, choose, open, created, hasAnchor, onAdded,
+  useLayoutEffect(() => { setAddition(null); }, [playlistKey, tab]);
+  const hasAnchor = Boolean(playlistKey && ((playlistKey === active && snapshot.current) || snapshot.playback?.[playlistKey]?.current));
+  return { lists, playlist, playlistImports, choose, open, created, hasAnchor, onAdded,
     opening: displayed ? selection : null, waiting: selection?.pending && !displayed,
-    reveal: addition?.tab === tab && addition.target === listTarget(playlist.key) ? addition : null };
+    reveal: addition?.tab === tab && addition.target === playlistKey ? addition : null };
 }
 
 export function usePlaylistPlay({ player, presentation }, connected, run) {

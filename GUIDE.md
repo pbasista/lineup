@@ -20,9 +20,9 @@ Download `SHA256SUMS` and the matching archive from [Releases](https://github.co
 
 | Linux system | Archive |
 | --- | --- |
-| ARM64 (`arm64`, `aarch64`) | `lineup-0.1.1-linux-aarch64.tar.gz` |
-| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.1.1-linux-x86_64.tar.gz` |
-| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.1.1-linux-armv7.tar.gz` |
+| ARM64 (`arm64`, `aarch64`) | `lineup-0.1.2-linux-aarch64.tar.gz` |
+| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.1.2-linux-x86_64.tar.gz` |
+| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.1.2-linux-armv7.tar.gz` |
 
 For YouTube, LineUp installs and verifies yt-dlp. It uses system Deno 2.3+ or Node.js 22+ if present. On 64-bit ARM and x86 with glibc 2.27+, it can install Deno itself. On 32-bit ARM or musl, install a supported JavaScript runtime system-wide first. The portable yt-dlp fallback on ARM32 also needs system Python 3.11+.
 
@@ -31,7 +31,7 @@ On 32-bit ARM, some distributions provide only an older Node.js. Install a suppo
 Verify and extract the archive, substituting its filename:
 
 ```sh
-archive=lineup-0.1.1-linux-aarch64.tar.gz
+archive=lineup-0.1.2-linux-aarch64.tar.gz
 grep -F "  $archive" SHA256SUMS | sha256sum --check - && tar -xzf "$archive"
 ```
 
@@ -100,14 +100,14 @@ Neither control changes audio or subtitles. Those preferences are under **Settin
 
 ## Playback and playlists
 
-**Queue** is the built-in playlist. Open a playlist by name to browse it without changing playback. Select the play symbol on its thumbnail to start or resume it. A colored bracket marks the current list and clip; a muted bracket shows where another list will resume.
+LineUp starts with one empty playlist, **Queue**. You can rename or delete it like any other playlist. Deleting the last list creates a new empty one. Open a playlist by name to browse it without changing playback. Select the play symbol on its thumbnail to start or resume it. A colored bracket marks the current list and clip; a muted bracket shows where another list will resume.
 
 - **Add a link:** paste it on **Playback** or **Playlists**. Both tabs use the same open list. Play immediately, insert after the current or last clip, or append at the end. With no previous clip, insertion appends.
-- **Import a YouTube playlist:** if the link includes a clip, the first row is just that clip. On the playlist row, create a new list or append all clips to the open one. Neither starts playback.
+- **Import a YouTube playlist:** if the link includes a clip, the first row is just that clip. On the playlist row, create a new list or append all clips to the open one. Neither starts playback. New lists use **Channel - Playlist title** when YouTube provides both names.
 - **Change the order:** drag clips with the search filter cleared. Drag to another list to copy, or hold Alt to move. On a touchscreen use the selection and destination controls. Shuffle changes the visible order once. Each list has its own repeat setting and optional reshuffle after a pass. A repeat limit of 2 means two more passes; 0 means no limit when repeat is enabled.
-- **Select and remove:** click a clip, Ctrl/Command-click to toggle, Shift-click for a range, or Ctrl/Command+A for all visible clips. Delete removes the focused selection. Confirm bulk removal, playlist deletion, clearing a list or resetting play counts with the check mark. Cancel with the cross or Escape. Clearing the active playlist stops playback. Queue can be cleared but not deleted.
+- **Select and remove:** click a clip, Ctrl/Command-click to toggle, Shift-click for a range, or Ctrl/Command+A for all visible clips. Delete removes the focused selection. Confirm bulk removal, playlist deletion, clearing a list or resetting play counts with the check mark. Cancel with the cross or Escape. Clearing or deleting the active playlist stops playback.
 - **Undo:** open the latest message in the top bar. Select a change to undo it and all newer changes highlighted with it. Muted changes can be redone until the next edit. Ctrl/Command+Z undoes one change; Ctrl/Command+Shift+Z or Ctrl+Y redoes it. Changes, seeks and volume are shared. History resets on restart. Clip selections stay in your browser.
-- **Rewind:** the toolbar restarts the current clip. Rewind beside a different clip clears its saved position without starting it.
+- **Stop and resume:** Stop saves the clip’s position. Play continues from there. Use Rewind to return to the beginning. Rewinding a different clip clears its saved position without starting it. Live streams always reopen at the live edge.
 - **Tracks:** select audio or subtitles in **Now playing**. The player remembers these choices for everyone. Edit the order under **Settings → YouTube languages**. Without a match, LineUp uses the default audio and leaves subtitles off. Switching subtitles off preserves the language list.
 - **SponsorBlock:** hover over a colored segment or open the segment list. Muted segments play normally. Disabling all skip categories keeps the markers. Requests use the first five hexadecimal characters of the video ID’s SHA-256 hash.
 - **Clip details:** the upload date links to YouTube. Selecting **?** sends the video ID to [Return YouTube Dislike](https://returnyoutubedislike.com/) for an unofficial estimate.
@@ -128,6 +128,8 @@ JSON and M3U8 exports transfer links rather than media files. **These exports in
 
 Enable HDMI-CEC on the TV and select LineUp’s input. The Linux driver must expose `/dev/cec*`. Reconnect a USB adapter after installing device rules. Use `--no-cec` if another application manages it.
 
+These buttons control clip playback. For slideshow navigation, see [Immich photos and videos](#immich-photos-and-videos).
+
 | Button | Action |
 | --- | --- |
 | Back | Show hidden controls without interrupting playback. Back again returns or closes. |
@@ -139,7 +141,9 @@ Enable HDMI-CEC on the TV and select LineUp’s input. The Linux driver must exp
 
 The progress line shows played sections in red and upcoming sections in black. SponsorBlock colors match the browser. Video controls hide automatically. In audio mode, scenes share the replay cache. On a shared network, select the QR symbol to connect another phone.
 
-If the TV reports standby or disconnects, LineUp pauses. When the TV wakes, LineUp requests its HDMI input before resuming interrupted playback. A manual pause or stop cancels automatic return. Some TVs need a separate wake setting or manual input selection.
+By default, pressing Play for a clip or presentation asks the TV to wake and select LineUp’s HDMI input. To leave the TV alone, turn off **Settings → Playback & display → Wake TV and switch input on Play**. Some TVs need a separate wake setting or manual input selection.
+
+If the TV reports standby or disconnects, LineUp pauses. When the TV wakes, LineUp requests its HDMI input before resuming interrupted playback. A manual pause or stop cancels automatic return.
 
 For automatic standby, open **Settings → Playback & display** and set the standby delay. The timer only counts idle or paused time. Playback, slideshows and control input keep the TV awake; polling for status or pictures does not. Dimming is separate.
 
@@ -175,12 +179,26 @@ LineUp tries ONVIF JPEG snapshots for oversized local RTSP feeds, then FFmpeg ke
 ## Immich photos and videos
 
 1. Share only the intended albums with a dedicated Immich viewer account. Create an API key with `album.read`, `asset.read` and `asset.view`. Anyone who can reach LineUp can change which of that account’s albums are shown.
-2. In **Settings → Immich photos & videos**, enter the server address (for example `https://photos.example.org`) and key. Use **Test connection**, select albums and connect. Use the server itself, not a redirect or share link. LineUp supports Immich 2 and 3 album APIs.
-3. In **Photos**, choose an album or individual items. Start a slideshow with current music or a saved YouTube playlist. Set timing, order and layout. Videos can be skipped, displayed as posters, played silently or played with sound instead of music. For older devices, enable compatible H.264/AAC copies on Immich.
+2. In **Settings → Immich photos & videos**, enter the server address (for example `https://photos.example.org`) and key. Test the connection and connect. Use the server itself, not a redirect or share link. LineUp supports Immich 2, 3 and 4 album APIs.
+3. In **Photos → Share albums**, choose which albums are available in LineUp. Open a cover to browse the album. Select **Play or resume album** to continue where you left off, or click a photo to start there.
 
-In the browser, Left and Right browse a photo and Escape closes it without changing the TV. On the remote, Left and Right change photos, Down and Up switch between music and pictures, OK shows controls or toggles playback, and Stop ends the slideshow.
+**To play several albums**, use **+** on each cover. Numbers show the order; select a number to remove that album from the presentation. Choose **Play selection** to start without saving. **Review selection** lets you reorder the albums or mix in individual photos and videos. **Play just this album** leaves the selection intact.
 
-LineUp uses presentation previews, not full-resolution originals. Supported SDR color profiles are converted to sRGB; other previews are treated as sRGB. Offline albums share the cache limit. Finish the download before disconnecting the server. Disconnecting the account in LineUp removes private local data, not originals. Exported presentations refer to albums or specific assets by ID. The receiving player needs access to them.
+Albums play from oldest to newest by default. Change the default in **Settings** or choose a different order for one album in **Photos**. The default layout fills the screen and pans slowly across the picture. Choose **Full photo** to see the entire image without cropping.
+
+While presenting, use **Photos → Now on TV** or **Playback → TV preview** to change how videos play. **Play with sound** pauses background music for each video. **Play muted** keeps the music playing. Choose **Next video** to go straight to a clip. You can also show video stills or skip videos. Changes take effect on the TV without saving. For older devices, enable compatible H.264/AAC copies on Immich.
+
+**Play music** starts the active playlist as background audio. **Stop music** leaves the slideshow running.
+
+For quiet recordings, turn on **Settings → Playback & display → Boost quiet audio in slideshow videos**. This raises quiet sounds, including background noise, without changing your music volume or the original files.
+
+To reuse the selection, check the name, layout, timing, video and music options, then select **Save presentation**. Saving does not interrupt the TV.
+
+In the browser’s detail view, Left and Right browse photos and Escape closes the view without changing the TV.
+
+On the remote, Left and Right show the controls if hidden and move focus between Photos, Music (if available), Language and TV power (if supported), wrapping at either end. Up goes to the previous slide and Down goes to the next, even with the controls open. Manual slide navigation wraps even when automatic repeat is off. OK or Back shows hidden controls without changing playback; once they’re open, OK activates the highlighted control and Back hides the controls. Stop ends the slideshow.
+
+LineUp uses presentation previews, not full-resolution originals. It converts supported SDR profiles to sRGB and tone-maps previews tagged with PQ or HLG in their RGB ICC profile for SDR displays. Offline albums share the cache limit. Finish the download before disconnecting the server. Disconnecting the account in LineUp removes private local data, not originals. Exported presentations refer to albums or specific assets by ID. The receiving player needs access to them.
 
 The key stays on the player after setup. The browser sends it over HTTP, even if the Immich server uses HTTPS. Use a trusted connection.
 
@@ -251,15 +269,17 @@ If the H.264 hardware decoder fails to start, LineUp retries once. On the same s
 
 On a Pi 3, hardware decoding requires the BCM2835 V4L2 codec driver. LineUp does not install kernel modules. With VC4 and this decoder, direct HDMI prefers progressive 60 Hz, then 59.94 Hz. The direct 1080p60 test runs for 24 seconds. If the picture freezes, check **Hardware → CPU & power** for recent low voltage and reduced speed. A past alert does not indicate current throttling. A systemd `CPUQuota` can also delay frames; consider `CPUWeight` on a shared device.
 
-The optional Arch Linux ARM package in `packaging/arch/mpv-lineup-yu12` adds planar output for compatible VC4 displays. Build with `makepkg -si` as a regular user. Set `LINEUP_MPV=/usr/bin/mpv-lineup-yu12` in `/etc/lineup/lineup.conf`, restart and retest. Use version 0.42.0-12 or newer for full-range H.264. Remove the setting to return to system mpv. If blacks look gray, check the TV’s HDMI range setting. Try Auto first. A screenshot cannot show processing performed by the TV.
+The optional Arch Linux ARM package in `packaging/arch/mpv-lineup-yu12` adds planar output for compatible VC4 displays. Build with `makepkg -si` as a regular user. Set `LINEUP_MPV=/usr/bin/mpv-lineup-yu12` in `/etc/lineup/lineup.conf`, restart and retest. Use version 0.42.0-15 or newer for smooth photo panning at the display refresh rate, up to 60 Hz. Standard mpv still supports panning in software. Remove the setting to return to system mpv.
+
+If blacks look gray, check the TV’s HDMI range setting. Try Auto first. A screenshot cannot show processing performed by the TV.
 
 LineUp can preload the next clip, a pasted clip or a highlighted selection before playback. Predictions use up to 2 MiB of video and 1 MiB of audio each in memory. The managed yt-dlp worker exits after ten idle minutes or sooner under memory pressure. A custom `LINEUP_YTDLP` uses separate processes. Sign-in or rate limits pause background lookups for two minutes; this does not remove a restriction. For startup timings, set `LINEUP_PROFILE=1`, restart and use `journalctl -u lineup.service -f -g lineup_profile`. Timings overlap. Remove the setting and restart after diagnosis.
 
 ### Packages and releases
 
-From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.1.1.tar.gz` source archive containing `lineup-0.1.1/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
+From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.1.2.tar.gz` source archive containing `lineup-0.1.2/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
 
-The [Linux workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) builds static archives for all three architectures. Publishing a tag matching the Cargo version, such as `v0.1.1`, publishes archives and `SHA256SUMS` after checks pass. Untagged workflow artifacts have individual `.sha256` files instead.
+The [Linux workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) builds static archives for all three architectures. Publishing a tag matching the Cargo version, such as `v0.1.2`, publishes archives and `SHA256SUMS` after checks pass. Untagged workflow artifacts have individual `.sha256` files instead.
 
 Use media only as authorized. SponsorBlock data has a separate [API and data license](https://github.com/ajayyy/SponsorBlock/wiki/Database-and-API-License). Distribute binaries with corresponding source or a link to it. See [LICENSE](LICENSE).
 

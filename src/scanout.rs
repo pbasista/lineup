@@ -212,8 +212,30 @@ struct Overlay {
     height: u32,
 }
 
-impl Overlay {
-    fn read(fd: &File, plane: &KmsPlane) -> Result<Option<Self>> {
+#[derive(Clone, Copy, Default)]
+struct Viewport {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+enum Layer {
+    Primary(Option<Viewport>),
+    Overlay(Overlay),
+}
+
+// KMS pans the primary at 16.16 precision. A screenshot copies whole YU12
+// samples: use the nearest chroma-aligned origin, not a resampled atlas.
+// Overlays still have to start at (0, 0) in their own framebuffer.
+fn capture_origin(value: u64, primary: bool) -> Result<usize> {
+    ensure!(primary || value == 0, "panned DRM overlay");
+    ensure!(value <= u32::MAX as u64, "invalid DRM source coordinate");
+    Ok((((value + 0x10000) >> 17) * 2) as usize)
+}
+
+impl Layer {
+    fn read(fd: &File, plane: &KmsPlane, primary: u32) -> Result<Option<Self>> {
         let mut ids = [0u32; 64];
         let mut values = [0u64; 64];
         let mut props = Properties {
@@ -228,15 +250,15 @@ impl Overlay {
             props.count as usize <= ids.len(),
             "too many DRM plane properties"
         );
-        let mut rect = Self {
+        let mut rect = Overlay {
             fb: plane.fb,
             x: 0,
             y: 0,
             width: 0,
             height: 0,
         };
-        let mut source = (0, 0);
-        let mut overlay = false;
+        let mut src = Viewport::default();
+        let mut kind = None;
         for (&id, value) in ids[..props.count as usize].iter().zip(values) {
             let mut property = Property {
                 id,
@@ -244,33 +266,47 @@ impl Overlay {
             };
             drm(fd, 0xaa, &mut property).context("identifying DRM plane property")?;
             match property.name.split(|&v| v == 0).next().unwrap() {
-                // A page flip between GETCRTC and GETPLANE can make the
-                // primary look like a second framebuffer. Never blend it.
-                b"type" if value != 0 => return Ok(None),
-                b"type" => overlay = true,
+                // A flip between GETCRTC and GETPLANE can change the primary.
+                b"type" if value > 1 || (value == 1) != (plane.fb == primary) => return Ok(None),
+                b"type" => kind = Some(value),
                 b"CRTC_X" => rect.x = value.try_into()?,
                 b"CRTC_Y" => rect.y = value.try_into()?,
                 b"CRTC_W" => rect.width = value.try_into()?,
                 b"CRTC_H" => rect.height = value.try_into()?,
-                b"SRC_W" => source.0 = value,
-                b"SRC_H" => source.1 = value,
-                b"SRC_X" | b"SRC_Y" if value != 0 => bail!("panned DRM overlay"),
+                b"SRC_W" | b"SRC_H" if value & 0xffff != 0 => {
+                    bail!("fractional DRM source dimensions")
+                }
+                b"SRC_X" => src.x = capture_origin(value, plane.fb == primary)?,
+                b"SRC_Y" => src.y = capture_origin(value, plane.fb == primary)?,
+                b"SRC_W" => src.width = (value >> 16).try_into()?,
+                b"SRC_H" => src.height = (value >> 16).try_into()?,
                 b"FB_ID" if value != u64::from(plane.fb) => return Err(FrameChanged.into()),
                 _ => {}
             }
         }
+        if plane.fb == primary {
+            // Non-atomic drivers need not expose the source rectangle.
+            let viewport = (kind == Some(1) && src.width > 0 && src.height > 0).then_some(src);
+            return Ok(Some(Self::Primary(viewport)));
+        }
         ensure!(
-            overlay
+            kind == Some(0)
                 && rect.width > 0
                 && rect.height > 0
-                && source == (u64::from(rect.width) << 16, u64::from(rect.height) << 16),
+                && src.width == rect.width as usize
+                && src.height == rect.height as usize,
             "unsupported DRM overlay geometry"
         );
-        Ok(Some(rect))
+        Ok(Some(Self::Overlay(rect)))
     }
 }
 
-fn active_overlays(fd: &File, crtc: u32, primary: u32, owned: &[u32]) -> Result<Vec<Overlay>> {
+fn active_planes(
+    fd: &File,
+    crtc: u32,
+    primary: u32,
+    owned: &[u32],
+) -> Result<(Option<Viewport>, Vec<Overlay>)> {
     let mut ids = [0u32; 64];
     let mut planes = PlaneResources {
         ids: ids.as_mut_ptr() as u64,
@@ -278,6 +314,7 @@ fn active_overlays(fd: &File, crtc: u32, primary: u32, owned: &[u32]) -> Result<
     };
     drm(fd, 0xb5, &mut planes).context("enumerating DRM planes")?;
     ensure!(planes.count as usize <= ids.len(), "too many DRM planes");
+    let mut viewport = None;
     let mut overlays = Vec::new();
     for &id in &ids[..planes.count as usize] {
         let mut plane = KmsPlane {
@@ -288,21 +325,23 @@ fn active_overlays(fd: &File, crtc: u32, primary: u32, owned: &[u32]) -> Result<
         // Never export unrelated planes (e.g. a cursor or a different client).
         if plane.crtc == crtc
             && plane.fb != 0
-            && plane.fb != primary
             && owned.contains(&plane.fb)
-            && let Some(rect) = Overlay::read(fd, &plane)?
+            && let Some(layer) = Layer::read(fd, &plane, primary)?
         {
-            // The VC4 renderer splits the controls into non-overlapping
-            // bands; no z-order sorting is needed.
-            overlays.push(rect);
+            match layer {
+                Layer::Primary(src) => viewport = src,
+                // The VC4 renderer splits controls into non-overlapping bands.
+                Layer::Overlay(rect) => overlays.push(rect),
+            }
         }
     }
-    Ok(overlays)
+    Ok((viewport, overlays))
 }
 
 struct Output {
     crtc: u32,
     primary: u32,
+    viewport: Option<Viewport>,
     size: (u32, u32),
     overlays: Vec<Overlay>,
 }
@@ -315,8 +354,7 @@ impl Output {
     fn check_primary(&self, crtc: &Crtc) -> Result<()> {
         if crtc.mode_valid == 0
             || crtc.fb_id != self.primary
-            || crtc.x != 0
-            || crtc.y != 0
+            || (self.viewport.is_none() && (crtc.x != 0 || crtc.y != 0))
             || output_size(crtc) != self.size
         {
             return Err(FrameChanged.into());
@@ -386,7 +424,7 @@ fn active_output(fd: &File) -> Result<Output> {
         };
         ensure!(selected.is_none(), "more than one active DRM primary plane");
         let primary = crtc.fb_id;
-        let overlays = active_overlays(fd, id, primary, owned)?;
+        let (viewport, overlays) = active_planes(fd, id, primary, owned)?;
         // Plane/property queries can span a 60 Hz flip on a busy board.
         // Sample the primary last to maximize the window for DMA readback.
         drm(fd, 0xa1, &mut crtc).context("refreshing DRM primary plane")?;
@@ -396,10 +434,12 @@ fn active_output(fd: &File) -> Result<Output> {
         {
             return Err(FrameChanged.into());
         }
-        ensure!(
-            crtc.x == 0 && crtc.y == 0,
-            "DRM primary plane uses a panned framebuffer"
-        );
+        // A source rectangle belongs to the FB_ID in the same property
+        // snapshot. An immutable atlas may move again without changing ID.
+        let viewport = viewport.filter(|_| crtc.fb_id == primary);
+        if viewport.is_none() && (crtc.x != 0 || crtc.y != 0) {
+            return Err(FrameChanged.into());
+        }
         ensure!(
             owned.contains(&crtc.fb_id),
             "active framebuffer does not belong to mpv"
@@ -407,6 +447,7 @@ fn active_output(fd: &File) -> Result<Output> {
         selected = Some(Output {
             crtc: id,
             primary: crtc.fb_id,
+            viewport,
             size: output_size(&crtc),
             overlays,
         });
@@ -549,6 +590,39 @@ enum ReadRows {
 }
 
 impl Layout {
+    // Limit DMA copies to the visible window. Validate against the original
+    // extent before changing the starting addresses used by copy_snapshot.
+    fn crop(&mut self, src: Viewport) -> Result<()> {
+        let Viewport {
+            x,
+            y,
+            width,
+            height,
+        } = src;
+        if x == 0 && y == 0 && width == self.width && height == self.height {
+            return Ok(());
+        }
+        let Pixels::Yuv420(planes) = &mut self.pixels else {
+            bail!("cropped primary requires YU12");
+        };
+        ensure!(
+            width != 0
+                && height != 0
+                && x % 2 == 0
+                && y % 2 == 0
+                && x.checked_add(width).is_some_and(|end| end <= self.width)
+                && y.checked_add(height).is_some_and(|end| end <= self.height),
+            "invalid YU12 viewport"
+        );
+        for (i, plane) in planes.iter_mut().enumerate() {
+            let subsample = usize::from(i != 0);
+            plane.offset += (y >> subsample) * plane.pitch + (x >> subsample);
+        }
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
     fn from_fb(fb: &Fb) -> Result<Self> {
         let (width, height) = (fb.width as usize, fb.height as usize);
         ensure!(
@@ -864,12 +938,16 @@ fn read_dma(
 fn readback(
     fd: &File,
     fb: u32,
-    crop: Option<Overlay>,
+    layer: Layer,
     raw: &mut Vec<u8>,
     preview_rows: Option<usize>,
     check: impl Fn() -> Result<()>,
 ) -> Result<Layout> {
-    let frame = framebuffer(fd, fb, crop);
+    let (overlay, viewport) = match layer {
+        Layer::Overlay(rect) => (Some(rect), None),
+        Layer::Primary(src) => (None, src),
+    };
+    let frame = framebuffer(fd, fb, overlay);
     // As with the retained path, GETFB2 can resolve a global ID. The
     // framebuffer must still belong to this child's DRM file before export.
     let mut fbs = [0u32; 1024];
@@ -878,7 +956,10 @@ fn readback(
     if !fbs[..count].contains(&fb) {
         return Err(FrameChanged.into());
     }
-    let (layout, handles) = frame?;
+    let (mut layout, handles) = frame?;
+    if let Some(src) = viewport {
+        layout.crop(src)?;
+    }
     check_master(fd)?;
     let rows = preview_rows.map_or(ReadRows::All, ReadRows::LinearPreview);
     read_dma(layout, handles.export()?, raw, None, rows, check)
@@ -1027,7 +1108,7 @@ fn unretained(fd: &File, pidfd: &File, snapshot: &mut Vec<u8>, preview: bool) ->
     let mut osd = Vec::with_capacity(active.overlays.len());
     for &rect in &active.overlays {
         let mut raw = Vec::new();
-        let layout = readback(fd, rect.fb, Some(rect), &mut raw, None, || Ok(()))?;
+        let layout = readback(fd, rect.fb, Layer::Overlay(rect), &mut raw, None, || Ok(()))?;
         osd.push(OverlaySnapshot {
             rect,
             pixels: layout.pixels,
@@ -1043,14 +1124,21 @@ fn unretained(fd: &File, pidfd: &File, snapshot: &mut Vec<u8>, preview: bool) ->
         active = after;
     }
     let rows = preview.then(|| render::preview_size(active.size).1);
-    let layout = readback(fd, active.primary, None, snapshot, rows, || {
-        // Check immediately around the actual copy, after mapping and fence
-        // waits. A different primary at either boundary invalidates the copy.
-        let mut crtc = Crtc::default();
-        crtc.id = active.crtc;
-        drm(fd, 0xa1, &mut crtc).context("checking captured DRM frame")?;
-        active.check_primary(&crtc)
-    })?;
+    let layout = readback(
+        fd,
+        active.primary,
+        Layer::Primary(active.viewport),
+        snapshot,
+        rows,
+        || {
+            // Check immediately around the actual copy, after mapping and fence
+            // waits. A different primary at either boundary invalidates the copy.
+            let mut crtc = Crtc::default();
+            crtc.id = active.crtc;
+            drm(fd, 0xa1, &mut crtc).context("checking captured DRM frame")?;
+            active.check_primary(&crtc)
+        },
+    )?;
     if !active.same_scene(&active_output(fd)?) {
         return Err(FrameChanged.into());
     }
@@ -1115,6 +1203,7 @@ mod tests {
         let active = Output {
             crtc: 1,
             primary: 41,
+            viewport: None,
             size: (1920, 1080),
             overlays: Vec::new(),
         };
@@ -1306,6 +1395,35 @@ mod tests {
             offsets: [4, 24, 17, 0], // V precedes U in memory.
             ..Fb::default()
         }
+    }
+
+    #[test]
+    fn pan_preview_reads_only_the_visible_luma_and_chroma() {
+        assert!(capture_origin(1, false).is_err());
+        assert!(capture_origin(u64::MAX, true).is_err());
+        assert_eq!(capture_origin(0xffff, true).unwrap(), 0);
+        let mut layout = Layout::from_fb(&padded_yu12()).unwrap();
+        let src = Viewport {
+            x: capture_origin(0x14000, true).unwrap(),
+            y: capture_origin(0x1ffff, true).unwrap(),
+            width: 1,
+            height: 1,
+        };
+        for bad in [
+            Viewport { x: 1, ..src },
+            Viewport { height: 2, ..src },
+            Viewport {
+                width: usize::MAX,
+                ..src
+            },
+        ] {
+            assert!(layout.crop(bad).is_err());
+        }
+        layout.crop(src).unwrap();
+        let dma: [u8; 30] = std::array::from_fn(|i| i as u8);
+        let mut raw = Vec::new();
+        unsafe { layout.snapshot(dma.as_ptr(), &mut raw, ReadRows::All) };
+        assert_eq!(raw, [16, 29, 20]);
     }
 
     #[test]

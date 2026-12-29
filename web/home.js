@@ -1,7 +1,7 @@
 import { html, useCallback, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
 import { PasteBox } from './paste.js';
 import { NowPlaying, PlaybackScreen } from './playback.js';
-import { ClearPlaylist, copyTracks, listTarget, OrderedItems, PlaylistName, scrollListRow } from './queue.js';
+import { ClearPlaylist, copyTracks, OrderedItems, PlaylistName, scrollListRow } from './queue.js';
 import { draggedTracks } from './clip-gestures.js';
 import { ConfirmAction } from './confirm.js';
 import { PlaylistImports, PlaylistRowControls, usePlaylistPlay } from './lists.js';
@@ -24,8 +24,14 @@ function PlaylistPicker({ lists, selected, activePlaylist, current, playing, pla
     if (active) scrollListRow(listScroll.current, listScroll.current.querySelector('[data-browsed="true"]'));
   }, [selected, active]);
   useLayoutEffect(() => {
-    if (!active || (deleting && !deleting.trigger.isConnected)) setDeleting(null);
-  }, [active, deleting, lists]);
+    if (!active) setDeleting(null);
+    else if (deleting && !busy && !deleting.trigger.isConnected) {
+      if (document.activeElement === document.body) {
+        (listScroll.current.querySelector('[data-browsed="true"] .home-list-browse') ?? addButton.current).focus();
+      }
+      setDeleting(null);
+    }
+  }, [active, busy, deleting, lists]);
 
   function cancelDelete() {
     deleting.trigger.focus({ preventScroll: true });
@@ -39,11 +45,14 @@ function PlaylistPicker({ lists, selected, activePlaylist, current, playing, pla
     const neighbor = row.nextElementSibling ?? row.previousElementSibling;
     setBusy(true);
     const result = await run('playlist_delete', { key }, { success: t('Playlist deleted.') });
-    if (result && (row.contains(document.activeElement) || document.activeElement === document.body)) {
-      neighbor?.querySelector('.home-list-browse')?.focus();
+    if (result) {
+      if (row.contains(document.activeElement) || document.activeElement === document.body) {
+        const browsed = !row.isConnected && listScroll.current?.querySelector('[data-browsed="true"] .home-list-browse');
+        (neighbor?.isConnected ? neighbor.querySelector('.home-list-browse') : browsed || addButton.current)?.focus();
+      }
+      setDeleting(null);
     }
     setBusy(false);
-    setDeleting(null);
   }
 
   function close(result) {
@@ -90,17 +99,19 @@ function PlaylistPicker({ lists, selected, activePlaylist, current, playing, pla
               browse=${{
                 class: 'home-list-browse',
                 'aria-pressed': selected === key,
-                'aria-keyshortcuts': key ? 'Delete' : undefined,
+                'aria-keyshortcuts': 'Delete',
                 onClick: () => { setDeleting(null); open(key); },
                 onKeyDown: (event) => {
                   if (event.key !== 'Delete' || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
                   event.preventDefault();
                   event.stopPropagation();
-                  if (key && connected && !busy && !event.repeat) setDeleting({ key, trigger: event.currentTarget });
+                  if (connected && !busy && !event.repeat) setDeleting({ key, trigger: event.currentTarget });
                 },
               }} />
-            ${confirming && html`<${ConfirmAction} armed busy=${busy} end disabled=${!connected} action=${t('Delete playlist “{name}”', { name })}
-              cancelLabel=${t('Cancel deleting playlist “{name}”', { name })} onToggle=${cancelDelete} onConfirm=${remove} />`}
+            <${ConfirmAction} icon="trash" className="home-list-delete" label=${t('Delete playlist {name}', { name })}
+              armed=${confirming} busy=${busy} end disabled=${!connected} action=${t('Delete playlist “{name}”', { name })}
+              cancelLabel=${t('Cancel deleting playlist “{name}”', { name })}
+              onToggle=${confirming ? cancelDelete : (event) => setDeleting({ key, trigger: event.currentTarget })} onConfirm=${remove} />
           </li>`;
         })}
       </ul>
@@ -115,7 +126,7 @@ function TrackTransfer({ lists, source, run, close }) {
   const form = useRef(null);
   const targets = useMemo(() => lists.filter(({ key }) => key !== source.playlist), [lists, source.playlist]);
   const list = targets.length === 1 ? targets[0] : targets.find(({ key }) => key === destination);
-  const options = useMemo(() => [['', t('Choose destination…')], ...targets.map(({ key, name }) => [listTarget(key), name])], [targets]);
+  const options = useMemo(() => [['', t('Choose destination…')], ...targets.map(({ key, name }) => [key, name])], [targets]);
   useLayoutEffect(() => { form.current?.querySelector('select, button:not(:disabled)')?.focus(); }, []);
 
   async function submit(move) {
@@ -133,15 +144,15 @@ function TrackTransfer({ lists, source, run, close }) {
     ${targets.length <= 4 ? html`<div class="home-transfer-targets" role="group" aria-label=${t('Destination for selected clips')}>
       ${targets.map(({ key, name }) => html`<button type="button" key=${key} aria-pressed=${key === list?.key} title=${name}
         disabled=${busy} onClick=${() => setDestination(key)}><bdi>${name}</bdi></button>`)}
-    </div>` : html`<${Choice} value=${list ? listTarget(list.key) : ''} label=${t('Destination for selected clips')}
-      update=${(key) => setDestination(key === 'standalone' ? '' : key || null)} options=${options} disabled=${busy} />`}
+    </div>` : html`<${Choice} value=${list?.key ?? ''} label=${t('Destination for selected clips')}
+      update=${setDestination} options=${options} disabled=${busy} />`}
     <button type="submit" disabled=${!list || busy} title=${list ? t('Copy selected clips to {name}', { name: list.name }) : t('Copy selected clips')}><${Icon} name="copy" />${t('verb|Copy')}</button>
     <button type="button" disabled=${!list || busy} title=${list ? t('Move selected clips to {name}', { name: list.name }) : t('Move selected clips')} onClick=${() => submit(true)}><${Icon} name="arrow" />${t('verb|Move')}</button>
     <${IconButton} icon="close" label=${t('Cancel clip transfer')} disabled=${busy} onClick=${close} />
   </form>`;
 }
 
-function ListDetail({ list, lists, listImports, opening, reveal, activePlaylist, playback, snapshot, ready, connected, pending, playing, run, play, showPlaylists, active }) {
+function ListDetail({ list, lists, listImports, opening, reveal, activePlaylist, playback, snapshot, connected, pending, playing, run, play, showPlaylists, active }) {
   const { key: playlist, name, items } = list;
   const { current, revision, player, cache_coverage: cacheCoverage, cache_downloads: cacheDownloads } = snapshot;
   const live = activePlaylist === playlist;
@@ -151,15 +162,12 @@ function ListDetail({ list, lists, listImports, opening, reveal, activePlaylist,
   const transferTrigger = useRef(null);
   const nameButton = useRef(null);
   const heading = useRef(null);
-  const canName = Boolean(playlist) || (live && items.length > 0);
   const canClear = Boolean(items.length || listImports.length);
   const running = live && playing;
   const playLabel = running ? t('{name} is playing', { name })
     : playback.current ? t('Resume {name}', { name }) : t('Play {name}', { name });
   const count = countFormat.format(items.length);
-  const renameLabel = playlist ? t('Rename playlist') : t('Save Queue as playlist');
-
-  useLayoutEffect(() => { if (naming && !canName) setNaming(false); }, [naming, canName]);
+  const renameLabel = t('Rename playlist');
   const selectTracks = useCallback((source) => {
     setTrackSelection(source);
     if (source === null) setTransfer(false);
@@ -178,20 +186,20 @@ function ListDetail({ list, lists, listImports, opening, reveal, activePlaylist,
     <header class="panel-heading">
       <div><p class="eyebrow">${t('Play order')}</p><h2 id="home-order-title" ref=${heading} tabIndex="-1"
         aria-label=${live ? n('{name}, active playlist, {count} clip', '{name}, active playlist, {count} clips', items.length, { name }) : undefined}><bdi>${name}</bdi> <span class="count">${count}</span></h2></div>
-      <div class="actions queue-actions" role=${canName || canClear ? 'group' : undefined} aria-label=${canName || canClear ? t('Actions for this list') : undefined}>
+      <div class="actions queue-actions" role="group" aria-label=${t('Actions for this list')}>
         ${items.length > 0 && html`<${IconButton} className="primary" icon="play" label=${playLabel} disabled=${!connected || running || pending} onClick=${() => play(playlist)} />`}
-        ${canName && html`<button type="button" class="icon-button" ref=${nameButton}
+        <button type="button" class="icon-button" ref=${nameButton}
           aria-label=${renameLabel} title=${renameLabel}
-          disabled=${!connected} aria-expanded=${naming} onClick=${() => setNaming(!naming)}><${Icon} name=${playlist ? 'edit' : 'save'} /></button>`}
+          disabled=${!connected} aria-expanded=${naming} onClick=${() => setNaming(!naming)}><${Icon} name="edit" /></button>
         <${ClearPlaylist} ...${{ playlist, name, connected, active, heading, run, canClear }}
           reset=${naming} onArm=${() => setNaming(false)} />
       </div>
     </header>
-    ${naming && canName && html`<${PlaylistName} playlist=${playlist ? list : undefined} saveQueue=${!playlist} run=${run}
+    ${naming && html`<${PlaylistName} playlist=${list} run=${run}
       close=${() => { setNaming(false); nameButton.current?.focus(); }} />`}
     ${transfer && trackSelection && lists.length > 1 && html`<${TrackTransfer} ...${{ lists, run }} source=${trackSelection} close=${closeTransfer} />`}
     <div class="collection-body">
-      <${OrderedItems} ...${{ playlist, activePlaylist, playback, items, ready, revision, cacheCoverage, cacheDownloads, run, showPlaylists, active, opening, reveal }}
+      <${OrderedItems} ...${{ playlist, activePlaylist, playback, items, revision, cacheCoverage, cacheDownloads, run, showPlaylists, active, opening, reveal }}
         current=${live ? current : null} player=${live ? player : undefined} presenting=${snapshot.presentation?.active}
         onSelect=${selectTracks} choosePlaylist=${lists.length > 1 ? choosePlaylist : null}
         leading=${listImports.length ? html`<${PlaylistImports} imports=${listImports} run=${run} emptyList=${!items.length} />` : null} />
@@ -200,19 +208,20 @@ function ListDetail({ list, lists, listImports, opening, reveal, activePlaylist,
 }
 
 export function PlaybackHome({ browser, snapshot, run, notify, screen, showTV, showPhotos, showPlaylists, active, disabledGlobalPaste, showPlayback }) {
-  const { queue = empty, active_playlist: activePlaylist = '', playlists = empty, playback = emptyState,
+  const { queue = empty, active_playlist: activePlaylist, playback = emptyState,
     current, player = emptyState, settings, device, presentation, immich } = snapshot;
   const { lists, playlist: list, playlistImports: listImports, choose, open, created, hasAnchor, onAdded, opening, reveal } = browser;
-  const ready = Boolean(snapshot.queue);
   const connected = screen.connected;
   const { pending, play, playing } = usePlaylistPlay(snapshot, connected, run);
   const item = useMemo(() => queue.find(({ key }) => key === current), [queue, current]);
 
   return html`<div class="playback-home">
-    <${PasteBox} ...${{ playlists, run, notify, active, disabledGlobalPaste, showPlayback }} browseTarget=${listTarget(list.key)}
+    <${PasteBox} ...${{ run, notify, active, disabledGlobalPaste, showPlayback }} destination=${list}
       onPlaylistCreated=${created} ...${{ hasAnchor, onAdded }} />
-    <${PlaylistPicker} ...${{ lists, activePlaylist, current, playing, playback, pending, connected, choose, open, created, play, run, showPlaylists, active }} selected=${list.key} />
-    <${ListDetail} key=${list.key} ...${{ list, lists, listImports, opening, reveal, activePlaylist, snapshot, ready, connected, pending, playing, run, play, showPlaylists, active }} playback=${playback[list.key] ?? emptyState} />
+    <${PlaylistPicker} ...${{ lists, activePlaylist, current, playing, playback, pending, connected, choose, open, created, play, run, showPlaylists, active }} selected=${list?.key} />
+    ${list ? html`<${ListDetail} key=${list.key} ...${{ list, lists, listImports, opening, reveal, activePlaylist, snapshot, connected, pending, playing, run, play, showPlaylists, active }}
+      playback=${playback[list.key] ?? emptyState} />`
+      : html`<p class="home-order view-status muted" role="status">${t('Loading clips…')}</p>`}
     <div class="home-media" role="region" aria-label=${t('Current media and TV preview')} tabIndex="0">
       <${NowPlaying} ...${{ item, player, settings, run, device, connected }} cache=${snapshot.cache} cacheDownloads=${snapshot.cache_downloads}
         segments=${snapshot.segments} tracks=${snapshot.tracks} message=${snapshot.message} />

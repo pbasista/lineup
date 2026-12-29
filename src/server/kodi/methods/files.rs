@@ -4,7 +4,7 @@ use super::{Params, RpcError, RpcResult, View, view};
 use crate::{
     library::{number, text},
     server::{
-        catalog::{self, Playlist, saved_key},
+        catalog::{self, Playlist},
         valid_key,
     },
 };
@@ -57,14 +57,10 @@ impl<'a> Locator<'a> {
         }
         let path = path.strip_prefix('/').ok_or(RpcError::Params)?;
         let (token, leaf) = path.split_once('/').unwrap_or((path, ""));
-        let playlist = if token == "queue" {
-            ""
-        } else {
-            token
-                .strip_prefix("saved-")
-                .filter(|key| saved_key(key))
-                .ok_or(RpcError::Params)?
-        };
+        let playlist = token
+            .strip_prefix("saved-")
+            .filter(|key| valid_key(key))
+            .ok_or(RpcError::Params)?;
         let leaf = match leaf {
             "" => None,
             "resume" => Some(Leaf::Resume),
@@ -79,11 +75,7 @@ impl<'a> Locator<'a> {
 }
 
 fn playlist_path(key: &str, prefix: &str, leaf: &str) -> String {
-    if key.is_empty() {
-        format!("{ROOT}/queue/{prefix}{leaf}")
-    } else {
-        format!("{ROOT}/saved-{key}/{prefix}{leaf}")
-    }
+    format!("{ROOT}/saved-{key}/{prefix}{leaf}")
 }
 
 fn video(media: &str) -> RpcResult<bool> {
@@ -425,8 +417,9 @@ mod tests {
         ]);
         let queue = json!([{"key":"queued","id":"bcdefghijkl","title":"Queued clip"}]);
         let mut state = json!({
-            "queue":queue, "current":"queued", "active_playlist":"", "revision":7,
+            "queue":queue, "current":"queued", "active_playlist":"initial", "revision":7,
             "playlists":[
+                {"key":"initial","name":"Restored","items":queue},
                 {"key":"saved","name":"Travel","items":saved},
                 {"key":"empty","name":"Empty","items":[]}
             ],
@@ -495,10 +488,11 @@ mod tests {
                 .iter()
                 .map(|row| row["label"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["Queue", "Travel", "Empty"]
+            ["Restored", "Travel", "Empty"]
         );
         assert!(folders.iter().all(|row| row["filetype"] == "directory"));
         let queue_path = &folders[0]["file"];
+        assert_eq!(*queue_path, format!("{ROOT}/saved-initial/"));
         let saved_path = &folders[1]["file"];
         let empty_path = &folders[2]["file"];
 
@@ -548,7 +542,7 @@ mod tests {
             json!({"properties":art}),
         )))
         .await;
-        assert_eq!(albums["result"]["albums"][0]["label"], "Queue");
+        assert_eq!(albums["result"]["albums"][0]["label"], "Restored");
         assert_eq!(albums["result"]["albums"][1]["label"], "Travel");
         let album = &albums["result"]["albums"][1]["albumid"];
         let browse_songs = || {
@@ -605,10 +599,10 @@ mod tests {
         // The previously returned handles still identify the same clips.
         state["active_playlist"] = json!("saved");
         state["current"] = json!("second");
-        state["standalone"] = queue;
         state["queue"] = json!([saved[2], saved[0], saved[1]]);
-        state["playlists"][0]["items"] = json!([]);
-        state["playlists"][0]["name"] = json!("Renamed");
+        state["playlists"][1]["items"] = state["queue"].clone();
+        state["playlists"][0]["name"] = json!("Former active");
+        state["playlists"][1]["name"] = json!("Renamed");
         snapshots.send_replace(Arc::new(Snapshot::from_json(state.clone())));
         let views = response(get(json!([
             directory(json!({"directory":saved_path})),
@@ -660,7 +654,7 @@ mod tests {
             (
                 json!({"directory":queue_path,"media":"video"}),
                 json!({}),
-                "",
+                "initial",
                 "queued",
                 false,
             ),
@@ -693,6 +687,7 @@ mod tests {
             assert_eq!(result["result"], "OK");
         }
         state["queue"] = json!([saved[2], saved[1]]);
+        state["playlists"][1]["items"] = state["queue"].clone();
         snapshots.send_replace(Arc::new(Snapshot::from_json(state)));
         let rejected = response(post(json!([
             song_details(),
@@ -706,13 +701,14 @@ mod tests {
             ),
             open(json!({"playlistid":0}), json!({})),
             directory(json!({"directory":"file:///var/lib/lineup"})),
-            directory(json!({"directory":format!("{ROOT}/queue/../saved-saved/")})),
+            directory(json!({"directory":format!("{ROOT}/queue/")})),
+            directory(json!({"directory":format!("{ROOT}/saved-initial/../saved-saved/")})),
             directory(json!({"directory":first})),
             directory(json!({"directory":saved_path,"sort":{"ignorearticle":"true"}})),
             open(json!({"path":source}), json!({})),
             open(json!({"directory":"smb://user:pass@host/share"}), json!({})),
             open(
-                json!({"file":format!("{ROOT}/queue/clip-first")}),
+                json!({"file":format!("{ROOT}/saved-initial/clip-first")}),
                 json!({})
             ),
             open(
@@ -744,12 +740,16 @@ mod tests {
     fn playlist_entry_point_uses_saved_public_position_or_first_available() {
         let mut state = json!({
             "active_playlist":"other",
-            "playlists":[{"key":"saved","items":[
-                {"key":"private","id":"abcdefghijk","local":true},
-                {"key":"removed","id":"bcdefghijkl","status":"unavailable"},
-                {"key":"first","id":"bcdefghijkl"},
-                {"key":"saved","id":"abcdefghijk"}
-            ]}],
+            "queue":[],
+            "playlists":[
+                {"key":"other","name":"Other","items":[]},
+                {"key":"saved","name":"Saved","items":[
+                    {"key":"private","id":"abcdefghijk","local":true},
+                    {"key":"removed","id":"bcdefghijkl","status":"unavailable"},
+                    {"key":"first","id":"bcdefghijkl"},
+                    {"key":"saved","id":"abcdefghijk"}
+                ]}
+            ],
             "playback":{"saved":{"current":"saved"}}
         });
         let item = json!({"file":playlist_path("saved", "", "resume")});

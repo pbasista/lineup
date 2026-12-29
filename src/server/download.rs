@@ -1,6 +1,6 @@
 //! Browser downloads only accept library keys. The cache supplies leases on
 //! complete representations; neither a URL nor a filesystem path is an input.
-use super::{ApiError, HttpResult, WebState, check_key, check_keys, playable};
+use super::{ApiError, HttpResult, WebState, catalog::playlists, check_key, check_keys, playable};
 use crate::{
     cache::{Cache, Download, DownloadMode},
     library::text,
@@ -35,6 +35,7 @@ pub(super) struct Target {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SelectedTarget {
+    #[serde(default)]
     playlist: String,
     keys: String,
     #[serde(default)]
@@ -57,10 +58,6 @@ struct Selection {
     clips: Vec<Clip>,
 }
 
-fn items(value: &Value) -> impl Iterator<Item = &Value> {
-    value.as_array().into_iter().flatten()
-}
-
 fn select(snapshot: &Snapshot, scope: Scope) -> HttpResult<Selection> {
     let clip = |position, item: &Value| {
         let id = text(item, "id");
@@ -75,9 +72,8 @@ fn select(snapshot: &Snapshot, scope: Scope) -> HttpResult<Selection> {
     match scope {
         Scope::Clip(key) => {
             check_key(&key)?;
-            let item = items(snapshot.queue())
-                .chain(items(&snapshot["standalone"]))
-                .chain(snapshot.saved_playlists().flat_map(|list| list.items()))
+            let item = playlists(snapshot)
+                .flat_map(|list| list.items)
                 .find(|item| item["key"] == key)
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Clip not found"))?;
             Ok(Selection {
@@ -86,13 +82,19 @@ fn select(snapshot: &Snapshot, scope: Scope) -> HttpResult<Selection> {
             })
         }
         Scope::Playlist(key, mut keys) => {
-            check_key(&key)?;
-            let list = snapshot
-                .saved_playlists()
+            if !key.is_empty() {
+                check_key(&key)?;
+            }
+            let key = if key.is_empty() {
+                snapshot.active_playlist()
+            } else {
+                &key
+            };
+            let list = playlists(snapshot)
                 .find(|list| list.key == key)
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Playlist not found"))?;
             let clips = list
-                .items()
+                .items
                 .iter()
                 .enumerate()
                 .filter_map(|(i, item)| {
@@ -110,7 +112,7 @@ fn select(snapshot: &Snapshot, scope: Scope) -> HttpResult<Selection> {
                 return Err(ApiError::bad("Selected clip is not in this playlist"));
             }
             Ok(Selection {
-                playlist: Some(safe_name(&list.name, "LineUp")),
+                playlist: Some(safe_name(list.name, "LineUp")),
                 clips,
             })
         }
@@ -323,8 +325,13 @@ mod tests {
 
     fn library() -> Snapshot {
         Snapshot::from_json(json!({
-            "queue":[{"key":"sample","local":true,"id":"abcdefghijk"}],
+            "active_playlist":"current",
+            "queue":[
+                {"key":"sample","local":true,"id":"abcdefghijk"},
+                {"key":"current-clip","id":"abcdefghijk","title":"Currently queued"}
+            ],
             "playlists":[
+                {"key":"current","name":"Queue","items":[]},
                 {"key":"mix","name":"Mix","items":[
                     {"key":"first","id":"abcdefghijk","title":"A"},
                     {"key":"missing","id":"abcdefghijl","title":"B"},
@@ -347,6 +354,10 @@ mod tests {
         assert!(single("missing").is_err());
         assert!(single("abcdefghijk").is_err());
         assert_eq!(single("repeat").ok().unwrap().clips[0].title, "A");
+        assert_eq!(
+            single("current-clip").ok().unwrap().clips[0].title,
+            "Currently queued"
+        );
         let list = select(&data, Scope::Playlist("mix".into(), None))
             .ok()
             .unwrap();
@@ -354,6 +365,24 @@ mod tests {
             list.clips.iter().map(|c| c.position).collect::<Vec<_>>(),
             [1, 3, 4]
         );
+    }
+
+    #[test]
+    fn active_playlist_download_uses_live_items_and_stored_name() {
+        let data = library();
+        for key in ["", "current"] {
+            let list = select(&data, Scope::Playlist(key.into(), None))
+                .ok()
+                .unwrap();
+            assert_eq!(list.playlist.as_deref(), Some("Queue"));
+            assert_eq!(
+                list.clips
+                    .iter()
+                    .map(|clip| clip.title.as_str())
+                    .collect::<Vec<_>>(),
+                ["Currently queued"]
+            );
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::local::{Probe, Sample};
 use crate::{
     cache::{Cache, Kind, Replay, WarmStart},
     immich::Photos,
@@ -79,7 +80,7 @@ pub(super) struct Input {
     pub lock: Arc<Mutex<()>>,
     pub tool: Option<PathBuf>,
     pub item: Value,
-    pub local: Option<PathBuf>,
+    pub local: Option<Arc<Sample>>,
     pub settings: Value,
     pub device: Value,
 }
@@ -1067,28 +1068,49 @@ impl Input {
         warm: &mut Option<WarmStart>,
     ) -> Outcome {
         if self.item["local"] == true {
-            return match self.local.as_ref().and_then(|path| path.to_str()) {
-                Some(path) => {
-                    if let Some(trace) = startup {
-                        trace.resolved(Source::Local);
-                    }
-                    let audio = self.settings["mode"] == "audio";
-                    let mut media = json!({"video":null, "audio":null});
-                    media[if audio { "audio" } else { "video" }] = json!({"url":path});
-                    if audio && self.scenes() {
-                        media["preview_url"] = json!(path);
-                    }
-                    Outcome::Ready(Loaded {
-                        media,
-                        startup: None,
-                        pin: None,
-                        relay: None,
-                        cache_status: "",
-                        bypass: false,
-                    })
-                }
-                None => Outcome::Failed(anyhow::anyhow!("The local sample is no longer available")),
+            let Some(sample) = &self.local else {
+                return Outcome::Failed(anyhow::anyhow!("The local sample is no longer available"));
             };
+            let Some(path) = sample.path().to_str() else {
+                return Outcome::Failed(anyhow::anyhow!("The sample path is not UTF-8"));
+            };
+            let mut media = json!({"video":null, "audio":null});
+            if self.settings["mode"] == "audio" {
+                media["audio"] = json!({"url":path});
+                if self.scenes() {
+                    media["preview_url"] = json!(path);
+                }
+            } else {
+                let probe = tokio::select! { biased;
+                    () = cancel.cancelled() => return Outcome::NeedTools,
+                    probe = sample.probe() => probe,
+                };
+                match probe {
+                    Some(Probe::Video {
+                        codec,
+                        width,
+                        height,
+                        fps,
+                    }) => {
+                        media["video"] = json!({
+                            "url":path, "codec":codec, "width":width, "height":height, "fps":fps
+                        });
+                    }
+                    Some(Probe::Audio) => media["audio"] = json!({"url":path}),
+                    None => media["video"] = json!({"url":path}),
+                }
+            }
+            if let Some(trace) = startup {
+                trace.resolved(Source::Local);
+            }
+            return Outcome::Ready(Loaded {
+                media,
+                startup: None,
+                pin: None,
+                relay: None,
+                cache_status: "",
+                bypass: false,
+            });
         }
         if live(&self.item) {
             if let Some(trace) = startup.as_deref_mut() {

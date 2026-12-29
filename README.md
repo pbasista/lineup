@@ -1,4 +1,4 @@
-# LineUp
+# <img src="web/lineup.svg" width="40" height="40" align="middle" alt=""> LineUp
 
 LineUp plays YouTube videos, music and live streams on a Linux computer connected to a TV or speakers. A browser on your phone or computer controls the player. You can also show photos from Immich and use a TV remote over HDMI-CEC.
 

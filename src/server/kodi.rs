@@ -711,10 +711,13 @@ mod tests {
         let main_url = hosts.base_url();
         let kodi_url = allowed.base_url();
         let (_snapshots, rx) = watch::channel(Arc::new(Snapshot::from_json(json!({
-            "current":"playing", "playback_active":true,
+            "current":"playing", "playback_active":true, "active_playlist":"main",
             "player":{"status":"playing","duration":120},
             "device":{"display":true},
             "queue":[{"key":"playing","id":"abcdefghijk","title":"Now playing"}],
+            "playlists":[{"key":"main","name":"Queue","items":[
+                {"key":"playing","id":"abcdefghijk","title":"Now playing"}
+            ]}],
         }))));
         let (screen, mut captures) = mpsc::channel(1);
         let (commands, mut playback) = mpsc::channel(1);

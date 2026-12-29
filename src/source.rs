@@ -12,7 +12,7 @@ pub(crate) use preferences::{
     audio_preference, audio_priority, preferred_subtitle, valid_audio_preference,
     valid_subtitle_preference,
 };
-pub(crate) use preview::{PreviewMetadata, playlist_preview, preview_metadata};
+pub(crate) use preview::{PlaylistMetadata, PreviewMetadata, playlist_preview, preview_metadata};
 pub(crate) use sponsor::SponsorSegment;
 pub(crate) use subtitles::subtitle;
 
@@ -878,6 +878,8 @@ fn clean_text(value: &str, limit: usize) -> String {
     text
 }
 
+const PLAYLIST_TITLE_LIMIT: usize = 120;
+
 pub(crate) fn clean_playlist_title(value: &str) -> Option<String> {
     let mut title = String::new();
     let mut len = 0;
@@ -894,7 +896,7 @@ pub(crate) fn clean_playlist_title(value: &str) -> Option<String> {
         };
         title.push(c);
         len += 1;
-        if len == 120 {
+        if len == PLAYLIST_TITLE_LIMIT {
             break;
         }
     }
@@ -902,6 +904,38 @@ pub(crate) fn clean_playlist_title(value: &str) -> Option<String> {
         title.pop();
     }
     (!title.is_empty()).then_some(title)
+}
+
+pub(crate) fn playlist_import_name(mut title: String, owner: Option<String>) -> String {
+    let Some(mut owner) = owner else {
+        return title;
+    };
+    const SEPARATOR: &str = " - ";
+    if title == owner
+        || title
+            .strip_prefix(owner.as_str())
+            .is_some_and(|rest| rest.starts_with(SEPARATOR))
+    {
+        return title;
+    }
+
+    fn truncate(text: &mut String, limit: usize) {
+        if let Some((end, _)) = text.char_indices().nth(limit) {
+            text.truncate(text[..end].trim_end().len());
+        }
+    }
+    // Keep the title visible even if the library appends a collision suffix.
+    let budget = PLAYLIST_TITLE_LIMIT - SEPARATOR.len();
+    let title_room = title
+        .chars()
+        .take(budget / 2)
+        .count()
+        .max(" (999)".len() + 1);
+    truncate(&mut owner, budget - title_room);
+    truncate(&mut title, budget - owner.chars().count());
+    owner.push_str(SEPARATOR);
+    owner.push_str(&title);
+    owner
 }
 
 fn reject_restricted_output(info: &Value, diagnostic: &[u8]) -> Result<()> {

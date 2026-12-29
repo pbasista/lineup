@@ -264,8 +264,9 @@ mod tests {
 
     #[test]
     fn colliding_public_album_ids_do_not_resolve() {
-        let mut state = json!({"playlists":[
-            {"key":"1q5q05","items":[{"key":"one","id":"abcdefghijk"}]}
+        let clip = json!({"key":"one","id":"abcdefghijk"});
+        let mut state = json!({"active_playlist":"1q5q05","queue":[clip],"playlists":[
+            {"key":"1q5q05","name":"First","items":[clip]}
         ]});
         let item = json!({"albumid":187964903});
         let item = item.as_object().unwrap();
@@ -276,10 +277,9 @@ mod tests {
                 .key,
             "one"
         );
-        state["playlists"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"key":"13zeleh","items":[{"key":"two","id":"bcdefghijkl"}]}));
+        state["playlists"].as_array_mut().unwrap().push(
+            json!({"key":"13zeleh","name":"Second","items":[{"key":"two","id":"bcdefghijkl"}]}),
+        );
         assert_eq!(
             target(View(&Snapshot::from_json(state)), item).err(),
             Some(RpcError::Params)

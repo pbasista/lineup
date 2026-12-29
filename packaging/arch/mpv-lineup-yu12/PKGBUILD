@@ -1,6 +1,6 @@
 pkgname=mpv-lineup-yu12
 pkgver=0.42.0
-pkgrel=13
+pkgrel=15
 pkgdesc='Standalone mpv for direct HDMI playback with planar YUV420 scanout'
 arch=('aarch64')
 url='https://mpv.io/'
@@ -11,7 +11,7 @@ makedepends=('meson' 'ninja' 'python')
 source=("mpv-$pkgver.tar.gz::https://codeload.github.com/mpv-player/mpv/tar.gz/refs/tags/v$pkgver"
         'yu12.patch')
 sha256sums=('bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd'
-            'a1169327e28f065caa6158ae59386c420a351f695a506f1b99e7e9583a9c547f')
+            '62838b6d82ed01f363b9e83be61a043e48c5526992508c2fa8c6dd181717a2d3')
 
 prepare() {
   cd "mpv-$pkgver"

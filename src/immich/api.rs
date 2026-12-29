@@ -83,8 +83,8 @@ impl Client {
                     )
                     .await?;
                 ensure!(
-                    matches!(version.major, 2 | 3),
-                    "Only Immich v2 and v3 are supported"
+                    matches!(version.major, 2..=4),
+                    "Only Immich v2 through v4 are supported"
                 );
                 Ok(version)
             })
@@ -148,11 +148,11 @@ impl Client {
             return Ok(assets);
         }
 
-        // The v3 album detail no longer contains assets. Immich's search endpoint checks
+        // Since v3 album detail no longer contains assets. Immich's search endpoint checks
         // album.read and constrains the database query to this album, including shared assets.
         tokio::time::timeout(
             Duration::from_secs(90),
-            self.search_album(&album, version.minor >= 2),
+            self.search_album(&album, (version.major, version.minor) >= (3, 2)),
         )
         .await
         .map_err(|_| ApiError::Transport)
@@ -484,6 +484,84 @@ fn uuid_key(id: &mut str) -> Result<[u8; 36]> {
     Ok(id.as_bytes().try_into().expect("UUID length was checked"))
 }
 
+// Immich returns ISO capture dates, occasionally without a time or timezone.
+pub(super) fn capture_time(date: &str) -> Option<(i64, u32)> {
+    let b = date.as_bytes();
+    let number = |start: usize, end: usize| {
+        b.get(start..end)?.iter().try_fold(0i64, |n, &d: &u8| {
+            d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0'))
+        })
+    };
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let months = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || !(1..=12).contains(&month) {
+        return None;
+    }
+    let month = (month - 1) as usize;
+    if !(1..=months[month]).contains(&day) {
+        return None;
+    }
+    let prior = year - 1;
+    let days = 365 * prior + prior.div_euclid(4) - prior.div_euclid(100)
+        + prior.div_euclid(400)
+        + months[..month].iter().sum::<i64>()
+        + day;
+    if b.len() == 10 {
+        return Some((days * 86_400, 0));
+    }
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if !matches!(b.get(10), Some(b'T' | b't' | b' '))
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut end = 19;
+    let mut nanos = 0;
+    if b.get(end) == Some(&b'.') {
+        end += 1;
+        let digits = b[end..].iter().take_while(|d| d.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let precision = digits.min(9);
+        nanos = number(end, end + precision)? as u32 * 10u32.pow(9 - precision as u32);
+        end += digits;
+    }
+    let offset = match &b[end..] {
+        [] | [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let (h, m) = (number(end + 1, end + 3)?, number(end + 4, end + 6)?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            (h * 60 + m) * if *sign == b'+' { 60 } else { -60 }
+        }
+        _ => return None,
+    };
+    Some((
+        days * 86_400 + hour * 3600 + minute * 60 + second - offset,
+        nanos,
+    ))
+}
+
 #[derive(Deserialize)]
 struct Version {
     major: u32,
@@ -596,10 +674,10 @@ fn append_assets(
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .unwrap_or(fallback);
-        let date = item
-            .file_created_at
-            .or(item.local_date_time)
-            .or(item.created_at)
+        let date = [item.file_created_at, item.local_date_time, item.created_at]
+            .into_iter()
+            .flatten()
+            .find(|date| capture_time(date).is_some())
             .unwrap_or_default();
         let duration = item
             .duration
@@ -740,11 +818,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v3_preserves_album_filter_across_offset_and_cursor_search_pages() {
-        for minor in [1, 2] {
+    async fn preserves_album_filter_across_offset_and_cursor_search_pages() {
+        for (major, minor, uses_cursor) in [(3, 1, false), (3, 2, true), (4, 0, true)] {
             let client = local_client(Router::new().fallback(move |request: Request| async move {
                 if request.uri().path() == "/api/server/version" {
-                    return call_version(&request, 3, minor);
+                    return call_version(&request, major, minor);
                 }
                 assert_eq!(request.uri().path(), "/api/search/metadata");
                 assert_eq!(*request.method(), Method::POST);
@@ -753,7 +831,7 @@ mod tests {
                 let query: Value = serde_json::from_slice(&body).unwrap();
                 // Tokens are opaque data, never a URL or an alternate album filter.
                 let cursor = "https://elsewhere.invalid/next";
-                let first = if minor < 2 {
+                let first = if !uses_cursor {
                     assert_eq!(query["albumIds"], json!([ALBUM]));
                     assert!(query.get("cursor").is_none());
                     assert!(query.get("filter").is_none());
@@ -773,8 +851,8 @@ mod tests {
                         "isEdited": true, "updatedAt": "2026-03-01T10:00:00Z"}) } else {
                         json!({"id": SECOND, "type": "IMAGE", "fileCreatedAt": "2026-01-02T03:04:05Z"})
                     }],
-                    "nextPage": (first && minor < 2).then_some("2"),
-                    "nextCursor": (first && minor >= 2).then_some(cursor)
+                    "nextPage": (first && !uses_cursor).then_some("2"),
+                    "nextCursor": (first && uses_cursor).then_some(cursor)
                 }})).into_response()
             })).await;
             let assets = client.assets(ALBUM).await.unwrap();

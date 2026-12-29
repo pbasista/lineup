@@ -239,6 +239,7 @@ impl Controller {
                 layout: "camera".into(),
                 transition: String::new(),
                 caption: String::new(),
+                interval: None,
             }))
             .await?;
             let still = self.player.still_mut();

@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::catalog::{Playlist, items, playlists, public_clip as is_service, saved_playlists};
+use super::catalog::{Playlist, items, playlists, public_clip as is_service};
 use super::{RemoteLink, TvPowerAction, WebState, remote_command, valid_key};
 use crate::{
     library::{number, text},
@@ -210,23 +210,12 @@ impl Xml {
     }
 }
 
-// The saved playlist key "" is the standalone queue, not whichever list is
-// currently playing. Keep it addressable even when a saved playlist is active.
-fn playlist_token(key: &str) -> (&'static str, &str) {
-    (if key.is_empty() { "queue" } else { "saved-" }, key)
-}
-
 fn playlist_key(token: &str) -> Option<&str> {
-    if token == "queue" {
-        Some("")
-    } else {
-        token.strip_prefix("saved-").filter(|key| valid_key(key))
-    }
+    token.strip_prefix("saved-").filter(|key| valid_key(key))
 }
 
 fn service_ref(playlist: &str, key: &str) -> String {
-    let (prefix, playlist) = playlist_token(playlist);
-    format!("{SERVICE_PREFIX}{prefix}{playlist}/{key}")
+    format!("{SERVICE_PREFIX}saved-{playlist}/{key}")
 }
 
 fn builtin_name<'a>(state: &Snapshot, name: &'a str) -> Cow<'a, str> {
@@ -245,16 +234,6 @@ fn builtin_name<'a>(state: &Snapshot, name: &'a str) -> Cow<'a, str> {
     Cow::Owned(alias)
 }
 
-impl<'a> Playlist<'a> {
-    fn name(self, state: &Snapshot) -> Cow<'a, str> {
-        if self.key.is_empty() {
-            builtin_name(state, self.name)
-        } else {
-            Cow::Borrowed(self.name)
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Bouquet<'a> {
     Clips(Playlist<'a>),
@@ -264,10 +243,7 @@ enum Bouquet<'a> {
 impl<'a> Bouquet<'a> {
     fn service(self, state: &Snapshot) -> Service<'a> {
         let (prefix, key, name) = match self {
-            Self::Clips(playlist) => {
-                let (prefix, key) = playlist_token(playlist.key);
-                (prefix, key, playlist.name(state))
-            }
+            Self::Clips(playlist) => ("saved-", playlist.key, Cow::Borrowed(playlist.name)),
             Self::Shortcuts => (SHORTCUTS_TOKEN, "", builtin_name(state, SHORTCUTS_NAME)),
         };
         Service {
@@ -290,7 +266,7 @@ impl<'a> Bouquet<'a> {
                     .into_iter()
                     .flat_map(playlists)
                     .filter(|list| list.items.iter().any(is_service))
-                    .map(move |list| Service::shortcut(list, state)),
+                    .map(Service::shortcut),
             )
     }
 }
@@ -298,19 +274,21 @@ impl<'a> Bouquet<'a> {
 fn bouquets(state: &Snapshot, radio: bool) -> impl Iterator<Item = Bouquet<'_>> {
     (!radio)
         .then(|| {
-            let queue = Playlist::queue(state);
-            let clips = Bouquet::Clips(queue);
-            let shortcuts = Bouquet::Shortcuts;
-            // openwebifpy uses the first bouquet by default. Keep a working
-            // Queue selection, but prefer shortcuts if it has nothing to play.
-            let first = if queue.items.iter().any(is_service) {
+            let mut lists = playlists(state);
+            let first = lists.next();
+            let clips = first.map(Bouquet::Clips);
+            let shortcuts = Some(Bouquet::Shortcuts);
+            // openwebifpy uses the first bouquet by default; prefer shortcuts
+            // if the first real playlist has no public clips.
+            let leading = if first.is_some_and(|list| list.items.iter().any(is_service)) {
                 [clips, shortcuts]
             } else {
                 [shortcuts, clips]
             };
-            first
+            leading
                 .into_iter()
-                .chain(saved_playlists(state).map(Bouquet::Clips))
+                .flatten()
+                .chain(lists.map(Bouquet::Clips))
         })
         .into_iter()
         .flatten()
@@ -341,11 +319,10 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn shortcut(playlist: Playlist<'a>, state: &Snapshot) -> Self {
-        let (prefix, key) = playlist_token(playlist.key);
+    fn shortcut(playlist: Playlist<'a>) -> Self {
         Self {
-            reference: format!("{SERVICE_PREFIX}playlist/{prefix}{key}"),
-            name: playlist.name(state),
+            reference: format!("{SERVICE_PREFIX}playlist/saved-{}", playlist.key),
+            name: Cow::Borrowed(playlist.name),
             clip: None,
         }
     }
@@ -1175,11 +1152,11 @@ mod tests {
     #[test]
     fn references_zap_the_correct_list_when_saved_playlist_is_active() {
         let clip = || json!({"key":"same","title":"Public"});
-        let state = Snapshot::from_json(
-            json!({"active_playlist":"saved-a", "queue":[clip()],"standalone":[clip()],
-            "playlists":[{"key":"saved-a","items":[]},{"key":"other","items":[clip()]}]}),
-        );
-        for list in ["", "saved-a", "other"] {
+        let state = Snapshot::from_json(json!({"active_playlist":"saved-a","queue":[clip()],
+            "playlists":[{"key":"initial","name":"Queue","items":[clip()]},
+                         {"key":"saved-a","name":"Saved A","items":[clip()]},
+                         {"key":"other","name":"Other","items":[clip()]}]}));
+        for list in ["initial", "saved-a", "other"] {
             let playlist = playlists(&state).find(|p| p.key == list).unwrap();
             let bouquet = Bouquet::Clips(playlist).service(&state);
             let b = services_in(&state, &bouquet.reference).unwrap();
@@ -1207,10 +1184,12 @@ mod tests {
             "active_playlist":"active", "current":"now", "playback_active":true,
             "player":{"status":"playing","position":45,"duration":90}, "tv":{"power":"on"},
             "queue":[{"key":"other","title":"Other clip"},{"key":"now","title":"Current clip","duration":90}],
-            "standalone":[{"key":"queued","title":"Queued clip"}],
             "playback":{"active":{"current":"other"},"later":{"current":"remembered"}},
             "playlists":[
-                {"key":"active","name":"A & B","items":[]},
+                {"key":"initial","name":"Queue","items":[{"key":"queued","title":"Queued clip"}]},
+                {"key":"active","name":"A & B","items":[
+                    {"key":"other","title":"Other clip"},{"key":"now","title":"Current clip","duration":90}
+                ]},
                 {"key":"later","name":"Later","items":[
                     {"key":"photo","provider":"immich","title":"Private asset","thumbnail":"/api/photos/image/private"},
                     {"key":"first","title":"First clip","url":"https://private.example/playback"},
@@ -1342,7 +1321,7 @@ mod tests {
         for (path, reference, playlist, key) in [
             ("/api/zap", active, "active", "now"),
             ("/api/zap", later, "later", "remembered"),
-            ("/api/zap", queue, "", "queued"),
+            ("/api/zap", queue, "initial", "queued"),
             ("/web/zap", clip, "later", "first"),
         ] {
             let (response, ()) = tokio::join!(
@@ -1378,7 +1357,8 @@ mod tests {
 
         // A stored shortcut points to the list, not the previously advertised
         // order or cursor. A private stored cursor falls back to a public clip.
-        state["standalone"] = json!([]);
+        state["playlists"][0]["items"] = json!([]);
+        state["playlists"][0]["name"] = json!("Renamed");
         state["playback"]["later"]["current"] = json!("photo");
         snapshots.send_replace(Arc::new(Snapshot::from_json(state.clone())));
         let (response, ()) = tokio::join!(read(get("/api/zap").query(&[("sRef", later)])), async {
@@ -1397,13 +1377,14 @@ mod tests {
         assert_eq!(response["result"], true);
         let tv = read(get("/api/bouquets").query(&[("stype", "tv")])).await;
         assert_eq!(tv["bouquets"][0][0], shortcuts_bref);
-        assert_eq!(tv["bouquets"][1][0], queue_bref);
+        assert_eq!(tv["bouquets"][1], json!([queue_bref, "Renamed"]));
 
-        state["playlists"].as_array_mut().unwrap().remove(1);
+        state["playlists"].as_array_mut().unwrap().remove(2);
         snapshots.send_replace(Arc::new(Snapshot::from_json(state)));
         let forged = service_ref("local-only", "local");
         let bad_reference = format!("{SERVICE_PREFIX}playlist/saved-%2Fetc%2Fpasswd");
-        for reference in [queue, later, clip, forged.as_str(), bad_reference.as_str()] {
+        let old_queue = format!("{SERVICE_PREFIX}queue/now");
+        for reference in [queue, later, clip, &forged, &bad_reference, &old_queue] {
             let ack = read(get("/api/zap").query(&[("sRef", reference)])).await;
             assert_eq!(ack["result"], false);
         }
@@ -1447,13 +1428,14 @@ mod tests {
     #[test]
     fn private_and_local_entries_do_not_have_remote_service_references() {
         let state = Snapshot::from_json(
-            json!({"queue":[{"key":"local","local":true,"title":"private.mov"},
+            json!({"active_playlist":"main","playlists":[{"key":"main","name":"Main","items":[]}],
+            "queue":[{"key":"local","local":true,"title":"private.mov"},
             {"key":"photo","provider":"immich","title":"Photo"}],"playback_active":true,"current":"photo"}),
         );
         assert!(current_service(&state).is_none());
-        assert!(channels("", items(&state["queue"])).next().is_none());
-        assert!(playback_target(&state, &service_ref("", "local"), "now", true).is_err());
-        assert!(playback_target(&state, &service_ref("", "photo"), "now", true).is_err());
+        assert!(channels("main", items(&state["queue"])).next().is_none());
+        assert!(playback_target(&state, &service_ref("main", "local"), "now", true).is_err());
+        assert!(playback_target(&state, &service_ref("main", "photo"), "now", true).is_err());
     }
 
     #[test]

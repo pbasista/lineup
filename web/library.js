@@ -3,7 +3,7 @@ import { cachedMediaFor, downloadUrl, exportUrl } from './api.js';
 import { ConfirmAction } from './confirm.js';
 import { locale, message, n, t } from './i18n.js';
 import { PasteBox } from './paste.js';
-import { ClearPlaylist, copyTracks, listIsActive, listTarget, OrderedItems, PlaylistName, scrollListRow } from './queue.js';
+import { ClearPlaylist, copyTracks, OrderedItems, PlaylistName, scrollListRow } from './queue.js';
 import { draggedTracks } from './clip-gestures.js';
 import { clipCount, PlaylistImports, PlaylistRowControls, usePlaylistPlay } from './lists.js';
 import { Artwork, Icon, IconButton, OptionButtons } from './ui.js';
@@ -158,9 +158,9 @@ function ImportForm({ playlists, close, run, notify }) {
 }
 
 export default function Library({ browser, snapshot, run, notify, active, connected }) {
-  const { playlists = empty, active_playlist: activePlaylist = '', playback, current, player, revision,
+  const { active_playlist: activePlaylist, playback, current, player, revision,
     cache_coverage: cacheCoverage, cache_downloads: cacheDownloads } = snapshot;
-  const { lists, selection, waiting, choose, open, created, hasAnchor, onAdded, playlistImports, opening, reveal } = browser;
+  const { lists, waiting, open, created, hasAnchor, onAdded, playlistImports, opening, reveal } = browser;
   const playlist = waiting ? null : browser.playlist;
   const { pending, play, playing } = usePlaylistPlay(snapshot, connected, run);
   const [tool, setTool] = useState(null);
@@ -184,11 +184,11 @@ export default function Library({ browser, snapshot, run, notify, active, connec
   const detailTool = tool?.key != null && tool.key === playlist?.key ? tool : null;
   const browseVisible = compact && Boolean(browsing || railTool);
   const latest = useRef(null);
-  latest.current = { tool, playlist, lists, selection };
+  latest.current = { tool, playlist };
   const offered = trackSelection?.playlist === playlist?.key ? trackSelection : null;
   const canChoosePlaylist = lists.length > 1;
   const libraryCount = integer.format(lists.length);
-  const selectedIsActive = playlist && listIsActive(playlist.key, activePlaylist);
+  const selectedIsActive = playlist && playlist.key === activePlaylist;
   const chooseDestination = useCallback(() => {
     if (compact) {
       focusNext.current = 'browse';
@@ -216,9 +216,9 @@ export default function Library({ browser, snapshot, run, notify, active, connec
   useLayoutEffect(() => {
     if (pendingDelete && !busy && !pendingDelete.trigger.isConnected) {
       setPendingDelete(null);
-      if (active && document.activeElement === document.body) (search.current ?? filterToggle.current)?.focus();
+      if (active && document.activeElement === document.body) focusNext.current = 'browse';
     }
-  }, [active, busy, pendingDelete, playlists]);
+  }, [active, busy, pendingDelete, lists]);
   useLayoutEffect(() => {
     if (!active) return;
     if (compact && draggedTracks()) setBrowsing(true);
@@ -237,7 +237,7 @@ export default function Library({ browser, snapshot, run, notify, active, connec
     if (active && ((next === 'detail' && waiting) || (next === 'browse' && compact && !browseVisible))) return;
     focusNext.current = null;
     if (!active) return;
-    if (next === 'browse') (list.current?.querySelector('.library-option[tabindex="0"]') ?? search.current ?? filterToggle.current)?.focus();
+    if (next === 'browse') (list.current?.querySelector('.library-option[tabindex="0"]') ?? search.current ?? filterToggle.current ?? root.current.querySelector('.library-browse-toggle'))?.focus();
     else if (next === 'tool') root.current.querySelector('[data-library-focus]')?.focus();
     else if (next === 'import') root.current.querySelector('[data-library-import-text]')?.focus();
     else if (next === 'switch') root.current.querySelector('.library-browse-toggle')?.focus({ preventScroll: true });
@@ -335,20 +335,14 @@ export default function Library({ browser, snapshot, run, notify, active, connec
     const neighbor = row.nextElementSibling ?? row.previousElementSibling;
     setBusy(true);
     const result = await run('playlist_delete', { key }, { success: t('Playlist deleted.') });
+    if (result) {
+      if (row.contains(document.activeElement) || document.activeElement === document.body) {
+        focusNext.current = neighbor?.isConnected ? neighbor.querySelector('.library-option')
+          : row.isConnected ? search.current ?? filterToggle.current ?? 'switch' : 'browse';
+      }
+      setPendingDelete(null);
+    }
     setBusy(false);
-    if (!result) return;
-
-    if (key === playlist?.key && latest.current.selection === selection) {
-      const index = lists.findIndex((entry) => entry.key === key);
-      const remaining = latest.current.lists.filter((entry) => entry.key !== key);
-      const next = remaining[Math.min(index, remaining.length - 1)];
-      choose(next.key);
-      if (latest.current.tool?.key === key) setTool(null);
-    }
-    if (row.contains(document.activeElement) || document.activeElement === document.body) {
-      focusNext.current = neighbor?.querySelector('.library-option') ?? search.current ?? filterToggle.current;
-    }
-    setPendingDelete(null);
   }
   async function transferTracks(source, target, move, control) {
     if (transferring || source.playlist === target.key) return;
@@ -393,7 +387,7 @@ export default function Library({ browser, snapshot, run, notify, active, connec
       event.preventDefault();
       event.stopPropagation();
       const key = row.dataset.playlistKey;
-      if (key && connected && !busy && !event.repeat) setPendingDelete({ key, trigger: option });
+      if (connected && !busy && !event.repeat) setPendingDelete({ key, trigger: option });
       return;
     }
     if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
@@ -408,8 +402,7 @@ export default function Library({ browser, snapshot, run, notify, active, connec
     <section class="card library-rail" aria-labelledby="library-title">
       <header class="library-rail-head">
         <div class=${`library-title${filterOpen && (!compact || browseVisible) ? ' sr-only' : ''}`}><h2 id="library-title">${t('Playlists')}</h2>
-          <span class="count"><span aria-hidden="true">${libraryCount}</span>
-            <span class="sr-only">${t('{count} including Queue', { count: libraryCount })}</span></span>
+          <span class="count">${libraryCount}</span>
         </div>
         ${filterOpen && (!compact || browseVisible) && html`<input ref=${search} autoFocus type="search" aria-label=${t('Filter playlists by name')}
           placeholder=${t('Filter playlists')} value=${query} onInput=${(event) => changeQuery(event.currentTarget.value)}
@@ -432,7 +425,7 @@ export default function Library({ browser, snapshot, run, notify, active, connec
         </div>
       </header>
       ${railTool?.kind === 'new' && html`<div class="library-tool library-name"><${PlaylistName} close=${(result) => closeTool(railTool, result)} run=${run} /></div>`}
-      ${railTool?.kind === 'import' && html`<${ImportForm} ...${{ playlists, run, notify }} close=${(result) => closeTool(railTool, result)} />`}
+      ${railTool?.kind === 'import' && html`<${ImportForm} playlists=${lists} ...${{ run, notify }} close=${(result) => closeTool(railTool, result)} />`}
       ${railTool?.kind === 'export-all' && html`<${ExportLinks} close=${() => closeTool(railTool)} />`}
       <div id="library-browser" class="library-browser" onKeyDown=${(event) => {
         if (event.key !== 'Escape' || event.isComposing || busy) return;
@@ -446,7 +439,7 @@ export default function Library({ browser, snapshot, run, notify, active, connec
           </p>
         </div>`}
         ${filtered.length > 0 ? html`<ul ref=${list} class="library-list" data-transferring-tracks=${Boolean(offered && canChoosePlaylist)}
-          role="list" aria-label=${t('Queue and saved playlists')} onKeyDown=${browseKeys}
+          role="list" aria-label=${t('Playlists')} onKeyDown=${browseKeys}
           onDragOver=${hoverDrop} onDrop=${dropTracks} onDragLeave=${(event) => {
             if (dropRow.current && !dropRow.current.contains(event.relatedTarget)) clearDrop();
           }}>
@@ -455,7 +448,7 @@ export default function Library({ browser, snapshot, run, notify, active, connec
             const canTransfer = offered && offered.playlist !== key;
             const confirming = pendingDelete?.key === key;
             const tabIndex = key === tabbable ? 0 : -1;
-            const isActive = listIsActive(key, activePlaylist);
+            const isActive = key === activePlaylist;
             return html`<li key=${key} class=${`library-row${isActive ? ' list-marker' : ''}`} data-playlist-key=${key} onFocusin=${() => setCursor(key)}>
               <${PlaylistRowControls} list=${entry} active=${isActive} resumeKey=${(isActive ? current : null) ?? playback?.[key]?.current}
                 running=${isActive && playing} disabled=${!connected || pending || confirming}
@@ -463,7 +456,7 @@ export default function Library({ browser, snapshot, run, notify, active, connec
                 browse=${{
                   class: 'library-option',
                   'aria-current': key === playlist?.key ? 'true' : null,
-                  'aria-keyshortcuts': key ? 'Delete' : undefined,
+                  'aria-keyshortcuts': 'Delete',
                   tabIndex,
                   onClick: () => selectPlaylist(key),
                 }} />
@@ -473,13 +466,14 @@ export default function Library({ browser, snapshot, run, notify, active, connec
                 <${IconButton} icon="arrow" className="library-copy" label=${t('Move selected clips to {name}', { name })} tabIndex=${tabIndex}
                   aria-disabled=${transferring || undefined} onClick=${(event) => transferTracks(offered, entry, true, event.currentTarget)} />
               </div>`}
-              ${key && html`<div class="library-row-delete" data-armed=${confirming}><${ConfirmAction} icon="trash" className="library-delete"
-                label=${t('Delete playlist {name}', { name })} tabIndex=${tabIndex} end=${true} armed=${confirming} busy=${busy} action=${t('Delete playlist “{name}”', { name })}
+              <div class="library-row-delete" data-armed=${confirming}><${ConfirmAction} icon="trash" className="library-delete"
+                label=${t('Delete playlist {name}', { name })} tabIndex=${tabIndex} end=${true} armed=${confirming} busy=${busy} disabled=${!connected}
+                action=${t('Delete playlist “{name}”', { name })}
                 cancelLabel=${t('Cancel deleting playlist “{name}”', { name })} onToggle=${(event) => askDelete(event, key)}
-                onConfirm=${(event) => deletePlaylist(event, key)} /></div>`}
+                onConfirm=${(event) => deletePlaylist(event, key)} /></div>
             </li>`;
           })}
-        </ul>` : html`<div class="empty-state library-empty" role="status"><${Icon} name="search" />
+        </ul>` : lists.length > 0 && html`<div class="empty-state library-empty" role="status"><${Icon} name="search" />
           <p>${t('No matching lists')}</p><small>${t('Try another name or clear the filter.')}</small>
         </div>`}
       </div>
@@ -496,9 +490,9 @@ export default function Library({ browser, snapshot, run, notify, active, connec
               <span class="sr-only">${clipCount(playlist.items.length)}</span></span>
           </div>
           <div class="library-actions library-detail-actions" role="group" aria-label=${t('Selected playlist actions')}>
-            <${IconButton} icon="play" label=${t('Play or resume {name}', { name: playlist.name })} className="primary" disabled=${!playlist.items.length}
-              onClick=${() => run('playlist_play', { playlist: playlist.key })} />
-            ${playlist.key && !selectedIsActive && html`
+            <${IconButton} icon="play" label=${t('Play or resume {name}', { name: playlist.name })} className="primary"
+              disabled=${!connected || pending || !playlist.items.length || (selectedIsActive && playing)} onClick=${() => play(playlist.key)} />
+            ${!selectedIsActive && html`
               <${IconButton} icon="listPlus" label=${t('Append playlist to the active list')} disabled=${busy || !playlist.items.length} onClick=${() => changePlaylist('append')} />
               <${ConfirmAction} key=${playlist.key} icon="replace" label=${t('Replace the active list with this playlist')} end=${true}
                 armed=${detailTool?.kind === 'replace'} busy=${busy} disabled=${!playlist.items.length}
@@ -507,33 +501,28 @@ export default function Library({ browser, snapshot, run, notify, active, connec
                 cancelLabel=${t('Cancel replacing the active list')}
                 onToggle=${(event) => toggleTool(event, 'replace', playlist.key)} onConfirm=${() => changePlaylist('replace')} />
             `}
-            ${playlist.key ? html`
-              <${IconButton} icon="edit" label=${t('Rename playlist')} aria-expanded=${detailTool?.kind === 'rename'} disabled=${busy} onClick=${(event) => toggleTool(event, 'rename', playlist.key)} />
-              <${IconButton} icon="copy" label=${t('Duplicate playlist')} disabled=${busy} onClick=${() => changePlaylist('duplicate')} />
-              <${IconButton} icon="download" label=${t('Export playlist data or download cached media')} aria-expanded=${detailTool?.kind === 'export-one'} onClick=${(event) => toggleTool(event, 'export-one', playlist.key)} />
-            ` : selectedIsActive && html`<${IconButton} icon="save" label=${t('Save Queue as playlist')} disabled=${!playlist.items.length}
-              aria-expanded=${detailTool?.kind === 'save'} onClick=${(event) => toggleTool(event, 'save', '')} />`}
+            <${IconButton} icon="edit" label=${t('Rename playlist')} aria-expanded=${detailTool?.kind === 'rename'} disabled=${!connected || busy} onClick=${(event) => toggleTool(event, 'rename', playlist.key)} />
+            <${IconButton} icon="copy" label=${t('Duplicate playlist')} disabled=${!connected || busy} onClick=${() => changePlaylist('duplicate')} />
+            <${IconButton} icon="download" label=${t('Export playlist data or download cached media')} aria-expanded=${detailTool?.kind === 'export-one'} onClick=${(event) => toggleTool(event, 'export-one', playlist.key)} />
             <${ClearPlaylist} key=${playlist.key} playlist=${playlist.key} name=${playlist.name} active=${active && !browseVisible}
               ...${{ connected, heading, run }} canClear=${Boolean(playlist.items.length || playlistImports.length)}
               reset=${Boolean(detailTool || pendingDelete)} onArm=${() => { setTool(null); setPendingDelete(null); }} />
           </div>
         </header>
         ${detailTool?.kind === 'rename' && html`<div class="library-tool library-name"><${PlaylistName} key=${playlist.key} ...${{ playlist, run }} close=${(result) => closeTool(detailTool, result)} /></div>`}
-        ${selectedIsActive && detailTool?.kind === 'save' && html`<div class="library-tool library-name"><${PlaylistName} saveQueue=${true} run=${run}
-          close=${(result) => { closeTool(detailTool); if (result?.key) showCreated(result.key); }} /></div>`}
         ${detailTool?.kind === 'export-one' && html`<${ExportLinks} ...${{ playlist, cacheDownloads }} selectedKeys=${offered?.keys} close=${() => closeTool(detailTool)} />`}
       ` : html`<header class="library-detail-head">
-        <h2 id="library-playlist-title" ref=${heading} tabIndex="-1">${waiting ? t('Opening playlist…') : t('Add links')}</h2>
+        <h2 id="library-playlist-title" ref=${heading} tabIndex="-1">${waiting ? t('Opening playlist…') : t('Loading view…')}</h2>
       </header>`}
-      ${!waiting && html`<${PasteBox} key=${playlist?.key} inLibrary targetKey=${playlist ? listTarget(playlist.key) : null}
+      ${playlist && html`<${PasteBox} key=${playlist.key} inLibrary destination=${playlist}
         active=${active && !browseVisible}
-        ...${{ playlists, run, notify, hasAnchor, onAdded }} onPlaylistCreated=${(key) => {
+        ...${{ run, notify, hasAnchor, onAdded }} onPlaylistCreated=${(key) => {
           const selectedKey = latest.current.playlist?.key;
-          if (selectedKey === playlist?.key || selectedKey === key) showCreated(key);
+          if (selectedKey === playlist.key || selectedKey === key) showCreated(key);
         }} />`}
       ${playlist && html`
         <div class="library-tracks">
-          <${OrderedItems} key=${playlist.key} items=${playlist.items} ready=${Boolean(snapshot.queue)} playlist=${playlist.key} playback=${playback?.[playlist.key]} active=${active && !browseVisible}
+          <${OrderedItems} key=${playlist.key} items=${playlist.items} playlist=${playlist.key} playback=${playback?.[playlist.key]} active=${active && !browseVisible}
             ...${{ activePlaylist, current, player, revision, cacheCoverage, cacheDownloads, run, opening, reveal }}
             presenting=${snapshot.presentation?.active} onSelect=${setTrackSelection}
             leading=${playlistImports.length ? html`<${PlaylistImports} imports=${playlistImports} run=${run} emptyList=${!playlist.items.length} />` : null}

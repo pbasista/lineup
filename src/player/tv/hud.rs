@@ -685,7 +685,7 @@ impl<'a> StillHud<&'a str> {
                 |i| text(&view.queue[i], "title"),
             ),
             warning: live_warning(view.state, true, view.lang),
-            playlist: controls.then(|| playlist_name(tv, view.lang)),
+            playlist: controls.then(|| text(tv, "playlist_name")),
             extra: (drawer == StillDrawer::Controls).then(|| {
                 if queue_focus(tv, view.queue.len()).is_some() {
                     StillExtra::Queue(QueueCard::new(view, current))

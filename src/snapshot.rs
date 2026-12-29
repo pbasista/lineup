@@ -17,7 +17,6 @@ static ABSENT: LazyLock<Arc<Value>> = LazyLock::new(|| Arc::new(Value::Null));
 pub(crate) struct Snapshot {
     fields: BTreeMap<String, Arc<Value>>,
     queue: Option<Arc<Value>>,
-    standalone: Option<Arc<Value>>,
     playlists: Option<Arc<Playlists>>,
 }
 
@@ -189,7 +188,6 @@ impl Snapshot {
         Self {
             fields,
             queue: Some(lib.queue.public()),
-            standalone: Some(lib.standalone.public()),
             playlists: Some(playlists),
         }
     }
@@ -222,7 +220,6 @@ impl Snapshot {
     fn field(&self, name: &str) -> Option<Field<'_>> {
         match name {
             "queue" => self.queue.as_ref().map(Field::Value),
-            "standalone" => self.standalone.as_ref().map(Field::Value),
             "playlists" => self.playlists.as_ref().map(Field::Playlists),
             _ => self.fields.get(name).map(Field::Value),
         }
@@ -236,11 +233,6 @@ impl Snapshot {
                 self.queue
                     .iter()
                     .map(|value| ("queue", Field::Value(value))),
-            )
-            .chain(
-                self.standalone
-                    .iter()
-                    .map(|value| ("standalone", Field::Value(value))),
             )
             .chain(
                 self.playlists
@@ -294,7 +286,6 @@ impl Snapshot {
     pub(crate) fn from_json(fields: Value) -> Self {
         let mut fields = object(fields);
         let queue = fields.remove("queue").map(Arc::new);
-        let standalone = fields.remove("standalone").map(Arc::new);
         let playlists = fields.remove("playlists").map(|value| {
             let Value::Array(values) = value else {
                 panic!("expected a playlist array");
@@ -319,7 +310,6 @@ impl Snapshot {
                 .map(|(key, value)| (key, Arc::new(value)))
                 .collect(),
             queue,
-            standalone,
             playlists,
         }
     }
@@ -362,14 +352,11 @@ mod tests {
     #[test]
     fn active_playlist_shares_redacted_queue_and_edit_preserves_prior_public_state() {
         let mut lib = Library::default();
-        for (key, name) in [("active", "Live"), ("saved", "Saved")] {
-            lib.playlists.push(Playlist {
-                key: key.into(),
-                name: name.into(),
-                items: Default::default(),
-            });
-        }
-        lib.active_playlist = "active".into();
+        lib.playlists.push(Playlist {
+            key: "saved".into(),
+            name: "Saved".into(),
+            items: Default::default(),
+        });
         lib.queue.push(json!({
             "key":"camera", "provider":"live", "title":"Before",
             "stream_url":"rtsp://user:password@camera.invalid/stream"

@@ -24,7 +24,7 @@ impl Target {
 }
 
 pub(super) struct Intent {
-    // Stable playback key, not the live-queue alias or a list position.
+    // Stable playback key, not a list position.
     playlist: String,
     target: Target,
     pub job: Prefetch,
@@ -44,10 +44,7 @@ impl Intent {
     }
 
     fn valid(&self, controller: &Controller) -> bool {
-        let Ok(items) = controller
-            .lib
-            .items_view(queue::list_selector(&self.playlist))
-        else {
+        let Ok(items) = controller.lib.items_view(&self.playlist) else {
             return false;
         };
         let item = match &self.target {
@@ -84,8 +81,7 @@ impl Controller {
     }
 
     pub(super) fn preload(&mut self, command: &Value) -> Result<()> {
-        let playlist = command["playlist"].as_str().context("Choose a playlist")?;
-        let selector = queue::list_selector(playlist);
+        let selector = text(command, "playlist");
         let items = self.lib.items_view(selector)?;
         let playlist = self.lib.playlist_key(selector);
         let candidate = if let Some(url) = command["url"].as_str() {

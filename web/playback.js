@@ -3,6 +3,7 @@ import { cachedMediaFor, command, photoRequest, usePhotoQuery } from './api.js';
 import { Artwork, CachedDownload, Choice, Icon, IconButton, LiveBadge, PlaybackCache, PlaybackModePicker, time } from './ui.js';
 import { activeAudioOutput, codecName, hasPlayback, join, playbackDecoding, playbackVideo, playerStatus, recommendationTitle, videoTier } from './capability.js';
 import { sponsorLabel } from './sponsorblock.js';
+import { LivePhotoVideos } from './photo-editor.js';
 import { locale, mark, message as systemMessage, n, t } from './i18n.js';
 
 const emptySegments = [];
@@ -442,8 +443,8 @@ function Timeline({ clipKey, duration, player, markers, lanes, connected, receiv
   </div>`;
 }
 
-export function PhotoControls({ presentation, run, connected }) {
-  const { active, paused, count } = presentation;
+export function PhotoControls({ presentation, run, connected, queueLength }) {
+  const { active, paused, count, music_active } = presentation;
   const disabled = !active || !connected;
   const control = (action) => run('photo', { action });
   return html`<div class="play-group" role="group" aria-label=${t('Slideshow playback controls')}>
@@ -451,10 +452,16 @@ export function PhotoControls({ presentation, run, connected }) {
     <${IconButton} icon=${paused ? 'play' : 'pause'} className="play-button" label=${paused ? t('Resume slideshow') : t('Pause slideshow')} disabled=${disabled} onClick=${() => control('toggle')} />
     <${IconButton} icon="next" label=${t('Next slide')} disabled=${disabled || count <= 1} onClick=${() => control('next')} />
     <${IconButton} icon="stop" label=${t('Stop slideshow')} disabled=${disabled} onClick=${() => control('stop')} />
+    ${music_active ? html`<button type="button" disabled=${disabled} onClick=${() => control('stop_music')}>
+      <${Icon} name="speaker" />${t('Stop music')}
+    </button>` : queueLength > 0 && html`<button type="button" disabled=${disabled}
+      title=${t('Play the active playlist as background music')} onClick=${() => run('play')}>
+      <${Icon} name="speaker" />${t('Play music')}
+    </button>`}
   </div>`;
 }
 
-function PlaybackPhotos({ presentation, immich, active, connected, showPhotos, notify }) {
+function PlaybackPhotos({ presentation, immich, active, connected, showPhotos, run, notify }) {
   const available = Boolean(immich?.configured);
   const shows = usePhotoQuery('shows', active && connected && available, immich?.epoch);
   const [picked, setPicked] = useState('');
@@ -490,6 +497,7 @@ function PlaybackPhotos({ presentation, immich, active, connected, showPhotos, n
     </div>
     ${live && presentation.title && presentation.title !== title && html`<small class="muted home-photo-title" dir="auto" title=${presentation.title}>${presentation.title}</small>`}
     ${live && presentation.audio_sink && html`<small class="muted home-photo-title">${t('Active audio output')}: ${presentation.audio_sink}</small>`}
+    ${live && html`<${LivePhotoVideos} ...${{ presentation, connected, run }} compact />`}
     ${options.length > 1 && html`<form class="home-photo-picker" onSubmit=${play}>
       <${Choice} value=${show?.id ?? ''} label=${t('Saved slideshow')} options=${options} update=${setPicked} disabled=${busy || !connected} />
       <${IconButton} icon="play" className="primary" type="submit" label=${show ? t('Show {name} on TV', { name: show.name }) : t('Show slideshow on TV')} disabled=${!show || busy || !connected} />
@@ -530,7 +538,7 @@ export function PlaybackScreen({ screen, device, presentation, immich, active, s
     </div>
     ${error && html`<small class="home-tv-error muted" role="status">${device?.output === 'x11' || device?.output === 'wayland'
       ? t('Desktop previews may require a playing video. See TV screen for details.') : error}</small>`}
-    <${PlaybackPhotos} ...${{ presentation, immich, active, connected, showPhotos, notify }} />
+    <${PlaybackPhotos} ...${{ presentation, immich, active, connected, showPhotos, run, notify }} />
   </section>`;
 }
 
@@ -539,8 +547,10 @@ export function Transport({ item, player = {}, settings = {}, queueLength, segme
   const volume = player.volume ?? settings.volume ?? 100;
   const live = item?.provider === 'live';
   const still = live && player.live_still;
+  const resumable = item && (player.status === 'idle' || player.status === 'paused')
+    && (player.position ?? 0) !== (item.start ?? 0);
   const playLabel = still ? active ? t('Pause snapshots') : t('Resume snapshots')
-    : active ? t('Pause') : live ? t('Play at the live edge') : t('verb|Play');
+    : active ? t('Pause') : live ? t('Play at the live edge') : resumable ? t('Resume') : t('verb|Play');
   function togglePlayback() {
     if (active) return run('pause');
     if (still) return run('play');
@@ -561,7 +571,7 @@ export function Transport({ item, player = {}, settings = {}, queueLength, segme
   const volumeText = percent.format((sliding ?? volume) / 100);
   return html`<section class=${presentation?.active ? 'transport photo-transport' : 'transport'} aria-label=${t('Playback controls')}>
     ${presentation?.active ? html`
-      <${PhotoControls} ...${{ presentation, connected, run }} />
+      <${PhotoControls} ...${{ presentation, connected, run, queueLength }} />
       <button type="button" class="photo-transport-meter" onClick=${showPhotos} title=${t('Open Photos')}>
         <${Icon} name="photo" /><span>${presentation.name || t('Slideshow')}</span>
         ${presentation.count > 0 && html`<small>${slideNumber(presentation)}</small>`}
