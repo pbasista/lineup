@@ -1,0 +1,48 @@
+[package]
+name = "lineup-tv"
+version = "0.2.0"
+edition = "2024"
+publish = false
+license = "EUPL-1.2"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "ws"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-auth = { version = "0.1.10", default-features = false, features = ["digest-scheme"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+include_dir = "0.7"
+jni = "0.21"
+jpeg-decoder = { version = "0.3.2", default-features = false }
+libc = "0.2"
+percent-encoding = "2.3"
+qrcodegen = "1"
+rand = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha1 = "0.10"
+sha2 = "0.10"
+simple-dns = "0.13.1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2"
+zip = { version = "8.6", default-features = false }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"

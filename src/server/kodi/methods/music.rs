@@ -5,12 +5,10 @@ use super::{
     files::{Sort, Target, clean_label},
     view,
 };
-use crate::{
-    library::{number, text},
-    server::{
-        KodiMusicSelection, WebState,
-        catalog::{Playlist, playlists},
-    },
+use super::super::backend::{
+    KodiMusicSelection, WebState,
+    catalog::{Playlist, playlists},
+    linux_only, music, number, text,
 };
 
 // Fixed FNV-1a, not Rust's version-dependent default hash. Keys cannot contain
@@ -110,7 +108,7 @@ pub(super) fn stage(web: &WebState, view: View<'_>, item: &Value) -> RpcResult<V
     if playlist.clips().next().is_none() {
         return Err(RpcError::Failed);
     }
-    let mut selection = web.kodi_music.lock().unwrap();
+    let mut selection = music(web).lock().unwrap();
     if selection.is_some() {
         return Err(RpcError::Failed);
     }
@@ -122,7 +120,7 @@ pub(super) fn stage(web: &WebState, view: View<'_>, item: &Value) -> RpcResult<V
 }
 
 pub(super) fn staged_target<'a>(web: &WebState, view: View<'a>) -> RpcResult<Target<'a>> {
-    let selection = web.kodi_music.lock().unwrap();
+    let selection = music(web).lock().unwrap();
     let selection = selection.as_ref().ok_or(RpcError::Failed)?;
     let playlist = unique(playlists(view.0).filter(|playlist| playlist.key == selection.playlist))?;
     playlist.select(view, selection.clip.as_deref())
@@ -257,6 +255,7 @@ pub(super) fn browse(view: View<'_>, params: &Params<'_>) -> RpcResult<Value> {
     Ok(json!({"limits":{"start":start,"end":end,"total":total},(field):entries}))
 }
 
+linux_only! {
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,4 +284,5 @@ mod tests {
             Some(RpcError::Params)
         );
     }
+}
 }

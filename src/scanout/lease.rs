@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use super::{MAX_PIXELS, Overlay};
 
 const NAME: &str = "scanout-v1";
-const MAGIC: u32 = 0x4c55_5031;
+const MAGIC: u32 = u32::from_le_bytes(*b"DRM1");
 const IDLE: u32 = 0;
 const REQUESTING: u32 = 1;
 const READY: u32 = 2;

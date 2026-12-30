@@ -5,7 +5,9 @@ use super::{
     Controller, media,
     remote::{Focus, vertical},
 };
-use crate::library::{Library, set_resume, shuffle_items, text};
+use crate::library::{
+    Library, operations::{PinnedClip, preferred_index}, set_resume, text,
+};
 
 fn tv_playlist_index(lib: &Library, key: &str) -> Option<usize> {
     lib.playlists.iter().position(|list| list.key == key)
@@ -29,10 +31,7 @@ fn playable(items: &[Value]) -> bool {
 }
 
 fn playlist_entry<'a>(items: &'a [Value], preferred: Option<&str>) -> Option<&'a Value> {
-    let available = || items.iter().filter(|item| !media::unavailable(item));
-    preferred
-        .and_then(|key| available().find(|item| item["key"] == key))
-        .or_else(|| available().next())
+    preferred_index(items, preferred).map(|index| &items[index])
 }
 
 fn tv_playlist_items<'a>(lib: &'a Library, key: &str) -> Option<&'a [Value]> {
@@ -126,12 +125,7 @@ impl Controller {
         self.lib.items_view(selector)?;
         match op {
             "shuffle" => {
-                let first = if self.lib.playlist_key(selector) == self.lib.active_playlist {
-                    self.lib.current.clone()
-                } else {
-                    None
-                };
-                if self.shuffle_playlist(selector, first.as_deref()) {
+                if self.lib.shuffle_playlist(selector, PinnedClip::Current)? {
                     self.structural();
                 }
             }
@@ -159,22 +153,7 @@ impl Controller {
                 self.update_playlist_options(selector, repeat, limit, reshuffle);
             }
             "reset_plays" => {
-                let items = self.lib.items(selector)?;
-                let selected = match clip_key(command)? {
-                    Some(key) => std::slice::from_mut(
-                        items
-                            .iter_mut()
-                            .find(|item| item["key"] == key)
-                            .context("Entry missing")?,
-                    ),
-                    None => items.as_mut_slice(),
-                };
-                for item in selected {
-                    if item["plays"].as_u64().unwrap_or_default() != 0 {
-                        item["plays"] = json!(0);
-                        self.dirty_lib = true;
-                    }
-                }
+                self.dirty_lib |= self.lib.reset_plays(selector, clip_key(command)?)?;
             }
             _ => bail!("Unknown command"),
         }
@@ -182,20 +161,7 @@ impl Controller {
     }
 
     pub(super) fn shuffle_playlist(&mut self, selector: &str, first: Option<&str>) -> bool {
-        if self
-            .lib
-            .items_view(selector)
-            .expect("validated playlist")
-            .len()
-            < 2
-        {
-            return false;
-        }
-        if let Some(playback) = self.lib.playback_for_mut(selector) {
-            playback.repeats = 0;
-        }
-        shuffle_items(self.lib.items(selector).expect("validated playlist"), first);
-        true
+        self.lib.shuffle_playlist(selector, PinnedClip::Explicit(first)).expect("validated playlist")
     }
 
     pub(super) fn update_playlist_options(
@@ -205,26 +171,8 @@ impl Controller {
         limit: Option<u64>,
         reshuffle: Option<bool>,
     ) {
-        let playlist = self.lib.playlist_key(selector);
-        let active = playlist == self.lib.active_playlist;
-        let current = self.lib.playback.get(playlist);
-        let repeat = repeat.filter(|&value| value != current.map_or("off", |p| &p.repeat));
-        let limit = limit.filter(|&value| value != current.map_or(0, |p| p.repeat_limit));
-        let reshuffle = reshuffle.filter(|&value| value != current.is_some_and(|p| p.reshuffle));
-        if repeat.is_some() || limit.is_some() || reshuffle.is_some() {
-            let playback = self.lib.playback.entry(playlist.to_owned()).or_default();
-            if let Some(repeat) = repeat {
-                playback.repeat = repeat.to_owned();
-                playback.repeats = 0;
-            }
-            if let Some(limit) = limit {
-                playback.repeat_limit = limit;
-                playback.repeats = 0;
-            }
-            if let Some(reshuffle) = reshuffle {
-                playback.reshuffle = reshuffle;
-            }
-            if active {
+        if self.lib.update_playlist_options(selector, repeat, limit, reshuffle) {
+            if self.lib.is_active(selector) {
                 self.prefetch = None;
                 self.prefetch_attempted = false;
             }

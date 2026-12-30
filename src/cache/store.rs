@@ -2,7 +2,7 @@ use super::{
     BUDGET_STEP, Coverage, CoverageMap, DownloadInfo, DownloadKind, DownloadMap, DownloadMode, GIB,
     MAX_PHOTO_BYTES, Replay, Span, random_name, valid_photo_key,
 };
-use crate::source::{VideoPolicy, video_id};
+use crate::source::{VideoPolicy, VideoRank, video_id};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use rusqlite::{Connection, params};
@@ -237,8 +237,8 @@ struct Entry {
     allocated: u64,
 }
 
-type VideoRank<'a> = ((u8, u64, u64, u32, bool), bool, u64, &'a str);
-type RankedVideo<'a> = (&'a Entry, (VideoRank<'a>, &'a str));
+type SavedVideoRank<'a> = (VideoRank, bool, u64, &'a str);
+type RankedVideo<'a> = (&'a Entry, (SavedVideoRank<'a>, &'a str));
 
 #[derive(Default)]
 struct DownloadCandidates<'a> {
@@ -263,7 +263,7 @@ impl<'a> DownloadCandidates<'a> {
             Kind::Video => &mut self.video,
         };
         // Rank saved variants by intrinsic quality, without a device's codec or resolution limits.
-        let rank = (entry.video_rank(0), entry.file.name.as_str());
+        let rank = (entry.video_rank(0, false), entry.file.name.as_str());
         if best.is_none_or(|(_, current)| rank > current) {
             *best = Some((entry, rank));
         }
@@ -369,16 +369,10 @@ impl Entry {
     fn fps(&self) -> f64 {
         self.row.identity.track["fps"].as_f64().unwrap_or_default()
     }
-    fn video_rank(&self, priority: u8) -> VideoRank<'_> {
+    fn video_rank(&self, priority: u8, prefer_fps: bool) -> SavedVideoRank<'_> {
         let identity = &self.row.identity;
         (
-            VideoPolicy::rank(
-                self.codec(),
-                self.height(),
-                identity.track["width"].as_u64().unwrap_or_default(),
-                self.fps(),
-                priority,
-            ),
+            VideoPolicy::track_rank(&identity.track, priority, prefer_fps),
             identity.kind == Kind::Combined,
             self.row.revision.total,
             &identity.key,
@@ -902,7 +896,7 @@ impl Store {
             .filter_map(|e| {
                 let identity = &e.row.identity;
                 if identity.kind != Kind::Audio
-                    && !(mode != Replay::Video && identity.kind == Kind::Combined)
+                    && (mode.is_video() || identity.kind != Kind::Combined)
                 {
                     return None;
                 }
@@ -917,7 +911,7 @@ impl Store {
                     &identity.key,
                 )
             });
-        if mode != Replay::Video {
+        if !mode.is_video() {
             let audio = audio?.0;
             let preview = if mode == Replay::AudioScenes {
                 candidates()
@@ -958,7 +952,8 @@ impl Store {
                 } else {
                     0
                 };
-                (audio_rank, e.video_rank(priority))
+                let rank = e.video_rank(priority, mode == Replay::VideoFps);
+                (rank.0.frame_rate, audio_rank, rank)
             })?;
         Some((
             Some(video),
@@ -1774,7 +1769,7 @@ impl Store {
             if row.ranges.is_empty() || !ids.contains(id) {
                 return;
             }
-            let compatible = (mode == Replay::Video || identity.kind != Kind::Video)
+            let compatible = (mode.is_video() || identity.kind != Kind::Video)
                 && priority(identity.kind, &identity.track).is_some();
             if !compatible && !replayable {
                 return;
@@ -1799,8 +1794,7 @@ impl Store {
         let mut downloads = DownloadMap::new();
         for (id, (tracks, download)) in candidates {
             if let Some(tracks) = tracks {
-                let full =
-                    tracks.combined || (tracks.audio && (mode != Replay::Video || tracks.video));
+                let full = tracks.combined || (tracks.audio && (!mode.is_video() || tracks.video));
                 let state = if full {
                     Coverage::Full
                 } else {

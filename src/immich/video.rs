@@ -15,7 +15,6 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, Method, Response, StatusCode, header};
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -192,7 +191,7 @@ impl Video {
             };
             sessions.routes.remove(&oldest);
         }
-        let handle = format!("{:032x}", rand::rng().random::<u128>());
+        let handle = format!("{:032x}", rand::random::<u128>());
         let url = format!("http://{authority}/video/{handle}");
         sessions.routes.insert(
             handle,

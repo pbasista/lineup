@@ -10,21 +10,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::{network::PublicDns, video_id};
+use crate::playback::{SPONSOR_CATEGORIES, SkipRange};
 
 const MAX_BODY: usize = 512 * 1024;
 const MAX_SEGMENTS: usize = 1024;
-const TIMING_TOLERANCE: f64 = 1.0;
-const CATEGORIES: &[&str] = &[
-    "sponsor",
-    "intro",
-    "outro",
-    "selfpromo",
-    "interaction",
-    "filler",
-    "preview",
-    "music_offtopic",
-    "hook",
-];
 static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
     Client::builder()
         .https_only(true)
@@ -58,11 +47,9 @@ impl SponsorSegment {
     }
 
     pub fn bounds(&self, duration: f64) -> Option<(f64, f64)> {
-        (self.start < duration
-            && self.end <= duration + TIMING_TOLERANCE
-            && (self.video_duration == 0.
-                || (self.video_duration - duration).abs() <= TIMING_TOLERANCE))
-            .then(|| (self.start, self.end.min(duration)))
+        SkipRange { start: self.start, end: self.end }
+            .clip(self.video_duration, duration, 1.)
+            .map(|range| (range.start, range.end))
     }
 }
 
@@ -71,7 +58,7 @@ pub(super) async fn segments(id: &str) -> Result<Vec<SponsorSegment>> {
     let _slot = SLOTS.try_acquire().context("SponsorBlock is busy")?;
     let client = CLIENT.as_ref().context("Set up SponsorBlock client")?;
     let prefix = hash_prefix(id);
-    let categories_json = serde_json::to_string(CATEGORIES)?;
+    let categories_json = serde_json::to_string(&SPONSOR_CATEGORIES)?;
     let mut response = client
         .get(format!(
             "https://sponsor.ajay.app/api/skipSegments/{prefix}"
@@ -131,7 +118,7 @@ fn parse_segments(rows: &[Value], id: &str) -> Vec<SponsorSegment> {
                 return None;
             }
             let category = segment["category"].as_str()?;
-            let category = CATEGORIES.iter().copied().find(|&c| c == category)?;
+            let category = SPONSOR_CATEGORIES.iter().copied().find(|&c| c == category)?;
             let video_duration = match &segment["videoDuration"] {
                 Value::Null => 0.,
                 v => v.as_f64()?,

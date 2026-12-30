@@ -19,7 +19,7 @@ use crate::{
     cache::{Cache, Kind, Replay, WarmStart},
     immich::Photos,
     library::{PublicItem, immich, live, media_permitted, text, youtube},
-    source::{self, VideoPolicy, audio_codec},
+    source::{self, VideoPolicy, VideoRank, audio_codec},
     startup::{Source, Trace},
 };
 
@@ -223,11 +223,26 @@ impl Prepared {
         if std::mem::replace(&mut self.warming_attempted, true) {
             return true;
         }
+        if self.recovery_attempted
+            && input.settings["prefer_fps"] == true
+            && let Some(video) = VideoPolicy::new(&input.settings, &input.device)
+        {
+            let minimum = video.selected_rank(&media["video"]);
+            tokio::select! { biased;
+                _ = play.cancelled() => return true,
+                cached = input.has_cached(Some(video), 0, minimum) => {
+                    if cached {
+                        // Recovery can produce a worse rendition than the original prediction.
+                        return true;
+                    }
+                }
+            }
+        }
         if media["video"].is_null() && VideoPolicy::requested(&input.settings, &input.device) {
             let minimum = audio_rank(&media["audio"], &input.settings).unwrap_or_default();
             tokio::select! { biased;
                 _ = play.cancelled() => return true,
-                cached = input.has_cached(None, minimum) => {
+                cached = input.has_cached(None, minimum, None) => {
                     // Retain extraction in case the cached track is evicted
                     // before playback, but don't fetch ranges we won't use.
                     if cached {
@@ -696,7 +711,7 @@ exit 1
 
         let (send, receive) = oneshot::channel();
         let pending = tokio::spawn(async move { receive.await.unwrap() });
-        let mut playing = Work::spawn(input(), false, Some(job(Some(pending), None)), 1);
+        let mut playing = Work::spawn(input(), Start::Normal, Some(job(Some(pending), None)), 1);
         assert!(send.send(promoted).is_ok());
         let Outcome::Failed(error) = (&mut playing.task).await.unwrap() else {
             panic!("Play should report the inherited restriction");
@@ -705,7 +720,7 @@ exit 1
         assert_eq!(fs::read_to_string(&calls).unwrap(), "fast\n");
 
         let completed = job(None, Some(Prepared::new(Err(error))));
-        let mut retry = Work::spawn(input(), false, Some(completed), 2);
+        let mut retry = Work::spawn(input(), Start::Normal, Some(completed), 2);
         let Outcome::Failed(error) = (&mut retry.task).await.unwrap() else {
             panic!("This fixture rejects explicit Play too");
         };
@@ -821,6 +836,13 @@ exit 1
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Start {
+    Normal,
+    Refresh,
+    Reselect,
+}
+
 pub(super) struct Work {
     token: CancellationToken,
     pub task: JoinHandle<Outcome>,
@@ -834,7 +856,12 @@ impl Drop for Work {
 }
 
 impl Work {
-    pub fn spawn(input: Input, fresh: bool, prefetched: Option<Prefetch>, generation: u64) -> Self {
+    pub fn spawn(
+        input: Input,
+        start: Start,
+        prefetched: Option<Prefetch>,
+        generation: u64,
+    ) -> Self {
         let token = CancellationToken::new();
         let cancel = token.clone();
         let mut startup = Trace::new(generation);
@@ -868,7 +895,7 @@ impl Work {
             let mut warm = None;
             let mut loaded = match input
                 .resolve(
-                    fresh,
+                    start,
                     prefetched,
                     &cancel,
                     startup.as_deref_mut(),
@@ -951,7 +978,11 @@ impl Input {
 
     fn replay(&self, video: bool) -> Replay {
         if video {
-            Replay::Video
+            if self.settings["prefer_fps"] == true {
+                Replay::VideoFps
+            } else {
+                Replay::Video
+            }
         } else if self.scenes() {
             Replay::AudioScenes
         } else {
@@ -962,7 +993,8 @@ impl Input {
     fn replay_check(
         &self,
         video: Option<VideoPolicy>,
-        minimum: u8,
+        minimum_audio: u8,
+        minimum_video: Option<VideoRank>,
     ) -> (
         Replay,
         impl Fn(Kind, &Value) -> Option<u8> + Send + 'static + use<>,
@@ -970,19 +1002,25 @@ impl Input {
         let mode = self.replay(video.is_some());
         let settings = self.settings.clone();
         (mode, move |kind, track| {
-            rank_track(mode, video.as_ref(), kind, track, &settings, minimum)
+            let priority = rank_track(mode, video.as_ref(), kind, track, &settings, minimum_audio)?;
+            (kind == Kind::Audio
+                || minimum_video.is_none_or(|minimum| {
+                    VideoPolicy::track_rank(track, priority, mode == Replay::VideoFps) >= minimum
+                }))
+            .then_some(priority)
         })
     }
 
     async fn cached(
         &self,
         video: Option<VideoPolicy>,
-        minimum: u8,
+        minimum_audio: u8,
+        minimum_video: Option<VideoRank>,
         cancel: &CancellationToken,
     ) -> Option<Loaded> {
         let lock = self.lock(cancel).await?;
         let id = text(&self.item, "id");
-        let (mode, rank) = self.replay_check(video, minimum);
+        let (mode, rank) = self.replay_check(video, minimum_audio, minimum_video);
         let media = self.cache.lookup(id, mode, rank).await?;
         Some(Loaded {
             media,
@@ -994,15 +1032,29 @@ impl Input {
         })
     }
 
-    async fn has_cached(&self, video: Option<VideoPolicy>, minimum: u8) -> bool {
+    async fn has_cached(
+        &self,
+        video: Option<VideoPolicy>,
+        minimum_audio: u8,
+        minimum_video: Option<VideoRank>,
+    ) -> bool {
         let id = text(&self.item, "id");
-        let (mode, rank) = self.replay_check(video, minimum);
+        let (mode, rank) = self.replay_check(video, minimum_audio, minimum_video);
         self.cache.has_replay(id, mode, rank).await
+    }
+
+    fn recent_video_rank(&self, video: Option<&VideoPolicy>) -> Option<VideoRank> {
+        if self.settings["prefer_fps"] != true || self.tool.is_none() {
+            return None;
+        }
+        self.resolver
+            .recent_video_rank(text(&self.item, "id"), &self.settings, video?)
     }
 
     async fn speculate(&self, fresh: bool) -> Prepared {
         let video = VideoPolicy::new(&self.settings, &self.device);
-        Prepared::new(if self.has_cached(video, 0).await {
+        let minimum = self.recent_video_rank(video.as_ref());
+        Prepared::new(if self.has_cached(video, 0, minimum).await {
             Ok(None)
         } else if let Some(tool) = &self.tool {
             self.online_speculative(tool, fresh).await.map(Some)
@@ -1061,7 +1113,7 @@ impl Input {
 
     async fn resolve(
         &self,
-        fresh: bool,
+        start: Start,
         prefetched: Option<(Prefetch, bool)>,
         cancel: &CancellationToken,
         mut startup: Option<&mut Trace>,
@@ -1164,13 +1216,23 @@ impl Input {
                 text(&self.item, "status")
             ));
         }
-        let video = if fresh {
+        let fresh = start == Start::Refresh;
+        let mut video = if fresh {
             None
         } else {
             VideoPolicy::new(&self.settings, &self.device)
         };
         let wants_video = video.is_some();
-        if !fresh && let Some(hit) = self.cached(video, 0, cancel).await {
+        let reselect = start == Start::Reselect && wants_video && self.tool.is_some();
+        let recent = if reselect {
+            None
+        } else {
+            self.recent_video_rank(video.as_ref())
+        };
+        if !fresh
+            && !reselect
+            && let Some(hit) = self.cached(video.take(), 0, recent, cancel).await
+        {
             if let Some(trace) = startup {
                 trace.resolved(Source::Cache);
             }
@@ -1221,13 +1283,34 @@ impl Input {
         } else {
             None
         };
+        // Rechecking on a settings toggle must not hide an online rendition
+        // behind an older cached choice. A candidate from recent metadata
+        // may also have failed, so keep the full offline fallback in that case.
+        let online_video = online
+            .as_ref()
+            .and_then(|(_, result, _)| result.as_ref().ok())
+            .map(|media| &media["video"])
+            .filter(|track| !track.is_null());
+        let replay_after_failure = online_video.is_none()
+            && (recent.is_some() || (fresh && self.settings["prefer_fps"] == true));
+        if (reselect || replay_after_failure)
+            && let Some(video) = video.or_else(|| VideoPolicy::new(&self.settings, &self.device))
+        {
+            let minimum = online_video.and_then(|track| video.selected_rank(track));
+            if let Some(hit) = self.cached(Some(video), 0, minimum, cancel).await {
+                if let Some(trace) = startup {
+                    trace.resolved(Source::Cache);
+                }
+                return Outcome::Ready(hit);
+            }
+        }
         // Honor video mode if the clip only has local audio: try video
         // online first, then use local audio if video was not available.
         if !fresh
             && wants_video
             && let Some(minimum) =
                 audio_fallback(&self.settings, online.as_ref().map(|(_, r, _)| r))
-            && let Some(mut hit) = self.cached(None, minimum, cancel).await
+            && let Some(mut hit) = self.cached(None, minimum, None, cancel).await
         {
             if let Some((_, Ok(mut media), _)) = online {
                 // Resolution already supplied these; do not make a separate
@@ -1360,19 +1443,14 @@ fn rank_track(
         {
             return None;
         }
-        if mode != Replay::Video {
+        if !mode.is_video() {
             return Some(1);
         }
     }
     if mode == Replay::AudioScenes {
         return VideoPolicy::scene_codec(text(track, "codec")).then_some(0);
     }
-    video?.priority(
-        text(track, "codec"),
-        track["height"].as_u64().unwrap_or_default(),
-        track["width"].as_u64().unwrap_or_default(),
-        track["fps"].as_f64().unwrap_or_default(),
-    )
+    video?.track_priority(track)
 }
 
 pub(super) fn unavailable(item: &Value) -> bool {

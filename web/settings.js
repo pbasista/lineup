@@ -1,6 +1,6 @@
 import { Component, html, useLayoutEffect, useRef, useState } from './vendor/preact-htm.module.js';
-import { bytes, Choice, Details, Icon, IconButton, OptionButtons, PlaybackCache, PlaybackModePicker, playbackModeLabels } from './ui.js';
-import { activeAudioOutput, cecSetupHint, join, recommendationEvidence, recommendationTitle } from './capability.js';
+import { bytes, Choice, Details, DynamicRangePicker, Icon, IconButton, OptionButtons, PlaybackCache, PlaybackModePicker, playbackModeLabels, VideoPriorityPicker } from './ui.js';
+import { activeAudioOutput, androidRemoteHint, cecSetupHint, join, recommendationEvidence, recommendationTitle } from './capability.js';
 import { ConfirmAction } from './confirm.js';
 import { ImmichSettings } from './photo-settings.js';
 import { defaultSponsorCategories, sponsorCategories } from './sponsorblock.js';
@@ -30,8 +30,8 @@ function ThemePicker({ id, label, value, options, update }) {
   </div>`;
 }
 
-function Switch({ label, checked, disabled, update }) {
-  return html`<label class="switch"><input type="checkbox" checked=${checked} disabled=${disabled} onChange=${(event) => update(event.currentTarget.checked)} /><span>${label}</span></label>`;
+function Switch({ label, checked, disabled, describedBy, update }) {
+  return html`<label class="switch"><input type="checkbox" checked=${checked} disabled=${disabled} aria-describedby=${describedBy} onChange=${(event) => update(event.currentTarget.checked)} /><span>${label}</span></label>`;
 }
 
 const preferenceLimit = 8;
@@ -219,6 +219,7 @@ function CacheSettings({ settings, cache, player, update, run }) {
 
 export default function Settings({ snapshot, run, notify, showDiagnostics, theme, setTheme, active, connected, photoSetupRequest }) {
   const { settings = {}, device = {}, cache = {}, player = {}, remote, immich, tv } = snapshot;
+  const android = device.android === true;
   const openedPhotoSettings = useRef(0);
   useLayoutEffect(() => {
     if (active && photoSetupRequest !== openedPhotoSettings.current) {
@@ -235,7 +236,7 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
     event.preventDefault();
     const patch = {};
     if (dim !== null) patch.dim_seconds = Number(dim);
-    if (sleep !== null) patch.sleep_seconds = Number(sleep);
+    if (!android && sleep !== null) patch.sleep_seconds = Number(sleep);
     if (await update(patch)) {
       setDim(null);
       setSleep(null);
@@ -250,15 +251,24 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
   const defaultMapping = map[remoteKey] ?? '';
   const selectedMapping = remoteTarget ?? defaultMapping;
   const resolutions = [...new Set([...heights, settings.max_height || 0])].sort((a, b) => a - b);
-  const currentSink = settings.audio_device ?? 'auto';
-  const audioSinks = new Map([['auto', t('Automatic (recommended)')]]);
-  for (const { id, name } of device.audio_devices ?? []) {
-    if (id) audioSinks.set(id, name);
+  let audioOutput;
+  let savedSinkUnavailable = false;
+  if (!android) {
+    const currentSink = settings.audio_device ?? 'auto';
+    const audioSinks = new Map([['auto', t('Automatic (recommended)')]]);
+    for (const { id, name } of device.audio_devices ?? []) {
+      if (id) audioSinks.set(id, name);
+    }
+    const preferredSink = currentSink === 'auto' && audioSinks.get(device.auto_audio_device);
+    const activeSink = snapshot.presentation?.audio_sink || activeAudioOutput(player);
+    savedSinkUnavailable = !audioSinks.has(currentSink);
+    if (savedSinkUnavailable) audioSinks.set(currentSink, t('Saved output (not available)'));
+    audioOutput = html`<div class="stack">
+      <${SelectField} label=${t('Audio output')} value=${currentSink} options=${[...audioSinks]} update=${(audio_device) => update({ audio_device })} />
+      ${preferredSink && preferredSink !== activeSink && html`<p class="muted">${t('Preferred audio output')}: ${preferredSink}</p>`}
+      ${activeSink && html`<p role="status">${t('Active audio output')}: <strong>${activeSink}</strong></p>`}
+    </div>`;
   }
-  const preferredSink = currentSink === 'auto' && audioSinks.get(device.auto_audio_device);
-  const activeSink = snapshot.presentation?.audio_sink || activeAudioOutput(player);
-  const savedSinkUnavailable = !audioSinks.has(currentSink);
-  if (savedSinkUnavailable) audioSinks.set(currentSink, t('Saved output (not available)'));
   return html`<div class="view-stack">
     <header class="view-heading"><div><p class="eyebrow">${t('Preferences')}</p><h2>${t('Settings')}</h2><p>${t('Set up this browser, shared playback, and the TV display.')}</p></div><span class="view-icon"><${Icon} name="settings" /></span></header>
     <div class="settings-layout">
@@ -272,7 +282,7 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
     </section>
     <section class="settings-block stack" aria-labelledby="output-title"><div><h3 id="output-title">${t('Playback & display')}</h3><p class="muted">${t('These settings apply to everyone using this player. Auto follows the device recommendation.')}</p>
       ${device.recommended && html`<p>${t('Recommended: {recommendation}', { recommendation: join(recommendationTitle(device), recommendationEvidence(device)) })}</p>`}
-      ${device.mpv_available === false ? html`<p class="muted">${t('Install mpv on the LineUp device before playing media.')}</p>`
+      ${!android && device.mpv_available === false ? html`<p class="muted">${t('Install mpv on the LineUp device before playing media.')}</p>`
         : device.display === false && html`<p class="muted">${t('Without a display, LineUp plays audio only.')}</p>`}
     </div>
       <div class="settings-grid">
@@ -281,24 +291,34 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
           <${PlaybackModePicker} value=${mode} update=${(mode) => update({ mode })} />
         </div>
         <${SelectField} label=${t('Maximum video resolution')} value=${settings.max_height ?? 0} options=${resolutions.map((size) => [size, size ? `${size}p` : t('Automatic')])} update=${(size) => update({ max_height: Number(size) })} />
-        <div class="stack">
-          <${SelectField} label=${t('Audio output')} value=${currentSink} options=${[...audioSinks]} update=${(audio_device) => update({ audio_device })} />
-          ${preferredSink && preferredSink !== activeSink && html`<p class="muted">${t('Preferred audio output')}: ${preferredSink}</p>`}
-          ${activeSink && html`<p role="status">${t('Active audio output')}: <strong>${activeSink}</strong></p>`}
-        </div>
+        ${audioOutput}
         <${SelectField} label=${t('Show on TV in audio mode')} value=${settings.scenes ?? 'auto'} options=${[['auto', t('Automatic')], ['artwork', t('Artwork only')], ['clips', t('Scene clips')]]} update=${(scenes) => update({ scenes })} />
       </div>
       ${savedSinkUnavailable && html`<p class="muted">${t('Reconnect the saved audio output, or select Automatic or another available output.')}</p>`}
+      <div class="stack">
+        <${VideoPriorityPicker} preferFps=${settings.prefer_fps} connected=${connected} update=${(prefer_fps) => update({ prefer_fps })} />
+        <p class="muted">${t('Frame rate favors smoother motion, even at a lower resolution. The resolution limit still applies.')}</p>
+      </div>
+      ${android && html`<div class="stack">
+        <${DynamicRangePicker} preferSdr=${settings.prefer_sdr} connected=${connected} update=${(prefer_sdr) => update({ prefer_sdr })} />
+        <p class="muted">${t('HDR looks washed out? Try SDR only. This changes the YouTube stream, not the TV picture mode.')}</p>
+        <div>
+          <${Switch} label=${t('Experimental D65 white-point correction')} checked=${settings.correct_white_point === true} disabled=${!connected}
+            describedBy="white-point-help" update=${(correct_white_point) => update({ correct_white_point })} />
+          <p class="muted" id="white-point-help">${t('Fixes a specific error in HDR stream metadata where both mastering white-point coordinates are 0.3127. It does not change pixel values or calibrate the TV. Changing this setting can restart the video at its current position.')}</p>
+        </div>
+      </div>`}
       <${Switch} label=${t('Boost quiet audio in slideshow videos')} checked=${settings.slideshow_audio_boost ?? false} update=${(slideshow_audio_boost) => update({ slideshow_audio_boost })} />
-      <${Switch} label=${t('Use hardware decoding when available')} checked=${settings.hwdec ?? true} update=${(hwdec) => update({ hwdec })} />
+      ${!android && html`<${Switch} label=${t('Use hardware decoding when available')} checked=${settings.hwdec ?? true} update=${(hwdec) => update({ hwdec })} />`}
       <${Switch} label=${t('Resume playback automatically after restart')} checked=${settings.autoplay ?? false} update=${(autoplay) => update({ autoplay })} />
-      <${Switch} label=${t('Wake TV and switch input on Play')} checked=${settings.wake_on_play ?? true} update=${(wake_on_play) => update({ wake_on_play })} />
+      ${!android && html`<${Switch} label=${t('Wake TV and switch input on Play')} checked=${settings.wake_on_play ?? true} update=${(wake_on_play) => update({ wake_on_play })} />`}
       <form class="settings-form" onSubmit=${applyTimers}>
         <label class="field">${t('Dim idle screen (seconds)')}<input type="number" min="0" max="100000" step="1" required aria-describedby="tv-timer-help" value=${dim ?? settings.dim_seconds ?? 300} onInput=${(event) => setDim(event.currentTarget.value)} /></label>
-        <label class="field">${t('TV standby (idle seconds)')}<input type="number" min="0" max="86400" step="1" required aria-describedby="tv-timer-help" value=${sleep ?? settings.sleep_seconds ?? 0} onInput=${(event) => setSleep(event.currentTarget.value)} /></label>
-        <button type="submit" disabled=${!connected || (dim === null && sleep === null)}><${Icon} name="check" />${t('Set TV timers')}</button>
+        ${!android && html`<label class="field">${t('TV standby (idle seconds)')}<input type="number" min="0" max="86400" step="1" required aria-describedby="tv-timer-help" value=${sleep ?? settings.sleep_seconds ?? 0} onInput=${(event) => setSleep(event.currentTarget.value)} /></label>`}
+        <button type="submit" disabled=${!connected || (dim === null && (android || sleep === null))}><${Icon} name="check" />${t('Set TV timers')}</button>
       </form>
-      <p class="muted" id="tv-timer-help">${t('Set either timer to 0 to turn it off. TV standby only takes effect when LineUp is paused or idle. It never shuts down the player.')} ${tv?.power === 'unavailable' ? t('Standby needs HDMI-CEC, which is currently unavailable.') : t('Standby needs HDMI-CEC.')}</p>
+      <p class="muted" id="tv-timer-help">${android ? t('Set to 0 to turn off idle dimming.')
+        : `${t('Set either timer to 0 to turn it off. TV standby only takes effect when LineUp is paused or idle. It never shuts down the player.')} ${tv?.power === 'unavailable' ? t('Standby needs HDMI-CEC, which is currently unavailable.') : t('Standby needs HDMI-CEC.')}`}</p>
     </section>
     <section class="settings-block stack" aria-labelledby="languages-title">
       <div><h3 id="languages-title">${t('YouTube languages')}</h3><p class="muted">${t('Shared across all controllers. Each clip tries these preferences in order. Tracks you choose during playback move to the top. Turning subtitles off keeps your list.')}</p></div>
@@ -319,7 +339,10 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
     </section>
     <section class="settings-block stack" aria-labelledby="remote-title">
       <div><h3 id="remote-title">${t('TV remote mapping')}</h3><p class="muted">${t('Change what a physical TV remote key does in LineUp. This does not change the browser remote.')}</p></div>
-      <${Details} rows=${[['HDMI-CEC', device.cec ? message(device.cec) : t('Not checked yet')], [t('Last TV remote key'), remoteLabels.get(remote) || remote || t('None received')]]} />
+      <${Details} rows=${[
+        ...(!android ? [['HDMI-CEC', device.cec ? message(device.cec) : t('Not checked yet')]] : []),
+        [t('Last TV remote key'), remoteLabels.get(remote) || remote || t('None received')],
+      ]} />
       <form class="settings-form" onSubmit=${async (event) => {
         event.preventDefault();
         const remote_map = { ...map };
@@ -330,7 +353,7 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
         <${SelectField} label=${t('Action')} value=${selectedMapping} options=${[['', t('Use original action')], ...remoteActions, ['previous_track', t('Previous clip (skip restart)')]]} update=${setRemoteTarget} />
         <button type="submit" disabled=${!connected || selectedMapping === defaultMapping}><${Icon} name="check" />${t('Apply mapping')}</button>
       </form>
-      <p class="muted">${cecSetupHint(device.cec)}</p>
+      <p class="muted">${android ? androidRemoteHint() : cecSetupHint(device.cec)}</p>
       <div><button type="button" onClick=${showDiagnostics}>${t('Open hardware diagnostics')} <${Icon} name="arrow" /></button></div>
     </section>
     </div>

@@ -19,7 +19,8 @@ install -Dm644 "$root/packaging/systemd/lineup.dnssd" "$dest/usr/share/lineup/li
 install -Dm644 "$root/web/lineup.svg" "$dest/usr/share/lineup/lineup.svg"
 install -Dm644 "$root/README.md" "$dest/usr/share/doc/lineup/README.md"
 install -Dm644 "$root/GUIDE.md" "$dest/usr/share/doc/lineup/GUIDE.md"
-for image in tv.jpg controller.png; do
+install -Dm644 "$root/ANDROID.md" "$dest/usr/share/doc/lineup/ANDROID.md"
+for image in controller.png tv-video.jpg android-video.png tv.jpg android.png; do
     install -Dm644 "$root/screenshots/$image" "$dest/usr/share/doc/lineup/screenshots/$image"
 done
 install -Dm644 "$root/CHANGELOG.md" "$dest/usr/share/doc/lineup/CHANGELOG.md"

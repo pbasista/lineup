@@ -103,6 +103,22 @@ export function OptionButtons({ label, value, options, disabled, update }) {
   </div>`;
 }
 
+function VideoOptionPicker({ label, groupLabel = label, value, options, connected, update }) {
+  return html`<div class="field video-option"><span aria-hidden="true">${label}</span>
+    <${OptionButtons} label=${groupLabel} value=${value === true} options=${options} disabled=${!connected} update=${update} />
+  </div>`;
+}
+
+const dynamicRangeOptions = [[false, t('Auto')], [true, t('SDR only')]];
+export function DynamicRangePicker({ preferSdr, connected, update }) {
+  return html`<${VideoOptionPicker} label=${t('Dynamic range')} value=${preferSdr} options=${dynamicRangeOptions} ...${{ connected, update }} />`;
+}
+
+const videoPriorityOptions = [[false, t('Resolution')], [true, t('Frame rate')]];
+export function VideoPriorityPicker({ preferFps, connected, update }) {
+  return html`<${VideoOptionPicker} label=${t('Prefer')} groupLabel=${t('video priority')} value=${preferFps} options=${videoPriorityOptions} ...${{ connected, update }} />`;
+}
+
 export function LiveBadge({ still }) {
   return still
     ? html`<span class="tag tag-warn still-badge"><${Icon} name="photo" />${t('Not live')}</span>`

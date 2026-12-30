@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -10,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{
     network::{PublicDns, SUBTITLE_HOST, subtitle_url},
-    text,
+    youtube::policy::{TextStyle, captions},
 };
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -28,97 +27,11 @@ static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
         .build()
 });
 
-pub(super) fn language_tag(tag: &str) -> Option<&str> {
-    let mut parts = tag.split('-');
-    let primary = parts.next()?;
-    (tag.len() <= 48
-        && (2..=8).contains(&primary.len())
-        && primary.bytes().all(|b| b.is_ascii_alphabetic())
-        && parts.all(|part| {
-            !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_alphanumeric())
-        }))
-    .then_some(tag)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
-    Manual,
-    Automatic,
-    Translated,
-}
-
 pub(super) fn tracks(info: &Value, id: &str) -> Vec<Value> {
-    let mut tracks = BTreeMap::new();
-    for (field, automatic) in [("subtitles", false), ("automatic_captions", true)] {
-        let Some(languages) = info[field].as_object() else {
-            continue;
-        };
-        for (tag, variants) in languages {
-            // yt-dlp also lists the original automatic track under a second, -orig key.
-            let tag = if automatic {
-                tag.strip_suffix("-orig").unwrap_or(tag)
-            } else {
-                tag
-            };
-            let Some(tag) = language_tag(tag) else {
-                continue;
-            };
-            let lang = tag.to_ascii_lowercase();
-            for variant in variants.as_array().into_iter().flatten() {
-                if variant["ext"] != "vtt" {
-                    continue;
-                }
-                let Some(url) = variant["url"]
-                    .as_str()
-                    .and_then(|url| subtitle_url(url, Some(id)))
-                else {
-                    continue;
-                };
-                let kind = if !automatic {
-                    Kind::Manual
-                } else if url.query_pairs().any(|(name, _)| name == "tlang") {
-                    Kind::Translated
-                } else {
-                    Kind::Automatic
-                };
-                let entries = tracks.entry(kind).or_insert_with(BTreeMap::new);
-                if !entries.contains_key(lang.as_str()) {
-                    // Each language can have equivalent entries from several player clients.
-                    let name = text(&variant["name"], 96);
-                    let name = if kind == Kind::Automatic {
-                        [" (Original)", " (auto-generated)"]
-                            .into_iter()
-                            .find_map(|suffix| name.strip_suffix(suffix))
-                            .unwrap_or(&name)
-                    } else {
-                        &name
-                    };
-                    let name = if name.is_empty() || name.contains("://") {
-                        tag
-                    } else {
-                        name
-                    };
-                    let (kind_id, suffix) = match kind {
-                        Kind::Manual => ("manual", ""),
-                        Kind::Automatic => ("auto", " (automatic)"),
-                        Kind::Translated => ("translated", " (auto-translated)"),
-                    };
-                    entries.insert(
-                        lang.clone(),
-                        json!({
-                            "id": format!("sub_{kind_id}_{lang}"),
-                            "label": format!("{name}{suffix}"),
-                            "url": url.as_str(),
-                        }),
-                    );
-                }
-            }
-        }
-    }
-    tracks
-        .into_values()
-        .flat_map(BTreeMap::into_values)
-        .collect()
+    captions([info], id, TextStyle::Plain, usize::MAX,
+        |url, id| subtitle_url(url, Some(id)),
+        |kind, _, lang, label, url| json!({"id": format!("sub_{}_{lang}", kind.name()), "label":label, "url":url}),
+    )
 }
 
 fn webvtt(bytes: &[u8]) -> bool {

@@ -6,6 +6,7 @@ pub(crate) mod cpu;
 mod decode;
 pub(crate) mod linux;
 mod va;
+pub(crate) mod verify;
 
 use std::{
     path::Path,
@@ -264,7 +265,7 @@ fn drm_yu12(display: &linux::Display, player: Option<&Path>) -> bool {
     display.bcm2835_hdmi
         && player
             .and_then(Path::file_name)
-            .is_some_and(|name| name == "mpv-lineup-yu12")
+            .is_some_and(|name| name == "mpv-drm-yu12")
 }
 
 fn snapshot() -> (Value, String, Option<std::path::PathBuf>) {
@@ -333,7 +334,7 @@ mod tests {
 
     #[test]
     fn native_planar_output_requires_target_hdmi_and_patched_player() {
-        let patched = Some(Path::new("/usr/bin/mpv-lineup-yu12"));
+        let patched = Some(Path::new("/usr/bin/mpv-drm-yu12"));
         let mut display = linux::Display::default();
         assert!(!drm_yu12(&display, patched));
 
@@ -342,7 +343,7 @@ mod tests {
         assert!(!drm_yu12(&display, Some(Path::new("/usr/bin/mpv"))));
         assert!(!drm_yu12(
             &display,
-            Some(Path::new("/opt/mpv-lineup-yu12/mpv"))
+            Some(Path::new("/opt/mpv-drm-yu12/mpv"))
         ));
         assert!(!drm_yu12(&display, None));
     }

@@ -7,7 +7,7 @@ import { message, t } from './i18n.js';
 /** @typedef {{label:string, client:string, at:number, change_id:string}} Change */
 /** @typedef {{current?: string|null, repeat: 'off'|'one'|'all', repeats: number, repeat_limit: number, reshuffle: boolean}} Playback */
 /** @typedef {{timestamp:number, quick:boolean, retained:boolean, recommended:'video'|'audio', max_height:number, fps:number, recommended_codec?:string|null, tests:object[]}} PlaybackTest */
-/** @typedef {{revision?: number, queue?: Item[], current?: string|null, playlists?: Playlist[], active_playlist?:string, playback?:Record<string, Playback>, history?:{token:string, undo:Change[], redo:Change[]}, settings?: object, player?: object, device?: object, benchmark_history?:PlaybackTest[], benchmark_running?:boolean, benchmark_error?:string, cache?: object, cache_downloads?: Record<string, CachedMedia>, tools?: object, message?: string, imports?: object[], segments?: object[], undo_skip?: boolean, remote?: string, base_url?: string}} Snapshot */
+/** @typedef {{revision?: number, queue?: Item[], current?: string|null, playlists?: Playlist[], active_playlist?:string, playback?:Record<string, Playback>, history?:{token:string, undo:Change[], redo:Change[]}, settings?: object, player?: object, device?: object, benchmark_history?:PlaybackTest[], benchmark_running?:boolean, benchmark_error?:string, cache?: object, cache_downloads?: Record<string, CachedMedia>, tools?: object, message?: string, imports?: object[], segments?: object[], undo_skip?: boolean, remote?: string, version?: string, hostname?: string|null, local_hostname?: string|null, base_url?: string, address?: string}} Snapshot */
 /** @typedef {{id: string, name: string, address: string}} Client */
 /** @typedef {{id: number, at: number, client: Client, text: string, error: boolean, change_id?: string}} ActivityEntry */
 /** @typedef {{snapshot: Snapshot, connection: 'connecting'|'live'|'offline', receivedAt: number, clients: Client[], selfId: string|null, activity: ActivityEntry[]}} ControllerState */
@@ -320,7 +320,7 @@ export function useController() {
     snapshot: {}, connection: 'connecting', receivedAt: 0, clients: [], selfId: null, activity: [],
   }));
   useEffect(() => subscribeController(setState), []);
-  const ready = state.connection === 'live' && state.snapshot.tools?.status === 'ready';
+  const ready = state.connection === 'live' && state.snapshot.device?.android !== true && state.snapshot.tools?.status === 'ready';
   useEffect(() => {
     if (!ready) return;
     // Start the interpreter while the user is choosing a link. Never send

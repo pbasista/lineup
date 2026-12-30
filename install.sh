@@ -3,13 +3,14 @@
 set -euo pipefail
 export LC_ALL=C
 export PATH="$PATH:/usr/sbin:/sbin"
-version=0.1.2
+version=0.2.0
 
 info() { printf '%s\n' "$*" >&2; }
 die() { info "LineUp: $*"; exit 1; }
 usage() {
     cat <<'HELP'
 Usage: bash install.sh [--dry-run] [--source DIR] [--lan IP | --local] [--manual]
+                       [--pi-acceleration auto|yes|no]
        bash install.sh [--dry-run] --dependencies-only
        bash install.sh [--dry-run] [--source DIR] --destdir DIR
 
@@ -19,6 +20,10 @@ for the current user instead, without automatic startup.
   --lan IP             Use this computer's private IPv4 address on a trusted LAN.
   --local              Skip the LAN prompt. Keep existing settings or use localhost.
   --manual             Install in ~/.local/bin without enabling a service.
+  --pi-acceleration MODE
+                       Optional Arch Linux ARM 64-bit packages on a supported Pi 3:
+                       auto (default) asks on a terminal, yes opts in, no skips.
+                       Skipped for manual, dependency-only and staging installs.
   --source DIR         Build from a trusted local LineUp checkout instead.
   --dependencies-only  Install runtime requirements only, e.g. for a desktop.
   --destdir DIR        Stage files without sudo, package changes or service startup.
@@ -34,11 +39,15 @@ as_root() {
     fi
 }
 
+download_status() {
+    curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --location --silent --show-error \
+        --connect-timeout 15 --retry 2 --output "$2" --write-out '%{http_code}' "$1"
+}
+
 # A missing release is different from a broken connection or server failure.
 fetch() {
     local status
-    status=$(curl -q --proto '=https' --tlsv1.2 --location --silent --show-error \
-        --connect-timeout 15 --retry 2 --output "$2" --write-out '%{http_code}' "$1") ||
+    status=$(download_status "$1" "$2") ||
         die "Could not download $1. Check your internet connection and CA certificates."
     case $status in
         200) ;;
@@ -231,17 +240,22 @@ check_payload() {
     [[ $actual == "lineup $version" ]] || die "Unexpected LineUp version (expected lineup $version)."
 }
 
-verify_release() {
-    local name="lineup-$version-linux-$arch" archive checksum
-    archive=$name.tar.gz
+checksum_record() {
     # Feed only one exact filename to sha256sum, never arbitrary manifest paths.
-    checksum=$(awk -v target="$archive" '
+    awk -v target="$2" '
         substr($0, 67) == target {
             if (++found > 1 || substr($0, 1, 64) !~ /^[0-9a-f]+$/ || substr($0, 65, 2) != "  ") exit 1
             print
         }
         END { if (!found) exit 1 }
-    ' "$work/SHA256SUMS") || die "Invalid SHA256SUMS or missing checksum for $archive."
+    ' "$1"
+}
+
+verify_release() {
+    local name="lineup-$version-linux-$arch" archive checksum
+    archive=$name.tar.gz
+    checksum=$(checksum_record "$work/SHA256SUMS" "$archive") ||
+        die "Invalid SHA256SUMS or missing checksum for $archive."
     (cd -- "$work" && printf '%s\n' "$checksum" | sha256sum --check --strict --status) ||
         die "SHA-256 verification failed for $archive."
     tar --no-same-owner --no-same-permissions -xzf "$work/$archive" -C "$work" -- "$name" ||
@@ -306,6 +320,235 @@ build_source() {
     check_payload
 }
 
+# Check both DT identities: the Pi Zero 2 also has a BCM2837-compatible SoC.
+pi_board_supported() {
+    local key soc=0 board=0
+    [[ $1 == aarch64 && -r $3 ]] || return 1
+    case "$2" in archarm|archlinuxarm) ;; *) return 1 ;; esac
+    while IFS= read -r -d '' key; do
+        case "$key" in
+            brcm,bcm2837) soc=1 ;;
+            raspberrypi,3-model-b|raspberrypi,3-model-b-plus|raspberrypi,3-model-a-plus) board=1 ;;
+        esac
+    done < "$3"
+    ((soc && board))
+}
+
+pi_stock_version() {
+    local query
+    # Unlike Arch Linux, Arch Linux ARM's stock kernel lacks a pkgbase file.
+    [[ -f $1/modules.builtin ]] &&
+        [[ $(pacman -Qqo -- "$1/modules.builtin" 2>/dev/null) == linux-aarch64 ]] &&
+        query=$(pacman -Q -- linux-aarch64 2>/dev/null) || return 1
+    printf '%s\n' "${query#linux-aarch64 }"
+}
+
+pi_vchiq_ready() {
+    local audio="$1/bus/vchiq-bus/devices/bcm2835-audio"
+    [[ -d $audio ]] &&
+        [[ $(realpath -e -- "$audio/../driver" 2>/dev/null) == "$1/bus/platform/drivers/bcm2835_vchiq" ]]
+}
+
+pi_decoder_conflict() {
+    local sys=$1 release=$2 path module
+    for path in "$sys"/bus/vchiq-bus/devices/{bcm2835-codec,vcsm-cma}; do
+        [[ ! -e $path && ! -L $path ]] || return 0
+    done
+    for module in bcm2835_codec vc_sm_cma bcm2835_codec_external; do
+        [[ -d $sys/module/$module ]] || modinfo -k "$release" "$module" >/dev/null 2>&1 || continue
+        return 0
+    done
+    for path in "$sys"/class/video4linux/video*/name; do
+        [[ -r $path ]] || continue
+        case $(<"$path") in bcm2835-codec*|rpivid*) return 0 ;; esac
+    done
+    return 1
+}
+
+pi_local_decoder_setup() {
+    local root=$1 path dir
+    for path in "$root"/usr/src/bcm2835-codec-external-* "$root"/var/lib/dkms/bcm2835-codec-external; do
+        [[ ! -e $path && ! -L $path ]] || return 0
+    done
+    if has_tools dkms && [[ -n $(dkms status -m bcm2835-codec-external 2>/dev/null) ]]; then return 0; fi
+    for dir in "$root"/{etc,run,usr/local/lib,usr/lib}/systemd/system; do
+        for path in "$dir"/bcm2835-codec.service{,.d}; do
+            [[ ! -e $path && ! -L $path ]] || return 0
+        done
+    done
+    return 1
+}
+
+pi_headers_ready() {
+    local modules=$1 release=$2 kernel_version=$3 installed candidate
+    if installed=$(pacman -Q -- linux-aarch64-headers 2>/dev/null); then
+        [[ $installed == "linux-aarch64-headers $kernel_version" &&
+            -s $modules/build/Makefile && -s $modules/build/.config && -s $modules/build/Module.symvers &&
+            -r $modules/build/include/config/kernel.release &&
+            $(<"$modules/build/include/config/kernel.release") == "$release" &&
+            $(pacman -Qqo -- "$modules/build/Makefile" 2>/dev/null) == linux-aarch64-headers ]]
+    else
+        # A missing header package may be added, but never replace a local
+        # build directory or install headers for a kernel we are not running.
+        [[ ! -e $modules/build && ! -L $modules/build ]] &&
+            candidate=$(pacman -Sp --print-format '%n %v' -- "linux-aarch64-headers=$kernel_version" 2>/dev/null) &&
+            grep -Fxq "linux-aarch64-headers $kernel_version" <<< "$candidate"
+    fi
+}
+
+pi_kernel_ready() {
+    local sys=$1 modules=$2 release=$3 kernel_version=$4
+    local why
+    if ! has_tools modinfo || [[ ! -r /proc/sys/kernel/modules_disabled || $(</proc/sys/kernel/modules_disabled) != 0 ]]; then
+        why='Kernel module loading is unavailable.'
+    elif pi_decoder_conflict "$sys" "$release" || pi_local_decoder_setup ''; then
+        why='A decoder, shared-memory driver or local decoder setup already exists; keeping it.'
+    elif ! pi_vchiq_ready "$sys"; then
+        why='The stock VCHIQ supplier is not ready.'
+    elif ! pi_headers_ready "$modules" "$release" "$kernel_version"; then
+        why="Matching linux-aarch64-headers ($kernel_version) are not available for $release."
+    elif pacman -Qq -- dkms >/dev/null 2>&1; then
+        has_tools dkms || why='The installed dkms package is not working.'
+    elif ! pacman -Sp -- dkms >/dev/null 2>&1; then
+        why='DKMS cannot be installed from the configured repositories.'
+    fi
+    if [[ -n ${why:-} ]]; then info "Skipping the Pi decoder: $why"; return 1; fi
+}
+
+pi_verify_package() {
+    local file=$1 manifest=$2 package=$3 pkgversion=$4 checksum identity name=${1##*/}
+    checksum=$(checksum_record "$manifest" "$name") ||
+        { info "Invalid SHA256SUMS or missing checksum for $name."; return 1; }
+    (cd -- "${file%/*}" && printf '%s\n' "$checksum" | sha256sum --check --strict --status) ||
+        { info "SHA-256 verification failed for $name."; return 1; }
+    identity=$(pacman -Qip -- "$file" | awk '/^(Name|Version|Architecture)[ \t]*:/ {
+        sub(/^[^:]*:[ \t]*/, ""); print
+    }') || return 1
+    [[ $identity == "$package"$'\n'"$pkgversion"$'\n'aarch64 ]] ||
+        { info "Unexpected package identity for $name (expected $package $pkgversion aarch64)."; return 1; }
+}
+
+pi_additive_plan() {
+    local plan=$1 target=$2 expected_version=$3 kernel_version=$4 package planned_version found=0
+    while read -r package planned_version; do
+        [[ -n $package && -n $planned_version ]] || return 1
+        if [[ $package == "$target" && $planned_version == "$expected_version" ]]; then found=1; fi
+        if [[ -n $kernel_version && $package == linux-aarch64-headers && $planned_version != "$kernel_version" ]]; then
+            return 1
+        fi
+        # Do not let -U pull in partial upgrades or downgrades of dependencies.
+        if pacman -Qq -- "$package" >/dev/null 2>&1; then return 1; fi
+    done <<< "$plan"
+    ((found))
+}
+
+pi_install_package() {
+    local package=$1 tag=$2 kernel_version=${3:-} pkgversion=${2#v}
+    local url="https://github.com/pbasista/$package/releases/download/$tag"
+    local dir="$work/$package" name="$package-$pkgversion-aarch64.pkg.tar.zst"
+    local asset status plan
+    mkdir -- "$dir" || return 1
+    for asset in SHA256SUMS "$name"; do
+        if ! status=$(download_status "$url/$asset" "$dir/$asset") || [[ $status != 200 ]]; then
+            info "Could not download $package $tag $asset${status:+ (HTTP $status)}."
+            return 1
+        fi
+    done
+    pi_verify_package "$dir/$name" "$dir/SHA256SUMS" "$package" "$pkgversion" || return 1
+    if ! plan=$(pacman -Up --needed --print-format '%n %v' -- "$dir/$name") ||
+        ! pi_additive_plan "$plan" "$package" "$pkgversion" "$kernel_version"; then
+        info "A safe add-only transaction is not available for $package. Check package dependencies and update the system with pacman -Syu if needed."
+        return 1
+    fi
+    # -U adds verified local packages and uses the existing sync databases.
+    # With no -y or -u, pacman does not refresh or select replacements, and
+    # --noconfirm declines package removals prompted by conflicts.
+    as_root /usr/bin/pacman -U --needed --noconfirm -- "$dir/$name"
+}
+
+pi_activate_decoder() {
+    # A successful pacman transaction does not imply a successful DKMS hook.
+    # Do not enable a broken unit or let it race the player's first scan.
+    local release=$1 module
+    module=$(modinfo -k "$release" -F filename bcm2835_codec_external 2>/dev/null) &&
+        [[ $module == */"$release"/updates/dkms/bcm2835-codec-external.ko* ]] || return 1
+    as_root /usr/bin/systemctl enable --now bcm2835-codec.service || return 1
+    [[ -d /sys/module/bcm2835_codec_external ]] || return 1
+    if has_tools udevadm; then udevadm settle --timeout=5 || :; fi
+}
+
+pi_acceleration() {
+    local PATH=/usr/bin:/bin:/usr/sbin:/sbin sys=/sys release modules kernel_version reply help package
+    local player=mpv-drm-yu12 decoder=bcm2835-codec-dkms
+    local -a additions=()
+    [[ $pi_mode != no ]] || return 0
+    if [[ $manager != pacman ]] || ! pi_board_supported "$arch" "$distro" "$sys/firmware/devicetree/base/compatible"; then
+        if [[ $pi_mode == yes ]]; then info 'Skipping optional Pi packages: requires a Pi 3 with 64-bit Arch Linux ARM.'; fi
+        return 0
+    fi
+    release=$(uname -r)
+    modules=/usr/lib/modules/$release
+    if ! kernel_version=$(pi_stock_version "$modules"); then
+        info 'Skipping optional Pi packages: boot the stock Arch Linux ARM linux-aarch64 kernel first.'
+        return 0
+    fi
+    if [[ $pi_mode == auto && ! -t 0 ]] && ((!dry_run)); then
+        info 'Skipping optional Pi packages without a terminal. Use --pi-acceleration yes to opt in.'
+        return 0
+    fi
+    if ((!dry_run)); then
+        if ! help=$("$payload/usr/bin/lineup" --help) ||
+            ! grep -Eq '(^|[[:space:]])--verify-playback([[:space:]]|$)' <<< "$help"; then
+            info 'Skipping optional Pi packages: this LineUp payload does not support playback verification. Use an updated release or --source with a current checkout.'
+            return 0
+        fi
+    fi
+    if [[ -n $(pacman -Qu 2>/dev/null) ]]; then
+        info 'Skipping optional Pi packages: complete a full system update (pacman -Syu) and reboot if the kernel changed.'
+        return 0
+    fi
+    if ! pacman -Qq -- "$player" >/dev/null 2>&1; then
+        if [[ ! -e /usr/bin/$player && ! -L /usr/bin/$player ]]; then
+            additions+=("$player")
+        else
+            info "Skipping $player: keeping the existing /usr/bin/$player."
+        fi
+    fi
+    if ! pacman -Qq -- "$decoder" >/dev/null 2>&1 &&
+        pi_kernel_ready "$sys" "$modules" "$release" "$kernel_version"; then
+        additions+=("$decoder")
+    fi
+    ((${#additions[@]})) || return 0
+    if ((dry_run)); then
+        if [[ $pi_mode == auto ]]; then
+            info "Would offer these optional Pi packages on a terminal with a compatible payload: ${additions[*]}."
+        else
+            info "Would verify and install these optional Pi packages with a compatible payload: ${additions[*]}."
+        fi
+        return 0
+    fi
+    info "Recommended optional Pi packages: ${additions[*]}."
+    if [[ ${additions[-1]} == "$decoder" ]]; then
+        info 'The decoder can load a kernel module now and on future boots. This may install DKMS, matching headers and other dependencies.'
+    fi
+    info 'System mpv, existing driver packages, boot settings and clocks are not replaced.'
+    if [[ $pi_mode == auto ]]; then
+        read -r -p 'Install the optional Pi acceleration packages? [y/N] ' reply &&
+            [[ $reply == [Yy] || $reply == [Yy][Ee][Ss] ]] || return 0
+    fi
+    for package in "${additions[@]}"; do
+        if ! case "$package" in
+            "$player") pi_install_package "$player" v0.42.0-15 ;;
+            "$decoder") pi_install_package "$decoder" v1.0-1 "$kernel_version" ;;
+        esac; then
+            info "Could not install optional $package; continuing with the base LineUp installation."
+        elif [[ $package == "$decoder" ]]; then
+            pi_activate_decoder "$release" ||
+                info 'Decoder package installed but not active. Check dkms status and journalctl -u bcm2835-codec.service.'
+        fi
+    done
+}
+
 service_available() {
     local tool
     [[ -d /run/systemd/system ]] || return 1
@@ -348,12 +591,16 @@ choose_lan() {
 }
 
 main() {
-    local mode=auto lan= dest= source_dir= dry_run=0 manual=0 payload arch distro manager elevate=
+    local mode=auto lan= dest= source_dir= dry_run=0 manual=0 payload arch distro manager elevate= pi_mode=auto
     while (($#)); do
         case $1 in
             --help|-h) usage; return ;;
             --dry-run) dry_run=1 ;;
             --manual) manual=1 ;;
+            --pi-acceleration)
+                case "${2:-}" in auto|yes|no) pi_mode=$2; shift ;;
+                    *) die 'Use --pi-acceleration auto, yes or no.' ;;
+                esac ;;
             --source)
                 [[ -d ${2:-} ]] || die 'Give --source a trusted checkout directory.'
                 source_dir=$(realpath -- "$2"); shift ;;
@@ -406,6 +653,7 @@ main() {
         fi
     fi
     if ((dry_run)); then
+        if [[ -z $dest ]] && ((!manual)); then pi_acceleration; fi
         if [[ -n $source_dir || $arch == native ]]; then
             if [[ -z $dest ]]; then install_build_dependencies; fi
             info "Would build LineUp $version from ${source_dir:-the GitHub source release}."
@@ -442,6 +690,7 @@ main() {
     if [[ -n $dest ]]; then
         "$payload/install.sh" --destdir "$dest"
     else
+        if ((!manual)); then pi_acceleration; fi
         if [[ $mode == auto ]]; then choose_lan; fi
         if ((manual)); then
             install_personal

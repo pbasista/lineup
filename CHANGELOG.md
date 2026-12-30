@@ -1,5 +1,16 @@
 # LineUp changelog
 
+## 0.2.0
+
+- Run LineUp directly on Android TV, phones and tablets with the [experimental Android APK](ANDROID.md#download-and-install). It requires Android 8 or later on ARMv7 or ARM64. Use the same browser controller as Linux, a remote or touch controls.
+- Play YouTube videos on Android with hardware decoding and HDR where supported. Select audio tracks and subtitles, skip SponsorBlock segments and download fully cached clips or their audio.
+- On Android, show Immich albums, play camera streams and control playback through compatible Kodi or Enigma2 remotes. LineUp uses the standard Kodi ports when available and reports Android TV standby status.
+- Android TV resumes video after standby if it was playing when the TV turned off. Manually paused clips stay paused.
+- Open the Android controller using the TV’s verified LAN DNS name as well as its IP address.
+- Choose whether YouTube playback favors resolution or frame rate on Linux and Android.
+- On Raspberry Pi 3 with 64-bit Arch Linux ARM, the installer offers optional H.264 decoding and optimized HDMI output. Run `lineup --verify-playback` to check local playback devices without waking the TV.
+- The controller identifies the player in the top bar. Select its version to open the corresponding GitHub release. The TV welcome screen shows the number of connected browser tabs.
+
 ## 0.1.2
 
 - Stop and resume clips and Immich albums without losing your place. Stop background music separately from a slideshow.
@@ -32,4 +43,4 @@
 - Test audio and video outputs, check hardware decoding, preview the TV and set an idle standby timer.
 - Control playback and TV power with compatible Kodi and Enigma2 remotes.
 
-See [installation](README.md#install-on-linux) and the [user guide](GUIDE.md).
+[Install on Linux](README.md#install-on-linux) · [Install on Android](README.md#install-on-android) · [User guide](GUIDE.md)

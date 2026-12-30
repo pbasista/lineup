@@ -172,6 +172,16 @@ impl Evidence {
     }
 }
 
+pub(in crate::hardware) fn smoke_detail(output: &Output) -> Option<&'static str> {
+    let mut evidence = Evidence::default();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for line in stdout.lines().chain(stderr.lines()) {
+        evidence.record(line, true);
+    }
+    evidence.unavailable.or(evidence.startup)
+}
+
 pub(super) struct Attempt<'a> {
     pub stateful: bool,
     pub sample: Option<Sample>,

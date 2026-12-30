@@ -1,12 +1,8 @@
-use std::sync::Arc;
-
 use serde_json::{Map, Value, json};
 
-use super::{RpcError, RpcResult};
-use crate::{
-    library::{number, text, youtube},
-    snapshot::Snapshot,
-    source,
+use super::{
+    RpcError, RpcResult,
+    backend::{Snapshot, linux_only, number, preferred_subtitle, queue, same_tracks, text, youtube},
 };
 
 pub(super) const VIDEO: u64 = 1;
@@ -77,7 +73,7 @@ pub(super) struct View<'a>(pub(super) &'a Snapshot);
 
 impl<'a> View<'a> {
     pub(super) fn queue(self) -> &'a [Value] {
-        list(self.0.queue())
+        list(queue(self.0))
     }
 
     pub(super) fn playlist(self) -> &'a str {
@@ -202,23 +198,32 @@ impl<'a> View<'a> {
 
     pub(super) fn subtitle_selection(self) -> Option<usize> {
         let tracks = self.options(Track::Subtitle);
-        self.track_index(Track::Subtitle).or_else(|| {
-            let (_, preferred) = source::preferred_subtitle(
-                &self.0["settings"]["subtitle_preferences"],
-                tracks.iter(),
-            )?;
-            tracks
-                .iter()
-                .position(|track| std::ptr::eq(track, preferred))
-        })
+        self.track_index(Track::Subtitle)
+            .or_else(|| {
+                let staged = self.0["tracks"]["subtitle_selected"].as_str()?;
+                tracks.iter().position(|track| track["id"] == staged)
+            })
+            .or_else(|| {
+                let (_, preferred) = preferred_subtitle(
+                    &self.0["settings"]["subtitle_preferences"],
+                    tracks.iter(),
+                )?;
+                tracks
+                    .iter()
+                    .position(|track| std::ptr::eq(track, preferred))
+            })
     }
 
     fn track(self, kind: Track, index: usize, track: &Value, current: bool) -> Value {
-        // IDs are audio_<language>_<role> or sub_<kind>_<language>.
-        let language = text(track, "id")
-            .split('_')
-            .nth(if kind == Track::Audio { 1 } else { 2 })
-            .unwrap_or("");
+        // Linux IDs are audio_<language>_<role> or sub_<kind>_<language>.
+        // Android can also report native track IDs without that structure.
+        let language = match text(track, "language") {
+            "" => text(track, "id")
+                .split('_')
+                .nth(if kind == Track::Audio { 1 } else { 2 })
+                .unwrap_or(""),
+            language => language,
+        };
         let mut info =
             json!({"index":index,"name":label(text(track, "label")),"language":language});
         if kind == Track::Audio {
@@ -361,7 +366,10 @@ pub(super) fn youtube_id(id: &str) -> bool {
 
 fn public_item(item: &Value) -> Option<&str> {
     let id = text(item, "id");
-    (youtube(item) && youtube_id(id)).then_some(id)
+    (youtube(item)
+        && youtube_id(id)
+        && !matches!(text(item, "status"), "private" | "deleted" | "unavailable"))
+    .then_some(id)
 }
 
 fn label(input: &str) -> String {
@@ -595,7 +603,7 @@ pub(super) fn notifications(
                         "subtitles",
                         "subtitleenabled",
                     ];
-                    if !old.0.same_field(new.0, "tracks") {
+                    if !same_tracks(old.0, new.0) {
                         for field in fields {
                             let props_before = old
                                 .player_properties(&[field])
@@ -626,7 +634,7 @@ pub(super) fn notifications(
         ));
     }
     if subscriptions.0[1]
-        && !Arc::ptr_eq(old.0.queue(), new.0.queue())
+        && !std::ptr::eq(queue(old.0), queue(new.0))
         && (old.0["revision"] != new.0["revision"] || old.playlist() != new.playlist())
     {
         playlist_notifications(old.queue(), new.queue(), &mut events);
@@ -675,6 +683,7 @@ fn playlist_notifications(old: &[Value], new: &[Value], out: &mut Vec<Value>) {
     }
 }
 
+linux_only! {
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,4 +815,5 @@ mod tests {
         subscriptions.set(&json!({"Player":false})).unwrap();
         assert!(notifications(&old, &new, 0.25, &subscriptions, &mut false).is_empty());
     }
+}
 }

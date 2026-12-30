@@ -1,10 +1,12 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::source::{self, SponsorSegment};
+use crate::{
+    playback::{SegmentMark, SkipPlay, SkipRange, category_bit, terminal},
+    source::{self, SponsorSegment},
+};
 
 // Owned by either the current selection or the single predicted successor.
 // Moving the job on selection also moves an already completed response.
@@ -47,26 +49,6 @@ impl Drop for Lookup {
 pub(super) enum Skip {
     Seek(f64),
     End,
-}
-
-#[derive(Serialize)]
-pub(super) struct SegmentMark {
-    start: f64,
-    end: f64,
-    category: &'static str,
-    skip: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub(super) struct SkipRange {
-    start: f64,
-    end: f64,
-}
-
-impl SkipRange {
-    fn contains(self, position: f64) -> bool {
-        self.start <= position && position < self.end
-    }
 }
 
 type Segments = Arc<[SponsorSegment]>;
@@ -133,8 +115,7 @@ pub(super) struct Skips {
     duration: f64,
     segments: Vec<SegmentMark>,
     ranges: Vec<SkipRange>,
-    suppressed: Option<f64>,
-    undo: Option<f64>,
+    play: SkipPlay,
 }
 
 impl Skips {
@@ -147,7 +128,7 @@ impl Skips {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.undo.is_some()
+        self.play.undo.is_some()
     }
 
     pub fn replace(&mut self, segments: impl Into<Segments>, categories: &Value) {
@@ -163,7 +144,12 @@ impl Skips {
     }
 
     pub fn configure(&mut self, categories: &Value) {
-        let categories = categories.as_array().map_or(&[][..], Vec::as_slice);
+        let enabled = categories
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .fold(0, |mask, category| mask | category_bit(category));
         self.segments.clear();
         self.ranges.clear();
         // Source segments are sorted by start. Only enabled categories can join skip ranges.
@@ -172,19 +158,16 @@ impl Skips {
                 continue;
             };
             let category = segment.category;
-            let skip = categories.iter().any(|c| c.as_str() == Some(category));
+            let skip = enabled & category_bit(category) != 0;
             self.segments.push(SegmentMark {
                 start,
                 end,
                 category,
                 skip,
             });
-            if skip {
-                if let Some(last) = self.ranges.last_mut().filter(|r| start <= r.end) {
-                    last.end = last.end.max(end);
-                } else {
-                    self.ranges.push(SkipRange { start, end });
-                }
+            let range = SkipRange { start, end };
+            if skip && !self.ranges.last_mut().is_some_and(|last| last.join(range)) {
+                self.ranges.push(range);
             }
         }
     }
@@ -192,6 +175,7 @@ impl Skips {
     pub fn playable_remaining(&self, position: f64, duration: f64) -> f64 {
         let remaining = (duration - position).max(0.);
         let suppressed = self
+            .play
             .suppressed
             .and_then(|target| self.containing(target))
             .filter(|range| range.contains(position));
@@ -210,25 +194,16 @@ impl Skips {
     }
 
     pub fn manual_seek(&mut self, position: f64) {
-        self.undo = None;
-        self.suppressed = Some(position);
+        self.play.manual_seek(position);
     }
 
     pub fn undo(&mut self) -> Option<f64> {
-        let position = self.undo.take()?;
-        self.suppressed = Some(position);
-        Some(position)
-    }
-
-    fn terminal(&self, end: f64) -> bool {
-        // There isn't enough playback left to settle a seek (including
-        // small differences between the extractor and demuxer durations).
-        self.duration - end <= 0.1
+        self.play.undo()
     }
 
     pub fn next_skip(&mut self, position: f64) -> Option<Skip> {
         let target = self.advance(position)?;
-        Some(if self.terminal(target) {
+        Some(if terminal(target, self.duration, 1.) {
             Skip::End
         } else {
             Skip::Seek(target)
@@ -240,14 +215,12 @@ impl Skips {
         // normal playback, which already handles advancing the queue.
         if self
             .containing(position)
-            .is_none_or(|r| self.terminal(r.end))
+            .is_none_or(|r| terminal(r.end, self.duration, 1.))
         {
             return position;
         }
         if let Some(end) = self.advance(position) {
-            // The first presented frame may round down inside the range.
-            // Don't reopen both streams again to skip a fraction of a frame.
-            self.suppressed = Some(position);
+            self.play.remember_start(position, end);
             end
         } else {
             position
@@ -255,23 +228,9 @@ impl Skips {
     }
 
     fn advance(&mut self, position: f64) -> Option<f64> {
-        if let Some(target) = self.suppressed {
-            if let Some(range) = self.containing(target) {
-                if range.contains(position) {
-                    return None;
-                }
-            } else if target - 0.35 <= position && position < target + 0.75 {
-                // A manual seek can precede the segment response or land just inside its range.
-                if self.containing(position).is_some() {
-                    self.suppressed = Some(position);
-                }
-                return None;
-            }
-            self.suppressed = None;
-        }
-        let range = self.containing(position)?;
-        self.undo = Some(position);
-        Some(range.end)
+        let ranges = &self.ranges;
+        self.play
+            .advance(position, 1., |position| ranges.iter().copied().find(|r| r.contains(position)))
     }
 }
 

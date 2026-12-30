@@ -1678,6 +1678,63 @@ async fn replays_the_best_measured_complete_track_under_the_ceiling() {
 }
 
 #[tokio::test]
+async fn offline_replay_prioritizes_nominal_fps_without_exceeding_decode_limits() {
+    use crate::source::VideoPolicy;
+
+    let fixture = Fixture::new(Mode::Ranges).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = fixture.open(&dir).await;
+    let client = client();
+    for (format, height, width, fps, codec) in [
+        ("large", 2160, 3840, 30.0, "avc1"),
+        ("smooth", 1080, 1920, 60.0, "vp09.00"),
+        ("large-smooth", 2160, 3840, 59.94, "vp09.00"),
+    ] {
+        let mut track = fixture.track(format, height);
+        track["width"] = json!(width);
+        track["fps"] = json!(fps);
+        track["codec"] = json!(codec);
+        track["audio_codec"] = json!("mp4a.40.2");
+        let media = cache
+            .prepare("variants", json!({"video":track}), None)
+            .await
+            .unwrap();
+        let url = media["video"]["url"].as_str().unwrap();
+        assert_eq!(fetch(&client, url, "bytes=0-").await.1.as_ref(), DATA);
+        writers_done(&cache).await;
+        cache.release("variants").await;
+    }
+    cache.shutdown().await.unwrap();
+    drop(cache);
+    drop(fixture);
+    let cache = Cache::open(dir.path().join("cache")).await.unwrap();
+    cache.configure(20, 0).await;
+
+    let mut device = json!({
+        "display":true, "recommended":"video", "display_refresh":59.94,
+        "codecs":[{"name":"h264","status":"verified","hardware":true,"height":2160,"fps":30},
+            {"name":"vp9","status":"verified","hardware":false,"height":1080,"fps":60}]
+    });
+    let replay = async |mode, device: &Value| {
+        let policy = VideoPolicy::new(&Value::Null, device).unwrap();
+        let hit = cache
+            .lookup("variants", mode, move |_, track| {
+                policy.track_priority(track)
+            })
+            .await
+            .unwrap();
+        cache.release("variants").await;
+        hit["video"]["format"].clone()
+    };
+    assert_eq!(replay(Replay::Video, &device).await, "large");
+    assert_eq!(replay(Replay::VideoFps, &device).await, "smooth");
+    device["codecs"][1]["height"] = json!(2160);
+    assert_eq!(replay(Replay::VideoFps, &device).await, "large-smooth");
+    device["display_refresh"] = json!(50);
+    assert_eq!(replay(Replay::VideoFps, &device).await, "large");
+}
+
+#[tokio::test]
 async fn recovers_abandoned_and_truncated_files_and_forwards_on_disk_error() {
     let fixture = Fixture::new(Mode::Ranges).await;
     let dir = tempfile::tempdir().unwrap();

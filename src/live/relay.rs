@@ -1,5 +1,5 @@
 //! A playback-scoped loopback endpoint keeps credentials, signed camera URLs
-//! and HTSP tickets out of mpv. Only manifest text is buffered, never footage.
+//! and HTSP tickets out of the media player. Forward footage without caching.
 use std::{
     collections::VecDeque,
     net::{IpAddr, Ipv4Addr},
@@ -25,6 +25,9 @@ pub(crate) type Relay = DropGuard;
 const MAX_MANIFEST: usize = 512 * 1024;
 const MAX_REFERENCES: usize = 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const PROBE_GRACE: Duration = Duration::from_secs(3);
+const HLS_MIME: &str = "application/vnd.apple.mpegurl";
 
 struct Session {
     root: Url,
@@ -32,6 +35,8 @@ struct Session {
     authority: String,
     client: reqwest::Client,
     cancel: CancellationToken,
+    // Give the first reader the same open stream used for type detection.
+    initial: Mutex<Option<Response<Body>>>,
     // Do not grow with an indefinitely sliding HLS window.
     links: Mutex<VecDeque<(String, Url)>>,
 }
@@ -46,7 +51,17 @@ fn handle(url: &Url) -> String {
     format!("{:032x}.{extension}", rand::random::<u128>())
 }
 
-pub(super) async fn start(root: Url, address: IpAddr) -> Result<(String, Relay)> {
+fn hls_path(url: &Url) -> bool {
+    url.path()
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("m3u8"))
+}
+
+pub(super) async fn start(
+    root: Url,
+    address: IpAddr,
+    detect_type: bool,
+) -> Result<(String, Relay, bool)> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .referer(false)
@@ -61,14 +76,37 @@ pub(super) async fn start(root: Url, address: IpAddr) -> Result<(String, Relay)>
     let handle = handle(&root);
     let endpoint = format!("http://{authority}/{handle}");
     let cancel = CancellationToken::new();
+    let mut hls = hls_path(&root);
     let session = Arc::new(Session {
         root,
         handle,
         authority,
         client,
         cancel: cancel.clone(),
+        initial: Mutex::default(),
         links: Mutex::default(),
     });
+    if detect_type && !hls {
+        // Media3 needs a source type before preparing. Many cameras have no
+        // filename extension or serve their playlist as application/octet-stream.
+        let response = timeout(
+            PROBE_TIMEOUT,
+            session.forward(session.root.clone(), HeaderMap::new()),
+        )
+        .await
+        .context("Timed out opening the live stream")?
+        .map_err(|_| anyhow::anyhow!("Could not open the live stream"))?;
+        hls = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v == HLS_MIME);
+        *session.initial.lock().unwrap() = Some(response);
+        let session = session.clone();
+        tokio::spawn(async move {
+            let _ = timeout(PROBE_GRACE, session.cancel.cancelled()).await;
+            session.initial.lock().unwrap().take();
+        });
+    }
     let router = Router::new()
         .route("/{handle}", get(serve))
         .with_state(session);
@@ -78,7 +116,7 @@ pub(super) async fn start(root: Url, address: IpAddr) -> Result<(String, Relay)>
             .with_graceful_shutdown(stop)
             .await;
     });
-    Ok((endpoint, cancel.drop_guard()))
+    Ok((endpoint, cancel.drop_guard(), hls))
 }
 
 impl Session {
@@ -194,10 +232,7 @@ impl Session {
             }
             first = prefix.freeze();
         }
-        if mime.contains("mpegurl")
-            || url.path().to_ascii_lowercase().ends_with(".m3u8")
-            || first.starts_with(MAGIC)
-        {
+        if mime.contains("mpegurl") || hls_path(&url) || first.starts_with(MAGIC) {
             // A read timeout alone does not bound a playlist dripped out over
             // many small chunks. Footage below still streams without a deadline.
             let manifest = timeout(READ_TIMEOUT, async {
@@ -229,7 +264,7 @@ impl Session {
                 "Expected a live HLS stream"
             );
             return Ok(response
-                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .header(header::CONTENT_TYPE, HLS_MIME)
                 .body(Body::from(self.rewrite(&url, manifest)?))?);
         }
         for h in [
@@ -298,6 +333,15 @@ async fn serve(
         return Err(StatusCode::FORBIDDEN);
     }
     let url = session.lookup(&handle).ok_or(StatusCode::NOT_FOUND)?;
+    if session.cancel.is_cancelled() {
+        return Err(StatusCode::GONE);
+    }
+    if handle == session.handle
+        && !headers.contains_key(header::RANGE)
+        && let Some(initial) = session.initial.lock().unwrap().take()
+    {
+        return Ok(initial);
+    }
     tokio::select! { biased;
         () = session.cancel.cancelled() => Err(StatusCode::GONE),
         result = session.forward(url, headers) => result.map_err(|_|StatusCode::BAD_GATEWAY),
@@ -307,6 +351,36 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn extensionless_hls_type_probe_keeps_the_first_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = Url::parse(&format!("http://{}/live", listener.local_addr().unwrap())).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let routes = Router::new().route("/live", get({
+            let hits = hits.clone();
+            move || async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nclip.ts\n"
+            }
+        }));
+        let upstream = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let (endpoint, _lease, hls) = start(root, Ipv4Addr::LOCALHOST.into(), true).await.unwrap();
+        assert!(hls);
+        let player = reqwest::Client::builder().no_proxy().build().unwrap();
+        let playlist = player
+            .get(endpoint)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(playlist.lines().last().unwrap().starts_with("http://127.0.0.1:"));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        upstream.abort();
+    }
 
     #[tokio::test]
     async fn hls_camera_credentials_are_scoped_and_sessions_expire() {
@@ -327,7 +401,7 @@ mod tests {
             }))
             .route("/private",get(|| async {"#EXTM3U\n#EXT-X-TARGETDURATION:5\nhttp://169.254.169.254/file.ts\n"}));
         let upstream = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let (endpoint, lease) = start(root, Ipv4Addr::LOCALHOST.into()).await.unwrap();
+        let (endpoint, lease, _) = start(root, Ipv4Addr::LOCALHOST.into(), false).await.unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let playlist = http
             .get(&endpoint)

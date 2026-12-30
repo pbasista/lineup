@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
-use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -14,13 +13,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use include_dir::{Dir, include_dir};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, Semaphore, mpsc, oneshot, watch};
 
 use crate::{
     controller::Request as PlaybackRequest,
-    library::{LIMIT, MAX_SLEEP_SECONDS},
+    identity::valid_dns_name,
+    library::LIMIT,
+    settings::MAX_SLEEP_SECONDS,
     snapshot::Snapshot,
     source::{PlaylistMetadata, PreviewMetadata},
 };
@@ -34,14 +35,21 @@ mod photos;
 mod playable;
 mod ratings;
 
-pub(crate) use activity::Activity;
-use activity::{Action, Actor};
+#[path = "shared/http.rs"]
+mod http_policy;
+#[path = "shared/presence.rs"]
+mod presence;
+use activity::Action;
+use http_policy::{ApiError, Budget, HttpResult, check_key, single_header, valid_key};
+pub(crate) use presence::Activity;
+use presence::{
+    Actor, ClientConnection, Clients, claimed_client, client_name, finish_sse_frame, sse_frame,
+};
 
 pub(crate) static WEB: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web");
 const BODY_LIMIT: usize = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_HEARTBEAT: Duration = Duration::from_secs(15);
-const EVENT_CLIENT_LIMIT: usize = 32;
 const PREVIEW_CACHE_LIMIT: usize = 128;
 const PREVIEW_WAIT: Duration = Duration::from_millis(2500);
 static PREVIEW_SLOTS: Semaphore = Semaphore::const_new(4);
@@ -54,27 +62,12 @@ static PLAYLIST_PREVIEWS: PreviewCache<PlaylistMetadata> = PreviewCache {
 
 type Commands = mpsc::Sender<crate::controller::Command>;
 type Snapshots = watch::Receiver<Arc<Snapshot>>;
-type HttpResult<T> = Result<T, ApiError>;
 
 #[derive(Clone)]
 pub(crate) struct AllowedHosts {
     address: SocketAddr,
     dns: Option<Arc<str>>,
     device_names: Arc<[String]>,
-}
-
-fn valid_dns_name(name: &str) -> bool {
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        && name.parse::<IpAddr>().is_err()
 }
 
 fn dns_name(host: &str) -> &str {
@@ -89,7 +82,7 @@ fn device_names(ip: IpAddr, hostname: &str, hosts: &str) -> Arc<[String]> {
     if !valid_dns_name(hostname) || short.eq_ignore_ascii_case("localhost") {
         return Arc::default();
     }
-    let mut names = vec![short.to_owned(), format!("{short}.local")];
+    let mut names = Vec::<String>::new();
     let mut add = |name: &str| {
         if valid_dns_name(name) && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
             names.push(name.to_owned());
@@ -110,10 +103,27 @@ fn device_names(ip: IpAddr, hostname: &str, hosts: &str) -> Arc<[String]> {
             }
         }
     }
+    // Keep the synthetic mDNS alias last; it need not resolve on this LAN.
+    add(short);
+    add(&format!("{short}.local"));
     names.into()
 }
 
 impl AllowedHosts {
+    pub(crate) fn instance_name(&self) -> Option<String> {
+        if let Some(name) = &self.dns {
+            return Some(name.to_string());
+        }
+        if self.address.ip().is_loopback() {
+            // Display the local hostname without accepting it as a Host header.
+            return crate::identity::local_hostname();
+        }
+        self.device_names
+            .iter()
+            .find(|name| name.contains('.') && !name.ends_with(".local"))
+            .or_else(|| self.device_names.first())
+            .cloned()
+    }
     pub(crate) fn new(address: SocketAddr, dns: Option<&str>) -> anyhow::Result<Self> {
         let dns = dns.map(dns_name);
         if let Some(name) = dns {
@@ -192,19 +202,6 @@ fn parse_authority(text: &str) -> Option<Authority> {
 
 fn same_authority(a: &Authority, b: &Authority) -> bool {
     port(a) == port(b) && a.host().eq_ignore_ascii_case(b.host())
-}
-
-fn single_header(headers: &HeaderMap, name: HeaderName) -> HttpResult<Option<&str>> {
-    let all = headers.get_all(name);
-    let mut values = all.into_iter();
-    match (values.next(), values.next()) {
-        (None, _) => Ok(None),
-        (Some(value), None) => value
-            .to_str()
-            .map(Some)
-            .map_err(|_| ApiError::bad("Invalid HTTP header")),
-        _ => Err(ApiError::bad("Duplicate HTTP header")),
-    }
 }
 
 async fn boundary(
@@ -290,55 +287,6 @@ async fn security_headers(req: Request, next: Next) -> Response {
         headers.insert(name, HeaderValue::from_static(value));
     }
     res
-}
-
-struct ApiError(StatusCode, String);
-
-impl ApiError {
-    fn new(code: StatusCode, message: impl Into<String>) -> Self {
-        Self(code, message.into())
-    }
-    fn bad(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, message)
-    }
-    fn busy() -> Self {
-        Self::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many requests; try again shortly",
-        )
-    }
-    fn unavailable() -> Self {
-        Self::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "The playback controller is unavailable",
-        )
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
-    }
-}
-
-struct Budget {
-    tokens: f64,
-    updated: Instant,
-}
-
-impl Budget {
-    const BURST: f64 = 24.0;
-
-    fn take(&mut self, now: Instant) -> HttpResult<()> {
-        self.tokens =
-            (self.tokens + 12.0 * now.duration_since(self.updated).as_secs_f64()).min(Self::BURST);
-        self.updated = now;
-        if self.tokens < 1.0 {
-            return Err(ApiError::busy());
-        }
-        self.tokens -= 1.0;
-        Ok(())
-    }
 }
 
 struct CachedPreview<T> {
@@ -699,187 +647,6 @@ fn snapshot_frame(
     finish_sse_frame(frame, encode)
 }
 
-fn sse_frame(prefix: &[u8], encode: impl FnOnce(&mut Vec<u8>) -> serde_json::Result<()>) -> Bytes {
-    finish_sse_frame(prefix.to_vec(), encode)
-}
-
-fn finish_sse_frame(
-    mut frame: Vec<u8>,
-    encode: impl FnOnce(&mut Vec<u8>) -> serde_json::Result<()>,
-) -> Bytes {
-    // Compact JSON escapes CR and LF in strings, so it fits one SSE data line.
-    encode(&mut frame).expect("serializing a JSON value to memory cannot fail");
-    frame.extend_from_slice(b"\n\n");
-    frame.into()
-}
-
-#[derive(Serialize)]
-struct Client {
-    id: String,
-    name: ClientName,
-    address: IpAddr,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ClientName {
-    browser: &'static str,
-    platform: &'static str,
-}
-
-impl fmt::Display for ClientName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.platform.is_empty() {
-            f.write_str(self.browser)
-        } else {
-            write!(f, "{} · {}", self.browser, self.platform)
-        }
-    }
-}
-
-impl Serialize for ClientName {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-fn client_name(headers: &HeaderMap) -> ClientName {
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-
-    // Most browsers include tokens from other browsers for compatibility.
-    let has_token = |tokens: &[&str]| tokens.iter().any(|&token| ua.contains(token));
-    let browser = if has_token(&["Edg/", "EdgA/", "EdgiOS/", "Edge/"]) {
-        "Edge"
-    } else if has_token(&["OPR/", "OPT/", "Opera/"]) {
-        "Opera"
-    } else if ua.contains("SamsungBrowser/") {
-        "Samsung Internet"
-    } else if ua.contains("Firefox/") || ua.contains("FxiOS/") {
-        "Firefox"
-    } else if ua.contains("Chromium/") {
-        "Chromium"
-    } else if ua.contains("Chrome/") || ua.contains("CriOS/") {
-        "Chrome"
-    } else if ua.contains("Safari/") {
-        "Safari"
-    } else {
-        "Unknown browser"
-    };
-    let platform = if has_token(&["iPhone", "iPad", "iPod"]) {
-        "iOS"
-    } else if ua.contains("Android") {
-        "Android"
-    } else if ua.contains("CrOS") {
-        "ChromeOS"
-    } else if ua.contains("Windows") {
-        "Windows"
-    } else if ua.contains("Macintosh") {
-        "macOS"
-    } else if ua.contains("Linux") {
-        "Linux"
-    } else {
-        ""
-    };
-    ClientName { browser, platform }
-}
-
-fn claimed_client(headers: &HeaderMap) -> Option<u64> {
-    let id = single_header(headers, HeaderName::from_static("x-lineup-client"))
-        .ok()
-        .flatten()?;
-    // The presence stream emits canonical decimal IDs only.
-    if !matches!(id.as_bytes().first(), Some(b'1'..=b'9')) {
-        return None;
-    }
-    id.parse().ok()
-}
-
-struct Clients {
-    next_id: u64,
-    active: BTreeMap<u64, Arc<Client>>,
-    updates: watch::Sender<Bytes>,
-}
-
-impl Default for Clients {
-    fn default() -> Self {
-        Self {
-            next_id: 0,
-            active: BTreeMap::new(),
-            updates: watch::Sender::new(Bytes::new()),
-        }
-    }
-}
-
-impl Clients {
-    fn publish(&self) {
-        let frame = sse_frame(b"event: clients\ndata: ", |out| {
-            serde_json::Serializer::new(out).collect_seq(self.active.values().map(Arc::as_ref))
-        });
-        self.updates.send_replace(frame);
-    }
-
-    fn actor(&self, claimed: Option<u64>, name: ClientName, address: IpAddr) -> Actor {
-        let address = address.to_canonical();
-        if let Some(client) = claimed.and_then(|id| self.active.get(&id))
-            && client.address == address
-            && client.name == name
-        {
-            return Actor::Web(client.clone());
-        }
-        Actor::Web(Arc::new(Client {
-            id: format!("peer:{address}"),
-            name,
-            address,
-        }))
-    }
-}
-
-// Owned by the response body so cancellation removes the client even if the
-// stream was never polled. The registry also enforces the event-stream limit.
-struct ClientConnection {
-    clients: Arc<Mutex<Clients>>,
-    id: u64,
-}
-
-impl ClientConnection {
-    fn join(
-        clients: Arc<Mutex<Clients>>,
-        address: IpAddr,
-        headers: &HeaderMap,
-    ) -> HttpResult<(Self, Bytes, watch::Receiver<Bytes>)> {
-        let (id, identity, updates) = {
-            let mut registry = clients.lock().unwrap();
-            if registry.active.len() == EVENT_CLIENT_LIMIT {
-                return Err(ApiError::busy());
-            }
-            registry.next_id += 1;
-            let id = registry.next_id;
-            let client = Client {
-                id: id.to_string(),
-                name: client_name(headers),
-                address: address.to_canonical(),
-            };
-            let identity = sse_frame(b"event: self\ndata: ", |out| {
-                serde_json::to_writer(out, &client.id)
-            });
-            registry.active.insert(id, Arc::new(client));
-            registry.publish();
-            (id, identity, registry.updates.subscribe())
-        };
-        Ok((Self { clients, id }, identity, updates))
-    }
-}
-
-impl Drop for ClientConnection {
-    fn drop(&mut self) {
-        let mut registry = self.clients.lock().unwrap();
-        registry.active.remove(&self.id);
-        registry.publish();
-    }
-}
-
 struct CapturedFrame {
     at: Instant,
     view: Value,
@@ -1021,7 +788,7 @@ pub(crate) fn router(
     download_cache: Arc<std::sync::OnceLock<crate::cache::Cache>>,
     photos: crate::immich::Photos,
     kodi: KodiListeners,
-) -> Router {
+) -> (Router, watch::Receiver<usize>) {
     photos.bind(commands.clone());
     let snapshot_events = Arc::new(Mutex::new(SnapshotEvents::new(snapshots.borrow().clone())));
     let web = Arc::new(WebServices {
@@ -1079,7 +846,8 @@ pub(crate) fn router(
                 .post(download::serve_selected),
         )
         .fallback(asset);
-    with_http_policy(app, hosts, web)
+    let count = web.clients.lock().unwrap().count();
+    (with_http_policy(app, hosts, web), count)
 }
 
 fn with_http_policy(routes: Router<WebState>, hosts: AllowedHosts, web: WebState) -> Router {
@@ -1657,21 +1425,6 @@ struct SettingsPatch {
     sleep_seconds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_map: Option<std::collections::BTreeMap<String, String>>,
-}
-
-fn valid_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 64
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn check_key(key: &str) -> HttpResult<()> {
-    if !valid_key(key) {
-        return Err(ApiError::bad("Invalid entry or playlist key"));
-    }
-    Ok(())
 }
 
 fn supplied_key<'de, D: serde::Deserializer<'de>>(
@@ -2342,6 +2095,8 @@ mod tests {
     #[test]
     fn presence_tracks_each_connection_even_from_the_same_peer() {
         let registry = Arc::<Mutex<Clients>>::default();
+        let count = registry.lock().unwrap().count();
+        assert_eq!(*count.borrow(), 0);
         let peer = "::ffff:192.0.2.8".parse().unwrap();
         let join = |user_agent| {
             let mut headers = HeaderMap::new();
@@ -2361,6 +2116,7 @@ mod tests {
 
         let iphone = "Mozilla/5.0 (iPhone; like Mac OS X) CriOS/142.0 Mobile Safari/604.1";
         let (second, identity, _) = join(iphone);
+        assert_eq!(*count.borrow(), 2);
         let second_id = presence_data("self", &identity);
         assert!(second_id.is_string());
         assert_ne!(first_id, second_id);
@@ -2373,12 +2129,13 @@ mod tests {
 
         drop(first);
         assert!(updates.has_changed().unwrap());
+        assert_eq!(*count.borrow(), 1);
         assert_eq!(
             presence_data("clients", &updates.borrow_and_update()),
             json!([second_row])
         );
 
-        let (_reconnected, identity, mut latest) = join(iphone);
+        let (reconnected, identity, mut latest) = join(iphone);
         let new_id = presence_data("self", &identity);
         assert!(new_id.is_string());
         assert_ne!(new_id, first_id);
@@ -2387,6 +2144,8 @@ mod tests {
             presence_data("clients", &latest.borrow_and_update()),
             json!([{"id":new_id, "name":"Chrome · iOS", "address":"192.0.2.8"}])
         );
+        drop(reconnected);
+        assert_eq!(*count.borrow(), 0);
     }
 
     #[test]
@@ -2515,6 +2274,7 @@ mod tests {
                     crate::immich::Photos::default(),
                     KodiListeners::default(),
                 )
+                .0
                 .into_make_service_with_connect_info::<SocketAddr>(),
             )
             .await
@@ -3087,6 +2847,16 @@ mod tests {
             assert!(!accepts(name), "{name}");
         }
         assert_eq!(hosts.base_url(), "http://player.lan:8081");
+        assert_eq!(hosts.instance_name().as_deref(), Some("player.lan"));
+        let mut local = hosts.clone();
+        local.dns = None;
+        assert_eq!(local.instance_name().as_deref(), Some("screen.home.arpa"));
+        local.device_names = device_names(address.ip(), "screen", "127.0.1.1 screen.lan screen");
+        assert_eq!(local.instance_name().as_deref(), Some("screen.lan"));
+        local.device_names = device_names(address.ip(), "screen", "");
+        assert_eq!(local.instance_name().as_deref(), Some("screen"));
+        local.device_names = device_names(address.ip(), "localhost", "");
+        assert_eq!(local.instance_name(), None);
         let kodi = hosts.with_port(9090);
         assert!(kodi.includes(&parse_authority("screen.home.arpa:9090").unwrap()));
         assert!(!kodi.includes(&parse_authority("screen.home.arpa:8081").unwrap()));
@@ -3474,6 +3244,7 @@ mod tests {
                     crate::immich::Photos::default(),
                     KodiListeners::default(),
                 )
+                .0
                 .into_make_service_with_connect_info::<SocketAddr>(),
             )
             .await

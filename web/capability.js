@@ -4,6 +4,13 @@ const codecNames = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1', vp8: 'VP8', vp9: '
 const outputNames = { drm: t('Direct display'), wayland: t('Wayland desktop'), x11: t('X11 desktop') };
 const playerLabels = { idle: t('Ready'), loading: t('Loading'), playing: t('Playing'), paused: t('Paused'), buffering: t('Buffering'), error: t('Playback error') };
 const fpsFormat = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+const dimension = new Intl.NumberFormat(locale, { useGrouping: false });
+const integer = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
+const androidCounters = [
+  ['rendered', t('Rendered frames')], ['dropped', t('Dropped frames')], ['skipped', t('Skipped frames')],
+  ['stalls', t('Stalls')], ['underruns', t('Player underruns')], ['nativeUnderruns', t('Android underruns')],
+  ['transitions', t('Playback transitions')],
+];
 
 export const join = (...parts) => parts.filter(Boolean).join(' · ');
 export const codecName = (name) => name ? codecNames[name] ?? name : '';
@@ -20,6 +27,30 @@ export function displaySummary(device) {
     return device.display_status === 'missing' ? t('No display detected') : t('Display unavailable');
   }
   return t('Waiting for display check');
+}
+
+export function androidDisplayFacts(device, player) {
+  const width = player?.osd_width;
+  const height = player?.osd_height;
+  const resolution = width > 0 && height > 0 ? `${dimension.format(width)} × ${dimension.format(height)}` : device.resolution;
+  const refresh = player?.osd_refresh_hz || device.refresh;
+  return [
+    [t('Android OSD resolution'), resolution || t('Not reported')],
+    [t('Android OSD refresh'), refresh > 0 ? t('{value} Hz', { value: fpsFormat.format(refresh) }) : t('Not reported')],
+    [t('Physical output refresh'), t('Not reported by Android')],
+  ];
+}
+
+export function androidPlaybackMetrics(player) {
+  const rows = [];
+  for (const [field, label] of androidCounters) {
+    if (Number.isInteger(player[field])) rows.push([label, integer.format(player[field])]);
+  }
+  return rows;
+}
+
+export function androidRemoteHint() {
+  return t('Android delivers physical remote keys to LineUp while the app is in the foreground.');
 }
 
 export function displayHelp(device) {

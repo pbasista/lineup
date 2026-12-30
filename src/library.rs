@@ -1,212 +1,33 @@
+mod model;
+
 use anyhow::{Context, Result, bail, ensure};
-use rand::seq::SliceRandom;
 use rusqlite::{Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
-    fmt::Write,
-    ops::{Deref, DerefMut},
+    collections::HashSet,
     path::Path,
-    sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use crate::{
-    i18n::Language,
     immich::{Photos, api::valid_id},
-    source::{valid_audio_preference, valid_subtitle_preference},
+    settings::Platform,
 };
 
-pub const LIMIT: usize = 5000;
-// Older libraries could hold 256 saved lists in addition to the Queue.
-pub(crate) const MAX_PLAYLISTS: usize = 257;
-const DEFAULT_PLAYLIST: &str = "Queue";
-pub(crate) const PREFERENCE_LIMIT: usize = 8;
-pub(crate) const MAX_SLEEP_SECONDS: u64 = 86_400;
-pub fn key() -> String {
-    format!("{:016x}", rand::random::<u64>())
-}
-pub fn text<'a>(v: &'a Value, k: &str) -> &'a str {
-    v[k].as_str().unwrap_or_default()
-}
-pub fn number(v: &Value, k: &str) -> f64 {
-    v[k].as_f64().unwrap_or_default()
-}
+pub use model::{Clips, LIMIT, Library, Playback, Playlist, entry, key, number, text};
+use model::{DEFAULT_PLAYLIST, portability};
+pub(crate) use model::{
+    MAX_PLAYLISTS, PublicItem, available, history, live, operations, order, resume, set_resume,
+};
+
 pub(crate) fn defaults() -> Value {
-    json!({
-        "mode":"auto","max_height":0,"hwdec":true,"volume":55,
-        "categories":["sponsor","intro","outro","selfpromo","interaction"],
-        "scenes":"auto","tv_theme":"dark","tv_language":Language::default().code(),"cache_percent":20,"cache_gib":0,
-        "audio_device":"auto","autoplay":false,"wake_on_play":true,"dim_seconds":300,"sleep_seconds":0,"remote_map":{},
-        "audio_preferences":[],"subtitle_preferences":[],"subtitles_enabled":false,
-        "slideshow_audio_boost":false
-    })
+    Platform::Linux.defaults()
 }
 
-fn valid_preferences(value: &Value, valid: fn(&str) -> bool) -> bool {
-    value.as_array().is_some_and(|items| {
-        items.len() <= PREFERENCE_LIMIT
-            && items.iter().enumerate().all(|(index, item)| {
-                item.as_str().is_some_and(valid) && !items[..index].contains(item)
-            })
-    })
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Clips {
-    items: Vec<Value>,
-    #[serde(skip)]
-    public: OnceLock<Arc<Value>>,
-}
-
-impl Clips {
-    pub(crate) fn public(&self) -> Arc<Value> {
-        Arc::clone(self.public.get_or_init(|| Arc::new(public_items(self))))
-    }
-
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Value) -> bool) {
-        let public = &mut self.public;
-        self.items.retain(|item| {
-            let keep = keep(item);
-            if !keep {
-                public.take();
-            }
-            keep
-        });
-    }
-
-    fn matching_mut<'a>(
-        &'a mut self,
-        matches: impl Fn(&Value) -> bool + 'a,
-    ) -> impl Iterator<Item = &'a mut Value> {
-        // A metadata scan can visit every list without editing every list.
-        let mut public = Some(&mut self.public);
-        self.items.iter_mut().filter(move |item| {
-            let matched = matches(item);
-            if matched && let Some(public) = public.take() {
-                public.take();
-            }
-            matched
-        })
-    }
-}
-
-impl Deref for Clips {
-    type Target = Vec<Value>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.items
-    }
-}
-
-impl DerefMut for Clips {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.public.take();
-        &mut self.items
-    }
-}
-
-impl From<Vec<Value>> for Clips {
-    fn from(items: Vec<Value>) -> Self {
-        Self {
-            items,
-            public: OnceLock::new(),
-        }
-    }
-}
-
-impl FromIterator<Value> for Clips {
-    fn from_iter<T: IntoIterator<Item = Value>>(iter: T) -> Self {
-        iter.into_iter().collect::<Vec<_>>().into()
-    }
-}
-
-impl<'a> IntoIterator for &'a Clips {
-    type Item = &'a Value;
-    type IntoIter = std::slice::Iter<'a, Value>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut Clips {
-    type Item = &'a mut Value;
-    type IntoIter = std::slice::IterMut<'a, Value>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter_mut()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Playlist {
-    pub key: String,
-    pub name: String,
-    pub items: Clips,
-}
-
-impl Playlist {
-    fn empty_queue() -> Self {
-        Self {
-            key: key(),
-            name: DEFAULT_PLAYLIST.into(),
-            items: Clips::default(),
-        }
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Playback {
-    pub current: Option<String>,
-    pub repeat: String,
-    pub repeat_limit: u64,
-    pub repeats: u64,
-    pub reshuffle: bool,
-}
-impl Default for Playback {
-    fn default() -> Self {
-        Self {
-            current: None,
-            repeat: "off".into(),
-            repeat_limit: 0,
-            repeats: 0,
-            reshuffle: false,
-        }
-    }
-}
-impl Playback {
-    pub fn can_repeat(&self) -> bool {
-        self.repeat_limit == 0 || self.repeats < self.repeat_limit
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Library {
-    pub queue: Clips,
-    #[serde(default)]
-    pub active_playlist: String,
-    #[serde(default)]
-    pub playback: HashMap<String, Playback>,
-    pub playlists: Vec<Playlist>,
-    pub settings: Value,
-    pub current: Option<String>,
-    pub revision: u64,
-}
 impl Default for Library {
     fn default() -> Self {
-        let playlist = Playlist::empty_queue();
-        Self {
-            queue: Clips::default(),
-            active_playlist: playlist.key.clone(),
-            playlists: vec![playlist],
-            playback: HashMap::new(),
-            settings: defaults(),
-            current: None,
-            revision: 0,
-        }
+        Self::new(defaults())
     }
 }
 
@@ -240,7 +61,7 @@ impl Store {
         ensure!(lib.settings.is_object(), "Invalid saved playback settings");
         let playlists_migrated = lib.migrate_playlists(standalone)?;
         lib.restore_playback(pos);
-        let settings_migrated = lib.migrate_settings();
+        let settings_migrated = Platform::Linux.normalize(&mut lib.settings);
         if playlists_migrated || settings_migrated {
             store.save(&lib, pos)?;
         }
@@ -261,48 +82,6 @@ impl Store {
         Ok(())
     }
 }
-pub fn entry(id: &str, start: f64) -> Value {
-    json!({"key":key(),"id":id,"title":id,"channel":"","thumbnail":format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),"duration":0,"start":start,"status":"queued"})
-}
-
-pub(crate) fn live(item: &Value) -> bool {
-    item["provider"] == "live"
-}
-
-// SQLite and undo retain the connection details. Controller snapshots, item
-// previews, and TV metadata must never serialize those details.
-pub(crate) struct PublicItem<'a>(pub &'a Value);
-impl Serialize for PublicItem<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if live(self.0) {
-            serializer.collect_map(
-                self.0
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .filter(|(k, _)| *k != "stream_url"),
-            )
-        } else {
-            self.0.serialize(serializer)
-        }
-    }
-}
-
-fn public_items(items: &[Value]) -> Value {
-    // Most entries are already public JSON. Only live streams need to go
-    // through the credential filter when building an in-memory snapshot.
-    items
-        .iter()
-        .map(|item| {
-            if live(item) {
-                json!(PublicItem(item))
-            } else {
-                item.clone()
-            }
-        })
-        .collect()
-}
-
 pub(crate) fn immich(item: &Value) -> bool {
     item["provider"] == "immich"
 }
@@ -326,28 +105,9 @@ pub(crate) fn immich_item(asset: &Value, scope: &str) -> Value {
         "status":"queued","thumbnail":format!("/api/photos/image/{album}/{id}")})
 }
 
-fn import_text(data: &str) -> &str {
-    data.trim_start_matches('\u{feff}').trim()
-}
-
-fn import_document(data: &str) -> Result<Value> {
-    let doc: Value = serde_json::from_str(data)?;
-    ensure!(doc["version"] == 1, "Unsupported playlist version");
-    Ok(doc)
-}
-
 fn immich_reference(item: &Value) -> Option<(&str, &str)> {
     let (album, id) = (text(item, "album"), text(item, "id"));
     (immich(item) && valid_id(album) && valid_id(id)).then_some((album, id))
-}
-
-fn import_live_item(url: &str, name: &str) -> Option<Value> {
-    let url = crate::live::parse(url).ok()??;
-    crate::live::item(url, name).ok()
-}
-
-fn m3u_line_control(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 // Run album lookups in the HTTP request, not the playback event loop. Only the
@@ -356,7 +116,7 @@ pub(crate) async fn prepare_playlist_import(command: &mut Value, photos: &Photos
     if command["op"] != "import" {
         return Ok(());
     }
-    let data = import_text(
+    let data = portability::import_text(
         command["text"]
             .as_str()
             .context("Supply a JSON or M3U playlist document")?,
@@ -364,7 +124,7 @@ pub(crate) async fn prepare_playlist_import(command: &mut Value, photos: &Photos
     if !data.starts_with('{') {
         return Ok(());
     }
-    let doc = import_document(data)?;
+    let doc = portability::import_document(data)?;
     let epoch = photos.epoch();
     let scope = photos.scope();
     let mut seen = HashSet::new();
@@ -392,55 +152,7 @@ pub(crate) async fn prepare_playlist_import(command: &mut Value, photos: &Photos
     }
     Ok(())
 }
-fn renamed(name: &str) -> Result<String> {
-    let s = name.trim();
-    ensure!(
-        !s.is_empty() && s.chars().count() <= 120 && !s.contains(['\n', '\r']),
-        "Choose a playlist name of 1–120 characters"
-    );
-    Ok(s.into())
-}
 impl Library {
-    fn migrate_settings(&mut self) -> bool {
-        let settings = &mut self.settings;
-        let mut changed = false;
-        if settings["tv_theme"].is_null() {
-            settings["tv_theme"] = json!("dark");
-            changed = true;
-        }
-        let tv_language = Language::from_settings(settings).code();
-        if settings["tv_language"] != tv_language {
-            settings["tv_language"] = json!(tv_language);
-            changed = true;
-        }
-        if !valid_preferences(&settings["audio_preferences"], valid_audio_preference) {
-            settings["audio_preferences"] = json!([]);
-            changed = true;
-        }
-        if !valid_preferences(&settings["subtitle_preferences"], valid_subtitle_preference) {
-            settings["subtitle_preferences"] = json!([]);
-            changed = true;
-        }
-        for key in ["subtitles_enabled", "slideshow_audio_boost"] {
-            if !settings[key].is_boolean() {
-                settings[key] = json!(false);
-                changed = true;
-            }
-        }
-        if !settings["wake_on_play"].is_boolean() {
-            settings["wake_on_play"] = json!(true);
-            changed = true;
-        }
-        if settings["sleep_seconds"]
-            .as_u64()
-            .is_none_or(|seconds| seconds > MAX_SLEEP_SECONDS)
-        {
-            settings["sleep_seconds"] = json!(0);
-            changed = true;
-        }
-        changed
-    }
-
     fn migrate_playlists(&mut self, standalone: Option<Clips>) -> Result<bool> {
         let legacy_queue_active = self.active_playlist.is_empty();
         let settings = self.settings.as_object_mut().unwrap();
@@ -504,26 +216,6 @@ impl Library {
         }
     }
 
-    // The active list lives in queue, not in its saved slot. Walk physical
-    // storage once when looking up an entry across all playlists.
-    pub(crate) fn all_items(&self) -> impl Iterator<Item = &Value> {
-        self.queue
-            .iter()
-            .chain(self.playlists.iter().flat_map(|p| &p.items))
-    }
-
-    pub(crate) fn matching_items_mut<'a>(
-        &'a mut self,
-        matches: impl Fn(&Value) -> bool + Copy + 'a,
-    ) -> impl Iterator<Item = &'a mut Value> {
-        std::iter::once(&mut self.queue)
-            .chain(self.playlists.iter_mut().map(|p| &mut p.items))
-            .flat_map(move |clips| clips.matching_mut(matches))
-    }
-
-    pub fn size(&self) -> usize {
-        self.queue.len() + self.playlists.iter().map(|p| p.items.len()).sum::<usize>()
-    }
     pub(crate) fn prune_photos(&mut self, photos: &Photos) -> bool {
         fn prune(items: &mut Clips, playback: Option<&mut Playback>, photos: &Photos) {
             let mut lost_cursor = false;
@@ -554,290 +246,10 @@ impl Library {
         }
         self.size() != size
     }
-    pub fn index(&self) -> Option<usize> {
-        self.current
-            .as_ref()
-            .and_then(|k| self.queue.iter().position(|v| text(v, "key") == k))
-    }
-    pub fn list(&mut self, k: &str) -> Result<&mut Playlist> {
-        self.playlists
-            .iter_mut()
-            .find(|p| p.key == k)
-            .context("Playlist not found")
-    }
-    pub(crate) fn list_cursor(&self, selector: &str) -> Option<&str> {
-        let playlist = self.playlist_key(selector);
-        if playlist == self.active_playlist {
-            self.current.as_deref()
-        } else {
-            self.playback.get(playlist)?.current.as_deref()
-        }
-    }
-
-    pub(crate) fn clear_missing_cursor(&mut self, selector: &str) -> Result<()> {
-        if !self.is_active(selector)
-            && let Some(key) = self.list_cursor(selector)
-            && !self
-                .items_view(selector)?
-                .iter()
-                .any(|item| item["key"] == key)
-        {
-            let state = self.playback_for_mut(selector).unwrap();
-            state.current = None;
-            state.repeats = 0;
-        }
-        Ok(())
-    }
-
-    /// Resolves an item-list selector to its stable playback key.
-    pub fn playlist_key<'a>(&'a self, k: &'a str) -> &'a str {
-        Self::resolve_key(k, &self.active_playlist)
-    }
-
-    fn resolve_key<'a>(selector: &'a str, active: &'a str) -> &'a str {
-        if selector.is_empty() {
-            active
-        } else {
-            selector
-        }
-    }
-
-    pub(crate) fn playback_for_mut(&mut self, selector: &str) -> Option<&mut Playback> {
-        self.playback
-            .get_mut(Self::resolve_key(selector, &self.active_playlist))
-    }
-    fn is_active(&self, k: &str) -> bool {
-        self.playlist_key(k) == self.active_playlist
-    }
-    pub fn items(&mut self, k: &str) -> Result<&mut Clips> {
-        if self.is_active(k) {
-            Ok(&mut self.queue)
-        } else {
-            Ok(&mut self.list(k)?.items)
-        }
-    }
-    pub fn items_view(&self, k: &str) -> Result<&[Value]> {
-        if self.is_active(k) {
-            Ok(&self.queue)
-        } else {
-            self.playlists
-                .iter()
-                .find(|p| p.key == k)
-                .map(|p| p.items.as_slice())
-                .context("Playlist not found")
-        }
-    }
-    pub(crate) fn inactive_resume_item(&mut self, selector: &str, key: &str) -> Result<&mut Value> {
-        ensure!(
-            !self.is_active(selector) || self.current.as_deref() != Some(key),
-            "Clip is currently selected"
-        );
-        let items = self.items(selector)?;
-        let index = items
-            .iter()
-            .position(|item| item["key"] == key)
-            .context("Entry missing")?;
-        ensure!(!live(&items[index]), "Live streams have no saved position");
-        Ok(&mut items[index])
-    }
-
     pub(crate) fn reset_position(&mut self, selector: &str, key: &str) -> Result<bool> {
-        let item = self.inactive_resume_item(selector, key)?;
-        let start = number(item, "start");
-        Ok(set_resume(item, start))
+        self.reset_clip_position(selector, key, "Clip is currently selected")
     }
 
-    pub fn active_playback_mut(&mut self) -> &mut Playback {
-        self.playback
-            .entry(self.active_playlist.clone())
-            .or_default()
-    }
-
-    /// Switches the storage and cursor, leaving player transport to the caller.
-    /// Unlike `items`, `playlist` must be a stable, nonempty key.
-    pub fn switch_playlist(&mut self, playlist: &str) -> Result<()> {
-        if self.active_playlist == playlist {
-            return Ok(());
-        }
-        let index = |k: &str| {
-            self.playlists
-                .iter()
-                .position(|p| p.key == k)
-                .context("Playlist not found")
-        };
-        let incoming = index(playlist)?;
-        let outgoing = index(&self.active_playlist)?;
-        let current = self.index().and(self.current.take());
-        let old_key = std::mem::replace(&mut self.active_playlist, playlist.to_owned());
-        if let Some(playback) = self.playback.get_mut(&old_key) {
-            playback.current = current;
-        } else if current.is_some() {
-            self.playback.insert(
-                old_key,
-                Playback {
-                    current,
-                    ..Playback::default()
-                },
-            );
-        }
-        std::mem::swap(&mut self.queue, &mut self.playlists[outgoing].items);
-        std::mem::swap(&mut self.queue, &mut self.playlists[incoming].items);
-        if let Some(playback) = self.playback.get_mut(playlist) {
-            if let Some(key) = &playback.current
-                && self.queue.iter().any(|item| item["key"] == *key)
-            {
-                self.current = playback.current.clone();
-            } else if playback.current.take().is_some() {
-                playback.repeats = 0;
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn remove_playlist(&mut self, key: &str) -> Result<()> {
-        let index = self
-            .playlists
-            .iter()
-            .position(|p| p.key == key)
-            .context("Playlist not found")?;
-        if self.active_playlist == key {
-            let replacement = if let Some(list) = self.playlists.iter().find(|p| p.key != key) {
-                list.key.clone()
-            } else {
-                let list = Playlist::empty_queue();
-                let key = list.key.clone();
-                self.playlists.push(list);
-                key
-            };
-            self.switch_playlist(&replacement)?;
-        }
-        self.playlists.remove(index);
-        self.playback.remove(key);
-        Ok(())
-    }
-
-    pub(crate) fn saved_items<'a>(&'a self, playlist: &'a Playlist) -> &'a Clips {
-        if playlist.key == self.active_playlist {
-            &self.queue
-        } else {
-            &playlist.items
-        }
-    }
-    pub fn insert(&mut self, item: Value, target: &str, after: Option<&str>) -> Result<()> {
-        ensure!(self.size() < LIMIT, "Library is full");
-        let current = self.index();
-        let items = self.items(match target {
-            "now" | "next" | "queue" => "",
-            k => k,
-        })?;
-        let at = after
-            .and_then(|k| {
-                items
-                    .iter()
-                    .position(|v| text(v, "key") == k)
-                    .map(|i| i + 1)
-            })
-            .unwrap_or_else(|| match target {
-                "now" | "next" => current.map_or(0, |i| i + 1),
-                _ => items.len(),
-            });
-        items.insert(at, item);
-        Ok(())
-    }
-
-    pub(crate) fn reorder(
-        &mut self,
-        selector: &str,
-        keys: &HashSet<&str>,
-        before: Option<&str>,
-        revision: Option<u64>,
-    ) -> Result<bool> {
-        ensure!(
-            revision == Some(self.revision),
-            "List changed. Try moving again."
-        );
-        let items = self.items(selector)?;
-        let (mut first, mut last, mut count) = (0, 0, 0);
-        let mut destination = None;
-        for (i, item) in items.iter().enumerate() {
-            let key = text(item, "key");
-            if before == Some(key) {
-                destination = Some(i - count);
-            }
-            if keys.contains(key) {
-                if count == 0 {
-                    first = i;
-                }
-                last = i;
-                count += 1;
-            }
-        }
-        ensure!(count > 0 && count == keys.len(), "Entry missing");
-        let to = if let Some(key) = before {
-            let at = destination.context("Destination missing")?;
-            if keys.contains(key) {
-                return Ok(false);
-            }
-            at
-        } else {
-            items.len() - count
-        };
-        if last - first + 1 == count {
-            if to == first {
-                return Ok(false);
-            }
-            if to < first {
-                items[to..=last].rotate_right(count);
-            } else {
-                items[first..to + count].rotate_left(count);
-            }
-        } else {
-            let mut moved = Vec::with_capacity(count);
-            moved.extend(items.extract_if(.., |item| keys.contains(text(item, "key"))));
-            items.splice(to..to, moved);
-        }
-        Ok(true)
-    }
-    fn unique_name(&self, name: &str, except: Option<&str>) -> Result<String> {
-        let name = renamed(name)?;
-        let mut unique = name.clone();
-        let mut n = 2;
-        while self
-            .playlists
-            .iter()
-            .any(|p| p.name == unique && Some(p.key.as_str()) != except)
-        {
-            let suffix = format!(" ({n})");
-            unique = name.chars().take(120 - suffix.len()).collect();
-            unique.push_str(&suffix);
-            n += 1;
-        }
-        Ok(unique)
-    }
-
-    pub fn apply_import_title(&mut self, key: &str, placeholder: &str, title: &str) -> Result<()> {
-        // A user may rename the playlist while yt-dlp is starting.
-        if self.list(key)?.name == placeholder
-            && let Ok(name) = self.unique_name(title, Some(key))
-        {
-            self.list(key)?.name = name;
-        }
-        Ok(())
-    }
-
-    pub fn add_list(&mut self, name: &str, items: Vec<Value>) -> Result<String> {
-        ensure!(
-            self.playlists.len() < MAX_PLAYLISTS && self.size() + items.len() <= LIMIT,
-            "Library is full"
-        );
-        let unique = self.unique_name(name, None)?;
-        let key = key();
-        self.playlists.push(Playlist {
-            key: key.clone(),
-            name: unique,
-            items: items.into(),
-        });
-        Ok(key)
-    }
     pub fn edit(&mut self, c: &Value) -> Result<Value> {
         let k = text(c, "key");
         match text(c, "op") {
@@ -845,276 +257,62 @@ impl Library {
                 let id = self.add_list(text(c, "name"), vec![])?;
                 return Ok(json!({"key":id}));
             }
-            "playlist_rename" => {
-                let name = renamed(text(c, "name"))?;
-                ensure!(
-                    !self.playlists.iter().any(|p| p.key != k && p.name == name),
-                    "Playlist name already in use"
-                );
-                self.list(k)?.name = name;
-            }
+            "playlist_rename" => self.rename_list(k, text(c, "name"))?,
             _ => bail!("Unknown command"),
         };
         Ok(json!({}))
     }
     pub fn configure(&mut self, patch: &Value) -> Result<()> {
-        let fields = patch.as_object().context("Invalid settings")?;
-        for (k, v) in fields {
-            let valid = match k.as_str() {
-                "mode" => matches!(v.as_str(), Some("auto" | "audio" | "video")),
-                "scenes" => matches!(v.as_str(), Some("artwork" | "clips" | "auto")),
-                "tv_theme" => matches!(v.as_str(), Some("light" | "dark")),
-                "tv_language" => v.as_str().and_then(Language::parse).is_some(),
-                "volume" | "cache_percent" => v.as_u64().is_some_and(|x| x <= 100),
-                "max_height" => v.as_u64().is_some_and(|x| x <= 8640),
-                "cache_gib" | "dim_seconds" => v.as_u64().is_some_and(|x| x <= 100000),
-                "sleep_seconds" => v.as_u64().is_some_and(|x| x <= MAX_SLEEP_SECONDS),
-                "hwdec"
-                | "autoplay"
-                | "wake_on_play"
-                | "subtitles_enabled"
-                | "slideshow_audio_boost" => v.is_boolean(),
-                "audio_preferences" => valid_preferences(v, valid_audio_preference),
-                "subtitle_preferences" => valid_preferences(v, valid_subtitle_preference),
-                "audio_device" => v.as_str().is_some_and(|x| {
-                    !x.is_empty()
-                        && x.len() < 160
-                        && x.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/,=".contains(&b))
-                }),
-                "categories" => v.as_array().is_some_and(|a| {
-                    a.len() <= 12
-                        && a.iter().all(|x| {
-                            matches!(
-                                x.as_str(),
-                                Some(
-                                    "sponsor"
-                                        | "intro"
-                                        | "outro"
-                                        | "selfpromo"
-                                        | "interaction"
-                                        | "preview"
-                                        | "music_offtopic"
-                                        | "filler"
-                                        | "hook"
-                                )
-                            )
-                        })
-                }),
-                "remote_map" => v.as_object().is_some_and(|m| {
-                    m.len() <= 64
-                        && m.iter()
-                            .all(|(a, b)| a.len() < 32 && b.as_str().is_some_and(|s| s.len() < 32))
-                }),
-                _ => false,
-            };
-            ensure!(valid, "Invalid setting: {k}");
+        let fields = Platform::Linux.validate_patch(patch)?;
+        let settings = self.settings.as_object_mut().unwrap();
+        for (key, value) in fields {
+            if settings.get(key) != Some(value) {
+                settings.insert(key.clone(), value.clone());
+            }
         }
-        self.settings
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.clone());
         Ok(())
     }
     pub fn export(&self, k: &str, m3u: bool) -> Result<String> {
-        let lists: Vec<_> = self
-            .playlists
-            .iter()
-            .filter(|p| k.is_empty() || k == p.key)
-            .collect();
-        ensure!(k.is_empty() || !lists.is_empty(), "Playlist not found");
-        if m3u {
-            let mut data = String::from("#EXTM3U\n");
-            for item in lists.iter().flat_map(|p| self.saved_items(p)) {
-                if youtube(item) {
-                    let id = text(item, "id");
-                    ensure!(
-                        crate::source::video_id(id),
-                        "Invalid saved YouTube video ID"
-                    );
-                    writeln!(
-                        data,
-                        "https://www.youtube.com/watch?v={id}&t={}",
-                        number(item, "start")
-                    )
-                    .expect("writing to String cannot fail");
-                } else if live(item) && item["local"] != true {
-                    // A title can be flattened into one metadata line; the endpoint
-                    // must already fit on one line so credentials are not altered.
-                    let url = text(item, "stream_url");
-                    ensure!(
-                        !url.is_empty()
-                            && !url.trim_start().starts_with('#')
-                            && !url.chars().any(m3u_line_control),
-                        "Invalid saved stream address"
-                    );
-                    data.push_str("#EXTINF:-1,");
-                    data.extend(
-                        text(item, "title")
-                            .chars()
-                            .map(|c| if m3u_line_control(c) { ' ' } else { c }),
-                    );
-                    data.push('\n');
-                    data.push_str(url);
-                    data.push('\n');
-                }
-            }
-            return Ok(data);
-        }
-        let lists = lists
-            .into_iter()
-            .map(|p| {
-                let items = self.saved_items(p).iter().filter_map(|item| {
-                    if youtube(item) {
-                        Some(json!({"provider":"youtube","id":item["id"],"title":item["title"],"start":item["start"]}))
-                    } else if item["local"] == true {
-                        None
-                    } else if live(item) {
-                        Some(json!({
-                            "provider":"live","title":item["title"],"stream_url":item["stream_url"],
-                            "still_seconds":crate::live::still_seconds(item)
-                        }))
-                    } else {
-                        immich_reference(item).map(|(album, id)| {
-                            json!({"provider":"immich","album":album,"id":id,"start":item["start"]})
-                        })
-                    }
-                }).collect::<Vec<_>>();
-                json!({"name":p.name,"items":items})
-            })
-            .collect::<Vec<_>>();
-        Ok(serde_json::to_string_pretty(
-            &json!({"version":1,"playlists":lists}),
-        )?)
+        portability::export(self, k, m3u, youtube, crate::source::video_id, immich_reference)
     }
+
     pub fn import(&mut self, data: &str, confirm: bool, trusted_photos: &Value) -> Result<Value> {
-        let mut incoming = vec![];
-        let mut invalid = 0;
-        let mut valid = 0;
-        let data = import_text(data);
-        if data.starts_with('{') {
-            let doc = import_document(data)?;
-            let assets: HashMap<_, _> = trusted_photos["assets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|asset| asset["type"] == "video")
-                .map(|asset| ((text(asset, "album"), text(asset, "id")), asset))
-                .collect();
-            for p in doc["playlists"].as_array().context("Missing playlists")? {
-                let name = renamed(text(p, "name"))?;
-                let mut items = vec![];
-                for i in p["items"].as_array().context("Missing items")? {
-                    let start = || number(i, "start").clamp(0., 365. * 86400.);
-                    let item = if live(i) {
-                        import_live_item(text(i, "stream_url"), text(i, "title")).map(|mut item| {
-                            let seconds = crate::live::still_seconds(i);
-                            if seconds != crate::live::DEFAULT_STILL_SECONDS {
-                                item["still_seconds"] = json!(seconds);
-                            }
-                            item
-                        })
-                    } else if immich(i) {
-                        immich_reference(i)
-                            .and_then(|reference| assets.get(&reference))
-                            .map(|asset| {
-                                let mut item = immich_item(asset, text(trusted_photos, "scope"));
-                                item["start"] = json!(start());
-                                item
-                            })
-                    } else {
-                        let id = text(i, "id");
-                        if crate::source::video_id(id)
-                            && (i["provider"].is_null() || i["provider"] == "youtube")
-                        {
-                            let mut item = entry(id, start());
-                            if !text(i, "title").is_empty() {
-                                item["title"] =
-                                    json!(text(i, "title").chars().take(400).collect::<String>());
-                            }
-                            Some(item)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(item) = item {
-                        items.push(item);
-                        valid += 1;
-                        ensure!(valid <= LIMIT, "Import too large");
-                    } else {
-                        invalid += 1;
-                    }
+        portability::import(self, data, confirm, trusted_photos, portability::ImportReaders {
+            youtube: |item, start| {
+                let id = text(item, "id");
+                if !crate::source::video_id(id)
+                    || !(item["provider"].is_null() || item["provider"] == "youtube")
+                {
+                    return None;
                 }
-                incoming.push((name, items));
-            }
-        } else {
-            let mut items = vec![];
-            let mut name = "";
-            for line in data.lines().map(str::trim) {
-                if let Some(info) = line.strip_prefix("#EXTINF:") {
-                    name = info.split_once(',').map_or("", |(_, title)| title);
-                } else if !line.is_empty() && !line.starts_with('#') {
-                    let title = std::mem::take(&mut name);
-                    let item = match crate::source::parse(line, false) {
-                        Ok(x) if x["list"] != true => {
-                            Some(entry(text(&x, "id"), number(&x, "start")))
-                        }
-                        Ok(_) => None,
-                        Err(_) => import_live_item(line, title),
-                    };
-                    if let Some(item) = item {
-                        items.push(item);
-                        valid += 1;
-                        ensure!(valid <= LIMIT, "Import too large");
-                    } else {
-                        invalid += 1;
-                    }
+                let mut clip = entry(id, start);
+                let title = text(item, "title");
+                if !title.is_empty() {
+                    clip["title"] = json!(title.chars().take(400).collect::<String>());
                 }
-            }
-            incoming.push(("Imported".into(), items));
-        }
-        ensure!(
-            self.size() + valid <= LIMIT && self.playlists.len() + incoming.len() <= MAX_PLAYLISTS,
-            "Library is full"
-        );
-        let names = incoming.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
-        if confirm {
-            ensure!(valid > 0, "No valid videos");
-            for (name, items) in incoming {
-                self.add_list(&name, items)?;
-            }
-        }
-        Ok(json!({"names":names,"valid":valid,"invalid":invalid}))
-    }
-}
-
-/// Shuffle the visible order, preserving an explicitly pinned current clip.
-pub(crate) fn shuffle_items(items: &mut [Value], first: Option<&str>) {
-    let start = if let Some(first) = first
-        && let Some(index) = items.iter().position(|item| item["key"] == first)
-    {
-        items.swap(0, index);
-        1
-    } else {
-        0
-    };
-    items[start..].shuffle(&mut rand::rng());
-}
-
-pub(crate) fn set_resume(item: &mut Value, position: f64) -> bool {
-    if live(item) || position == number(item, "start") {
-        item.as_object_mut().unwrap().remove("resume").is_some()
-    } else if item["resume"].as_f64() != Some(position) {
-        item["resume"] = json!(position);
-        true
-    } else {
-        false
+                Some(clip)
+            },
+            link: |line| {
+                let parsed = crate::source::parse(line, false)?;
+                Ok((parsed["list"] != true).then(|| entry(text(&parsed, "id"), number(&parsed, "start"))))
+            },
+            immich_reference,
+            immich: |asset, trusted, start| {
+                let mut item = immich_item(asset, text(trusted, "scope"));
+                item["start"] = json!(start);
+                item
+            },
+            preserve_still_seconds: |_, seconds| seconds != crate::live::DEFAULT_STILL_SECONDS,
+            limit_to_capacity: false,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     #[test]
     fn live_credentials_are_redacted_from_public_views_and_playback_never_resumes() {
         let url = "rtsp://user:private@camera.test:554/main?token=secret";
@@ -1589,7 +787,7 @@ mod tests {
 
         let (store, mut lib, _) = Store::open(&db).unwrap();
         assert_eq!(lib.settings["sleep_seconds"], 0);
-        for seconds in [json!(-1), json!(1.5), json!(MAX_SLEEP_SECONDS + 1)] {
+        for seconds in [json!(-1), json!(1.5), json!(crate::settings::MAX_SLEEP_SECONDS + 1)] {
             assert!(lib.configure(&json!({"sleep_seconds":seconds})).is_err());
         }
         lib.configure(&json!({"sleep_seconds":1})).unwrap();

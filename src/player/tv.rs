@@ -27,6 +27,7 @@ use crate::{
     controller::{CHANNEL_DELAY_MS, channel_clock_ms},
     i18n::{Language, mark},
     library,
+    osd::{self, Color, Control, Palette, Theme},
 };
 
 use super::{
@@ -87,62 +88,12 @@ const CHANNEL_PHOTO: Rect = Rect(752, 566, 474, 134);
 const CHANNEL_STEP_MS: u64 = 100;
 const CHANNEL_STEPS: usize = CHANNEL_DELAY_MS.div_ceil(CHANNEL_STEP_MS) as usize;
 
-type Color = [u8; 3];
-
-struct Palette {
-    background: Color,
-    panel: Color,
-    raised: Color,
-    text: Color,
-    muted: Color,
-    accent: Color,
-    accent_well: Color,
-    outline: Color,
-    rail: Color,
-    marker_mute: Color,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Theme {
-    Dark,
-    Light,
-}
-
 impl Theme {
     fn from_settings(settings: &Value) -> Self {
         if settings["tv_theme"] == "light" {
             Self::Light
         } else {
             Self::Dark
-        }
-    }
-
-    fn palette(self) -> &'static Palette {
-        match self {
-            Self::Dark => &Palette {
-                background: [11, 14, 19],
-                panel: [22, 29, 39],
-                raised: [32, 42, 55],
-                text: [237, 242, 247],
-                muted: [178, 191, 206],
-                accent: [255, 129, 145],
-                accent_well: [54, 33, 42],
-                outline: [128, 145, 165],
-                rail: [61, 74, 90],
-                marker_mute: [88, 105, 126],
-            },
-            Self::Light => &Palette {
-                background: [241, 244, 247],
-                panel: [255, 255, 255],
-                raised: [231, 236, 242],
-                text: [24, 32, 44],
-                muted: [78, 94, 112],
-                accent: [179, 29, 53],
-                accent_well: [252, 233, 237],
-                outline: [104, 120, 139],
-                rail: [205, 215, 225],
-                marker_mute: [166, 177, 191],
-            },
         }
     }
 }
@@ -228,8 +179,7 @@ impl Timeline {
     }
 
     fn x_at(self, position: f64, width: u32) -> u32 {
-        let width = f64::from(width);
-        (position / self.duration * width).clamp(0.0, width) as u32
+        (osd::progress_fraction(position, self.duration) * f64::from(width)) as u32
     }
 
     fn progress(self, position: f64, canvas: Canvas) -> Progress {
@@ -299,34 +249,16 @@ impl Timeline {
 
 impl Theme {
     fn segment_ink(self, category: Option<&str>, skip: bool) -> SegmentInk {
-        // Keep the category colors and disabled blend in sync with web/style.css.
-        let (light, dark) = match category {
-            Some("sponsor") => ([0x00, 0x75, 0x53], [0x59, 0xe2, 0xa8]),
-            Some("intro") => ([0x22, 0x62, 0xaa], [0x83, 0xba, 0xff]),
-            Some("outro") => ([0x80, 0x3c, 0x9e], [0xd2, 0xa0, 0xf4]),
-            Some("selfpromo") => ([0xb2, 0x2b, 0x58], [0xff, 0x91, 0xb3]),
-            Some("interaction") => ([0x95, 0x61, 0x00], [0xf3, 0xcb, 0x68]),
-            Some("filler") => ([0x56, 0x65, 0x76], [0xa5, 0xb2, 0xc5]),
-            Some("preview") => ([0xaa, 0x47, 0x1c], [0xff, 0xa5, 0x78]),
-            Some("music_offtopic") => ([0x00, 0x73, 0x80], [0x6c, 0xd9, 0xe5]),
-            Some("hook") => ([0x68, 0x77, 0x04], [0xd2, 0xdf, 0x6f]),
-            _ => (Self::Light.palette().muted, Self::Dark.palette().muted),
-        };
-        let color = if self == Self::Light { light } else { dark };
-        let blend = |color: Color, base: Color| {
-            std::array::from_fn(|i| {
-                ((55 * u16::from(color[i]) + 45 * u16::from(base[i]) + 50) / 100) as u8
-            })
-        };
+        let color = self.marker(category.unwrap_or_default());
         let played = if skip {
             color
         } else {
-            blend(color, self.palette().marker_mute)
+            osd::blend(color, self.palette().marker_mute)
         };
         SegmentInk {
             played,
             // Desaturate toward gray, rather than losing dark colors against black.
-            future: blend(played, [80; 3]),
+            future: osd::blend(played, [80; 3]),
         }
     }
 }
@@ -784,7 +716,7 @@ impl NativePhoto {
                 let (x, y) = surface.drm_origin(position);
                 if viewport.origin != (x, y) {
                     mpv.write_ipc(&json!({
-                        "command":["lineup-photo-move", x, y],
+                        "command":["drm-photo-move", x, y],
                         "request_id":PHOTO_MOVE_REPLY,
                     }))
                     .await?;
@@ -796,7 +728,7 @@ impl NativePhoto {
                 let [elapsed, interval, reverse, held] = surface.drm_pan_args(position);
                 viewport.pending_pan = Some(
                     mpv.send(json!([
-                        "lineup-photo-pan",
+                        "drm-photo-pan",
                         elapsed,
                         interval,
                         reverse,
@@ -812,7 +744,7 @@ impl NativePhoto {
             let (w, h) = surface.size;
             let pending_load = mpv
                 .send(json!([
-                    "lineup-photo-load",
+                    "drm-photo-load",
                     &*surface.path,
                     aw,
                     ah,
@@ -836,7 +768,7 @@ impl NativePhoto {
 
     async fn clear(&mut self, mpv: &mut Mpv) -> io::Result<()> {
         if self.viewport.is_some() {
-            mpv.send(json!(["lineup-photo-clear"])).await?;
+            mpv.send(json!(["drm-photo-clear"])).await?;
             self.viewport = None;
         }
         Ok(())
@@ -3836,22 +3768,6 @@ const SUBTITLE_BADGE: ControlIcon = ControlIcon::new(
      m 4 10 l 12 10 12 12 4 12 m 14 10 l 18 10 18 12 14 12",
 );
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Control {
-    Playlists,
-    Previous,
-    Rewind,
-    Toggle,
-    Forward,
-    Next,
-    Mode,
-    AudioTrack,
-    SubtitleTrack,
-    Qr,
-    Language,
-    Power,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TvPower {
     Unavailable,
@@ -3929,16 +3845,6 @@ impl Mode {
 }
 
 impl Control {
-    const TRANSPORT: [Self; 7] = [
-        Self::Playlists,
-        Self::Previous,
-        Self::Rewind,
-        Self::Toggle,
-        Self::Forward,
-        Self::Next,
-        Self::Mode,
-    ];
-
     fn slot(self) -> u32 {
         match self {
             Self::Playlists => 0,
@@ -4131,14 +4037,12 @@ impl ControlRow {
         live: bool,
         power: bool,
     ) -> impl Iterator<Item = Control> {
-        Control::TRANSPORT
-            .into_iter()
-            .filter(move |control| !live || !matches!(control, Control::Rewind | Control::Forward))
-            .chain(audio_track.then_some(Control::AudioTrack))
-            .chain(subtitle_track.then_some(Control::SubtitleTrack))
-            .chain((self == Self::Audio).then_some(Control::Qr))
-            .chain([Control::Language])
-            .chain(power.then_some(Control::Power))
+        osd::linux_controls(
+            live,
+            self == Self::Audio,
+            (audio_track, subtitle_track),
+            power,
+        )
     }
 
     fn button(self, i: usize, control: Control) -> Rect {
@@ -4150,7 +4054,7 @@ impl ControlRow {
             // Reserve slots for the controls that may appear after playback
             // opens (track selectors, connection details and power).
             const STEP: u32 = 88;
-            WIDTH / 2 - 5 * STEP + control.slot() * STEP
+            osd::centered_start(WIDTH as f32, 10, STEP as f32) as u32 + control.slot() * STEP
         };
         let d = CONTROL_DIAMETER;
         Rect(x - d / 2, CONTROL_Y - d / 2, d, d)
@@ -4424,12 +4328,16 @@ impl<'a> PlaylistWindow<'a> {
         }
         let lists = tv["playlists"].as_array()?;
         let focus = focus_index(&tv["playlist_focus"], lists.len())?;
-        let start = focus
-            .saturating_sub(PLAYLIST_ROWS / 2)
-            .min(lists.len().saturating_sub(PLAYLIST_ROWS));
+        let window = osd::list_window(
+            lists.len(),
+            PLAYLIST_ROWS,
+            focus,
+            osd::Scroll::Lead(PLAYLIST_ROWS / 2),
+        );
+        let start = window.start;
         Some(Self {
             active_name: text(tv, "playlist_name"),
-            rows: &lists[start..(start + PLAYLIST_ROWS).min(lists.len())],
+            rows: &lists[window],
             start,
             focus: focus - start,
             total: lists.len(),
@@ -5637,6 +5545,27 @@ mod tests {
         assert_eq!(ASS_EVENTS_BUILT.with(std::cell::Cell::get), built);
         assert_eq!(mpv.serial, sent);
 
+        let landing = tv.ass[BODY_LAYER].0.clone();
+        state["client_count"] = json!(3);
+        tv.update(
+            &state,
+            &queue,
+            None,
+            idle_playback(),
+            dims.into(),
+            &mut mpv,
+            StreamInfo::default,
+        )
+        .await
+        .unwrap();
+        assert_ne!(tv.ass[BODY_LAYER].0, landing);
+        assert!(
+            tv.ass[BODY_LAYER]
+                .0
+                .lines()
+                .any(|line| line.ends_with("}3"))
+        );
+
         state["tv"]["focus"] = json!(19);
         state["base_url"] = json!("http://192.0.2.2:8080");
         tv.update(
@@ -6630,7 +6559,7 @@ mod tests {
             let command = &value["command"];
             if command[0]
                 .as_str()
-                .is_some_and(|name| name.starts_with("lineup-photo-"))
+                .is_some_and(|name| name.starts_with("drm-photo-"))
             {
                 commands.push(command.clone());
             }
@@ -6640,21 +6569,21 @@ mod tests {
         else {
             panic!("unexpected photo command sequence: {commands:?}");
         };
-        assert_eq!(load[0], "lineup-photo-load");
+        assert_eq!(load[0], "drm-photo-load");
         let interval = 8000;
-        assert_eq!(start, &json!(["lineup-photo-pan", 0, interval, 0, 0]));
+        assert_eq!(start, &json!(["drm-photo-pan", 0, interval, 0, 0]));
         let elapsed = pause[1].as_u64().unwrap();
         assert!(elapsed >= 2000);
-        assert_eq!(pause, &json!(["lineup-photo-pan", elapsed, interval, 0, 1]));
-        assert_eq!(clear, &json!(["lineup-photo-clear"]));
-        assert_eq!(reload[0], "lineup-photo-load");
+        assert_eq!(pause, &json!(["drm-photo-pan", elapsed, interval, 0, 1]));
+        assert_eq!(clear, &json!(["drm-photo-clear"]));
+        assert_eq!(reload[0], "drm-photo-load");
         assert_eq!(reload[1], load[1]);
         assert_eq!(restore, pause);
         assert_eq!(
             resume,
-            &json!(["lineup-photo-pan", elapsed, interval, 0, 0])
+            &json!(["drm-photo-pan", elapsed, interval, 0, 0])
         );
-        assert_eq!(center, &json!(["lineup-photo-pan", 1, 2, 0, 1]));
+        assert_eq!(center, &json!(["drm-photo-pan", 1, 2, 0, 1]));
     }
 
     #[tokio::test]
@@ -6699,13 +6628,13 @@ mod tests {
                 let value: Value = serde_json::from_str(&line).unwrap();
                 let command = &value["command"];
                 match command[0].as_str() {
-                    Some("lineup-photo-load") => {
+                    Some("drm-photo-load") => {
                         assert!(load.replace(command.clone()).is_none());
                     }
-                    Some("lineup-photo-pan") => {
+                    Some("drm-photo-pan") => {
                         assert!(pan.replace(command.clone()).is_none());
                     }
-                    Some("lineup-photo-move") => moved = Some(command.clone()),
+                    Some("drm-photo-move") => moved = Some(command.clone()),
                     _ if command["name"] == "overlay-add" && command["id"] == 0 => {
                         bitmap = Some(command.clone());
                     }

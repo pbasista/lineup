@@ -160,7 +160,7 @@ async fn inspect(handle: File) -> Option<Probe> {
     .ok()?;
     let mut script = std::ffi::OsString::from("--script=");
     script.push(work.path().join("probe.lua"));
-    let exe = std::env::var_os("LINEUP_MPV").unwrap_or_else(|| "mpv".into());
+    let exe = crate::hardware::linux::mpv_command();
     let mut command = Command::new(exe);
     command
         // Avoid reserving a separate glibc arena per mpv worker under

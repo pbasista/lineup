@@ -1,6 +1,6 @@
 use std::{
     env,
-    ffi::{CStr, c_char, c_int, c_void},
+    ffi::{CStr, OsString, c_char, c_int, c_void},
     fs, io,
     os::{
         fd::AsRawFd,
@@ -73,16 +73,50 @@ fn access(path: &Path, mode: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-fn device_access(path: &Path) -> io::Result<()> {
+pub(super) fn device_access(path: &Path) -> io::Result<()> {
     if !fs::metadata(path)?.file_type().is_char_device() {
         return Err(io::Error::from_raw_os_error(libc::ENODEV));
     }
     access(path, libc::R_OK | libc::W_OK)
 }
 
+fn executable(path: &Path) -> bool {
+    path.is_file() && access(path, libc::X_OK).is_ok()
+}
+
+fn default_mpv(pi3: bool, desktop: bool, candidate: &Path) -> OsString {
+    if pi3 && !desktop && executable(candidate) {
+        // A rolling upgrade can leave a locally installed binary without one
+        // of its shared libraries. Never make that break the stock player.
+        if std::process::Command::new(candidate)
+            .args(["--no-config", "--version"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return candidate.into();
+        }
+        eprintln!("LineUp: {} could not start; using system mpv", candidate.display());
+    }
+    "mpv".into()
+}
+
+// Use one choice for playback, previews, probes and the benchmark fingerprint.
+pub(crate) fn mpv_command() -> OsString {
+    static COMMAND: std::sync::LazyLock<OsString> = std::sync::LazyLock::new(|| {
+        env::var_os("LINEUP_MPV").unwrap_or_else(|| {
+            default_mpv(
+                super::pi3_host(),
+                !matches!(session(), Session::Drm),
+                Path::new("/usr/bin/mpv-drm-yu12"),
+            )
+        })
+    });
+    COMMAND.clone()
+}
+
 pub(super) fn mpv() -> Option<PathBuf> {
-    let name = PathBuf::from(env::var_os("LINEUP_MPV").unwrap_or_else(|| "mpv".into()));
-    let executable = |path: &Path| path.is_file() && access(path, libc::X_OK).is_ok();
+    let name = PathBuf::from(mpv_command());
     if name.as_os_str().as_bytes().contains(&b'/') {
         return executable(&name)
             .then(|| name.canonicalize().ok())
@@ -386,10 +420,10 @@ enum Session {
     Drm,
 }
 
-pub(super) fn display(bcm2835_h264: bool) -> Display {
+fn session() -> Session {
     let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty());
     let x11 = env::var_os("DISPLAY").is_some_and(|s| !s.is_empty());
-    let session = if wayland && local_wayland() {
+    if wayland && local_wayland() {
         Session::Desktop("wayland")
     } else if !wayland && x11 && local_x11() {
         Session::Desktop("x11")
@@ -397,11 +431,14 @@ pub(super) fn display(bcm2835_h264: bool) -> Display {
         Session::Inaccessible
     } else {
         Session::Drm
-    };
+    }
+}
+
+pub(super) fn display(bcm2835_h264: bool) -> Display {
     display_at(
         Path::new(DRM_SYSFS),
         Path::new(DRI_DEVICES),
-        session,
+        session(),
         bcm2835_h264,
         open_node,
     )
@@ -1027,15 +1064,39 @@ pub(super) fn audio() -> (Vec<String>, Vec<Value>) {
             }
         }
     }
+    let first_alsa = devices.len();
+    scan_alsa(&mut devices, true);
+    output.extend(
+        devices[first_alsa..]
+            .iter()
+            .filter(|device| device["status"] == PCM_AVAILABLE)
+            .filter_map(|device| device["name"].as_str())
+            .map(str::to_owned),
+    );
+    (output, devices)
+}
+
+pub(super) fn passive_audio() -> Vec<Value> {
+    let mut devices = Vec::new();
+    // Do not load ALSA configuration or query plugins, even for name hints.
+    scan_alsa(&mut devices, false);
+    devices
+}
+
+fn scan_alsa(devices: &mut Vec<Value>, load_hints: bool) {
     alsa_outputs(
         Path::new("/proc/asound"),
         Path::new("/sys/class"),
         Path::new("/dev/snd"),
-        alsa_hints,
-        &mut output,
-        &mut devices,
+        |pcms, cards| {
+            if load_hints {
+                alsa_hints(pcms, cards)
+            } else {
+                Vec::new()
+            }
+        },
+        devices,
     );
-    (output, devices)
 }
 
 fn alsa_outputs(
@@ -1043,7 +1104,6 @@ fn alsa_outputs(
     sysfs: &Path,
     snd: &Path,
     hints: impl FnOnce(&[PlaybackPcm<'_>], &[(u32, &str)]) -> Vec<AlsaHint>,
-    output: &mut Vec<String>,
     devices: &mut Vec<Value>,
 ) {
     let Some(pcm) = text(asound.join("pcm")) else {
@@ -1069,7 +1129,13 @@ fn alsa_outputs(
             .find_map(|&(index, id)| (index == card).then_some(id));
         let route = card_id.and_then(|id| alsa_route(&hints, id, pcm, single_pcm, unique_name));
         let hdmi_hint = route.is_some_and(|id| id.starts_with("hdmi:"));
+        // VC4's PCM can be named only "MAI PCM" when ALSA hints aren't loaded.
+        let vc4_hdmi = card_id.is_some_and(|id| {
+            id.strip_prefix("vc4hdmi")
+                .is_some_and(|index| index.bytes().all(|b| b.is_ascii_digit()))
+        });
         let hdmi_pcm = hdmi_hint
+            || vc4_hdmi
             || [pcm.label, pcm.name]
                 .iter()
                 .any(|label| label.split_ascii_whitespace().any(|word| word == "HDMI"));
@@ -1078,7 +1144,7 @@ fn alsa_outputs(
         let name = monitor.as_deref().unwrap_or(match eld {
             Eld::Hdmi(_) => "HDMI",
             Eld::DisplayPort(_) => "DisplayPort",
-            _ if hdmi_hint && !pcm.label.starts_with("HDMI") => "HDMI",
+            _ if (hdmi_hint || vc4_hdmi) && !pcm.label.starts_with("HDMI") => "HDMI",
             _ => pcm.label,
         });
         let drm_hdmi =
@@ -1091,10 +1157,7 @@ fn alsa_outputs(
         let (node, id) = pcm_output(snd, pcm, card_id, route);
         let (status, id) = match id {
             Err(err) => (node_status(&err), None),
-            Ok(id) => {
-                output.push(name.into());
-                (PCM_AVAILABLE, Some(id))
-            }
+            Ok(id) => (PCM_AVAILABLE, Some(id)),
         };
         let hdmi_state = match eld {
             Eld::Hdmi(_) => Some("connected"),
@@ -1244,6 +1307,15 @@ pub(super) fn decoders(codecs: &mut Vec<Codec>) -> (Vec<Value>, Vec<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_working_fork_on_a_dedicated_pi_replaces_stock_mpv() {
+        let working = Path::new("/bin/true");
+        assert_eq!(default_mpv(true, false, working), working.as_os_str());
+        assert_eq!(default_mpv(true, true, working), "mpv");
+        assert_eq!(default_mpv(false, false, working), "mpv");
+        assert_eq!(default_mpv(true, false, Path::new("/bin/false")), "mpv");
+    }
 
     #[test]
     fn media_ioctl_layout_matches_linux_uapi() {
@@ -1622,15 +1694,8 @@ mod tests {
             symlink("/dev/null", snd.join(node)).unwrap();
         }
         let scan = |hints| {
-            let (mut output, mut devices) = (Vec::new(), Vec::new());
-            alsa_outputs(
-                &asound,
-                root.path(),
-                &snd,
-                |_, _| hints,
-                &mut output,
-                &mut devices,
-            );
+            let mut devices = Vec::new();
+            alsa_outputs(&asound, root.path(), &snd, |_, _| hints, &mut devices);
             json!({"audio_devices": devices})
         };
 
@@ -1638,6 +1703,9 @@ mod tests {
         assert_eq!(preferred_hdmi(&scan(Vec::new())), None);
 
         fs::write(asound.join("pcm"), format!("{headphones}{hdmi}")).unwrap();
+        let no_sink = scan(Vec::new());
+        assert_eq!(no_sink["audio_devices"][1]["hdmi_state"], "unknown");
+        assert_eq!(preferred_hdmi(&no_sink), None);
         let eld = asound.join("card1/eld#0");
         let tv = "monitor_name\tPanasonic-TV\nconnection_type\tHDMI\nsad0_channels 2";
         fs::write(&eld, tv).unwrap();

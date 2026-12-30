@@ -25,9 +25,11 @@ PARAM = re.compile(r'\{[a-zA-Z_]\w*\}')
 # messages from the modules exposing them, not from foreign media or tests.
 SYSTEM = set('''controller controller/history controller/media controller/power controller/queue
     controller/tracks controller/slides controller/soundtrack controller/playback server/activity
-    library hardware hardware/benchmark source source/extract source/media source/subtitles
-    live immich player player/events server server/download server/photos server/ratings
-    controller/view cache'''.split())
+    library library/model hardware hardware/benchmark source source/extract source/media
+    source/subtitles live live/stream immich player player/events server server/download
+    server/photos server/ratings shared/ratings shared/youtube controller/view cache
+    library/history library/operations library/order library/portability shared/activity
+    shared/http shared/presence shared/settings shared/track_preferences shared/youtube_policy'''.split())
 
 # These short wire labels are also used as data (not all string literals in
 # hardware discovery or playlist code are labels). Only display sites translate.
@@ -64,7 +66,7 @@ STATUS = {
     ],
     'player/scenes': ['Art', 'Off (no display)', 'Artwork only', 'Artwork (waiting for a scene)',
                       'Cached scene', 'Storyboard', 'Video clip', 'Video still'],
-    'server/activity': ['playback mode', 'video resolution', 'hardware decoding', 'volume', 'scene previews',
+    'server/activity': ['playback mode', 'video resolution', 'video priority', 'hardware decoding', 'volume', 'scene previews',
                         'cache limit', 'cache size', 'audio output', 'audio languages', 'subtitle languages',
                         'subtitles', 'autoplay', 'remote buttons', 'Play link now', 'Play playlist now',
                         'Queue link next', 'Queue playlist next', 'Change SponsorBlock'],
@@ -85,12 +87,12 @@ def system_strings(text):
 
 def extract():
     messages = {}
-    for base, pattern in [('web', '*.js'), ('src', '**/*.rs')]:
+    for base, pattern in [('web', '*.js'), ('src', '**/*.rs'), ('android/java', '*.java')]:
         for path in sorted((ROOT / base).glob(pattern)):
             text = path.read_text(encoding='utf-8')
             text = re.sub(r'#\[cfg\(test\)\]\s*mod \w+ \{.*?\n\}', '', text, flags=re.S)
             text = re.sub(r'^\s*//.*$', '', text, flags=re.M)
-            unit = path.relative_to(ROOT / base).with_suffix('').as_posix()
+            unit = path.relative_to(ROOT / (base if base in ('web', 'src') else '')).with_suffix('').as_posix()
             for call, first, second in CALL.findall(text):
                 key = ast.literal_eval(first)
                 plural = call in ('n', 'plural')

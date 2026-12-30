@@ -1,5 +1,11 @@
-use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
+use std::{
+    ffi::OsString,
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
 
+use anyhow::{Context, Result};
 use tokio::process::Command;
 
 use super::benchmark::{H264_720P30, process};
@@ -30,17 +36,29 @@ mp.register_event('playback-restart', function()
 end)
 "#;
 
+pub(super) enum Smoke {
+    Verified,
+    TimedOut,
+    NoWitness(Output),
+}
+
 pub(super) async fn verify(exe: &Path) -> bool {
-    let Ok(work) = tempfile::Builder::new().prefix("lineup-decode-").tempdir() else {
-        return false;
-    };
+    matches!(smoke(exe).await, Ok(Smoke::Verified))
+}
+
+pub(super) async fn smoke(exe: &Path) -> Result<Smoke> {
+    let work = tempfile::Builder::new()
+        .prefix("lineup-decode-")
+        .tempdir()
+        .context("could not create the decoder test workspace")?;
     let input = work.path().join("sample.mp4");
     let script = work.path().join("witness.lua");
-    if tokio::fs::write(&input, H264_720P30.bytes).await.is_err()
-        || tokio::fs::write(&script, WITNESS).await.is_err()
-    {
-        return false;
-    }
+    tokio::fs::write(&input, H264_720P30.bytes)
+        .await
+        .context("could not write the bundled decoder test fixture")?;
+    tokio::fs::write(&script, WITNESS)
+        .await
+        .context("could not write the decoder test witness")?;
     let mut script_arg = OsString::from("--script=");
     script_arg.push(script);
     let mut command = Command::new(exe);
@@ -71,8 +89,9 @@ pub(super) async fn verify(exe: &Path) -> bool {
         .arg("--")
         .arg(input);
     // A cancelled smoke check can otherwise overlap the first measured trial.
-    matches!(
-        process::execute(&mut command, Duration::from_secs(4)).await,
-        Ok(Some(output)) if output.status.code() == Some(VERIFIED_EXIT)
-    )
+    Ok(match process::execute(&mut command, Duration::from_secs(4)).await? {
+        Some(output) if output.status.code() == Some(VERIFIED_EXIT) => Smoke::Verified,
+        Some(output) => Smoke::NoWitness(output),
+        None => Smoke::TimedOut,
+    })
 }

@@ -145,7 +145,7 @@ impl Camera {
     pub(super) async fn jpeg(&self, url: &Url) -> Option<Bytes> {
         // Some cameras omit required query parameters from GetSnapshotUri.
         // Match only the advertised endpoint, never a camera-supplied redirect.
-        let url = crate::live::setup::snapshot_link(url);
+        let url = super::super::setup::snapshot_link(url);
         let bytes = self
             .fetch(url, self.credentials.as_ref(), MAX_JPEG, |url| {
                 self.client

@@ -3,14 +3,17 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Access, RpcError, RpcResult,
+    backend::{
+        self, ApiError, KodiEdit, KodiPlaylistEdit, KodiPosition, KodiRepeat, MAX_KODI_ADD,
+        POWER_CONTROL, RemoteLink, TvPowerAction, WebState, linux_only, remote_command,
+        remote_kodi_playlist, snapshot, youtube,
+    },
     view::{self, Subscriptions, Track, VIDEO, View},
 };
-use crate::{
-    controller::{KodiEdit, KodiPlaylistEdit, KodiPosition, KodiRepeat, MAX_KODI_ADD},
-    server::{ApiError, RemoteLink, TvPowerAction, WebState, remote_command, remote_kodi_playlist},
-};
 
+#[path = "methods/files.rs"]
 mod files;
+#[path = "methods/music.rs"]
 mod music;
 
 const ADDON: &str = "plugin.video.youtube";
@@ -281,14 +284,14 @@ pub(super) async fn invoke(
         _ => {}
     }
 
-    let snapshot = web.snapshot();
-    let view = View(&snapshot);
+    let state = snapshot(web);
+    let view = View(&state);
     if params.value("playlistid").as_u64() == Some(0) {
         match method.name {
             // Home Assistant stages album/song playback in Kodi's music
             // playlist, not the real LineUp video queue.
             "Playlist.Clear" => {
-                *web.kodi_music.lock().unwrap() = None;
+                *backend::music(web).lock().unwrap() = None;
                 return Ok(json!("OK"));
             }
             "Playlist.Add" => return music::stage(web, view, params.value("item")),
@@ -329,7 +332,7 @@ pub(super) async fn invoke(
                 }
             };
             command(web, op).await?;
-            Ok(json!(View(&web.snapshots.borrow()).volume()))
+            Ok(json!(View(&snapshot(web)).volume()))
         }
         "Application.SetMute" => {
             let mute = params.value("mute");
@@ -342,10 +345,10 @@ pub(super) async fn invoke(
                 },
             )
             .await?;
-            Ok(json!(View(&web.snapshots.borrow()).muted()))
+            Ok(json!(View(&snapshot(web)).muted()))
         }
         "System.GetProperties" => view::project(&params.fields()?, |field| match field {
-            "canshutdown" | "cansuspend" => Some(json!(tv_power(view) != "unavailable")),
+            "canshutdown" | "cansuspend" => Some(json!(POWER_CONTROL && tv_power(view) != "unavailable")),
             "canhibernate" | "canreboot" => Some(json!(false)),
             _ => None,
         }),
@@ -413,7 +416,7 @@ pub(super) async fn invoke(
         "Player.Stop" => ack(web, json!({"op":"stop"})).await,
         "Player.Seek" => {
             seek(web, view, params.value("value")).await?;
-            Ok(View(&web.snapshots.borrow()).progress())
+            Ok(View(&snapshot(web)).progress())
         }
         "Player.GoTo" => match params.value("to").as_str() {
             Some(op @ ("next" | "previous")) => ack(web, json!({"op":op})).await,
@@ -506,7 +509,7 @@ pub(super) async fn invoke(
             let args = params.value("params");
             match params.value("addonid").as_str() {
                 Some(ADDON) => ack(web, addon_link(args)?.into_add("now")).await,
-                Some(CEC_ADDON) => {
+                Some(CEC_ADDON) if POWER_CONTROL => {
                     let args = args
                         .as_object()
                         .filter(|args| args.len() == 1)
@@ -541,14 +544,19 @@ pub(super) async fn invoke(
     }
 }
 
+fn supported(method: &Method) -> bool {
+    POWER_CONTROL || method.permission != Permission::ControlPower
+}
+
 fn available(method: &Method, access: Access, announcing: bool) -> bool {
-    (method.permission == Permission::ReadData || matches!(access, Access::Write))
+    supported(method)
+        && (method.permission == Permission::ReadData || matches!(access, Access::Write))
         && (method.transport != "Announcing" || announcing)
 }
 
 fn permissions(access: Access, announcing: bool) -> Value {
     json!({"ReadData":true,"ControlPlayback":true,"ControlNotify":announcing,"Navigate":true,
-        "ControlPower":matches!(access, Access::Write),"UpdateData":false,"RemoveData":false,"WriteFile":false,"ControlSystem":false,
+        "ControlPower":POWER_CONTROL && matches!(access, Access::Write),"UpdateData":false,"RemoveData":false,"WriteFile":false,"ControlSystem":false,
         "ControlGUI":false,"ManageAddon":false,"ExecuteAddon":true,"ControlPVR":false,"WriteSetting":false})
 }
 
@@ -570,7 +578,7 @@ fn introspect(params: &Params<'_>, access: Access, announcing: bool) -> RpcResul
     let filter_transport = params.value("filterbytransport") != false;
     let mut methods = Map::new();
     for method in METHODS {
-        if filter_transport && !available(method, access, announcing) {
+        if !supported(method) || filter_transport && !available(method, access, announcing) {
             continue;
         }
         if let Some((id, kind)) = filter {
@@ -601,7 +609,11 @@ fn introspect(params: &Params<'_>, access: Access, announcing: bool) -> RpcResul
             schema["transport"] = json!(method.transport);
         }
         if descriptions {
-            schema["description"] = json!(method.description);
+            schema["description"] = json!(match method.name {
+                "Addons.ExecuteAddon" if !POWER_CONTROL => "Play a YouTube link. Does not launch add-ons.",
+                "Input.ExecuteAction" if !POWER_CONTROL => "Send a supported navigation or media action.",
+                _ => method.description,
+            });
         }
         methods.insert(method.name.into(), schema);
     }
@@ -653,7 +665,7 @@ async fn play_pause(web: &WebState, view: View<'_>, play: Option<bool>) -> RpcRe
     } else {
         command(web, json!({"op":"toggle"})).await?;
     }
-    Ok(json!({"speed":View(&web.snapshots.borrow()).speed()}))
+    Ok(json!({"speed":View(&snapshot(web)).speed()}))
 }
 
 async fn play_entry(web: &WebState, view: View<'_>, position: usize) -> RpcResult<Value> {
@@ -728,7 +740,7 @@ async fn open(web: &WebState, view: View<'_>, item: &Value, options: &Value) -> 
             && let Some(position) = view
                 .queue()
                 .iter()
-                .position(|item| crate::library::youtube(item) && item["id"] == id)
+                .position(|item| youtube(item) && item["id"] == id)
         {
             return play_entry(web, view, position).await;
         }
@@ -1073,6 +1085,9 @@ fn toggle_tv_power(view: View<'_>) -> RpcResult<TvPowerAction> {
 }
 
 async fn set_tv_power(web: &WebState, action: TvPowerAction) -> RpcResult<Value> {
+    if !POWER_CONTROL {
+        return Err(RpcError::Unavailable);
+    }
     ack(web, json!({"op":"tv_power","action":action})).await
 }
 
@@ -1118,6 +1133,7 @@ async fn input(web: &WebState, view: View<'_>, action: &str) -> RpcResult<Value>
     ack(web, json!({"op":op})).await
 }
 
+linux_only! {
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1182,4 +1198,5 @@ mod tests {
         assert_eq!(params.value("item")["file"], "https://youtu.be/abcdefghijk");
         assert!(Params::new(method, &json!({"playlistid":1,"position":4})).is_err());
     }
+}
 }

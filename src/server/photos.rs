@@ -1,4 +1,8 @@
+use axum::{Extension, body::Body};
+use futures_util::stream;
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 use axum::extract::{ConnectInfo, FromRequest, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -21,6 +25,7 @@ pub(super) fn routes() -> Router<WebState> {
         .route("/api/photos/image/{album}/{id}", get(image))
         .route("/api/photos/shows", get(shows).post(update_show))
         .route("/api/photos/play", post(play))
+        .layer(Extension(Arc::new(Semaphore::new(3))))
 }
 
 fn photo_error(error: anyhow::Error) -> ApiError {
@@ -171,18 +176,46 @@ struct Image {
 
 async fn image(
     State(web): State<WebState>,
+    Extension(images): Extension<Arc<Semaphore>>,
     Path((album, id)): Path<(String, String)>,
     Query(query): Query<Image>,
 ) -> HttpResult<Response> {
     let _request = web.photos.request().ok_or_else(ApiError::busy)?;
-    let bytes = web
+    let slot = images.acquire_owned().await.map_err(|_| ApiError::busy())?;
+    let (bytes, permit) = web
         .photos
-        .image(&album, &id, query.preview)
+        .leased_image(&album, &id, query.preview)
         .await
         .map_err(photo_error)?;
     let content_type =
         immich::image_type(&bytes).ok_or_else(|| photo_error(Error::Upstream.into()))?;
-    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+    let length = bytes.len().to_string();
+    // Bound slow readers too. Recheck album access before handing off each
+    // slice; splitting Bytes here shares the existing rendition's allocation.
+    let body = Body::from_stream(stream::try_unfold(
+        (bytes, slot, permit),
+        |(mut bytes, slot, permit)| async move {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            if permit.revoked() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Image access was revoked",
+                ));
+            }
+            let chunk = bytes.split_to(bytes.len().min(64 * 1024));
+            Ok(Some((chunk, (bytes, slot, permit))))
+        },
+    ));
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_LENGTH, length.as_str()),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn shows(State(web): State<WebState>) -> Json<Vec<Show>> {

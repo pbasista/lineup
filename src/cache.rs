@@ -176,8 +176,15 @@ pub struct Cache(Arc<Inner>);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Replay {
     Video,
+    VideoFps,
     Audio,
     AudioScenes,
+}
+
+impl Replay {
+    pub(crate) fn is_video(self) -> bool {
+        matches!(self, Self::Video | Self::VideoFps)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

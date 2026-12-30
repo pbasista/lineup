@@ -1,0 +1,294 @@
+from collections import OrderedDict
+from email.message import Message
+import json
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
+import unittest
+import urllib.error
+
+
+worker = runpy.run_path(str(Path(__file__).with_name('worker.py')))
+ID = 'abcdefghijk'
+AVC = [60, 60, 60, 60, 60, 0, 0]
+
+
+def video(itag, width, height, fps, codec, note=''):
+    return {'format_id': itag, 'url': f'https://r1.googlevideo.com/videoplayback?itag={itag}',
+            'protocol': 'https', 'ext': 'mp4', 'acodec': 'none', 'vcodec': codec,
+            'width': width, 'height': height, 'fps': fps, 'format_note': note}
+
+
+class InventoryWorker:
+    qjs = True
+
+    def __init__(self, **profiles):
+        self.profiles = profiles
+        self.attempts = []
+
+    def inventory_rpc(self, request, id, start):
+        profile = request['profile']
+        self.attempts.append((profile, request['budgetMs']))
+        return {'info': {'id': id, 'title': 'Fixture', 'duration': 120, 'availability': 'public',
+                         'formats': self.profiles[profile]}, '_timing': {}}
+
+    def verify(self, request, start):
+        return {'status': 200}
+
+
+class FrameRatePolicy(unittest.TestCase):
+    def test_prefers_playable_nominal_rate_before_hdr_and_resolution(self):
+        formats = [video('337', 3840, 2160, 30, 'vp09.02.51.10', 'HDR10'),
+                   video('339', 3840, 2160, 59.94, 'vp09.02.51.10', 'HDR10'),
+                   video('137', 1920, 1080, 60, 'avc1.640028')]
+        for prefer_fps, hdr_cap, expected in ((False, 30, '337'), (True, 30, '137'), (True, 59.94, '339')):
+            with self.subTest(prefer_fps=prefer_fps, hdr_cap=hdr_cap):
+                fixture = InventoryWorker(fast=formats)
+                result = worker['inspect_video'](fixture, {
+                    'id': ID, 'prefer_fps': prefer_fps,
+                    'caps': {'hdr10': True, 'avc': AVC, 'vp9-10': [30] * 6 + [hdr_cap]},
+                })
+                self.assertEqual(result['video']['format'], expected)
+                self.assertEqual(result['qualityDowngrade'], '')
+                self.assertEqual([profile for profile, _ in fixture.attempts], ['fast'])
+
+    def test_preserves_sdr_and_resolution_caps(self):
+        formats = [video('337', 3840, 2160, 60, 'vp09.02.51.10', 'HDR10'),
+                   video('315', 3840, 2160, 59.94, 'vp09.00.51.08'),
+                   video('137', 1920, 1080, 60, 'avc1.640028')]
+        for limit, expected in ((0, '315'), (1080, '137')):
+            with self.subTest(limit=limit):
+                fixture = InventoryWorker(fast=formats)
+                result = worker['inspect_video'](fixture, {
+                    'id': ID, 'prefer_fps': True, 'maxHeight': limit,
+                    'caps': {'hdr10': False, 'hlg': False, 'avc': AVC, 'vp9': [60] * 7, 'vp9-10': [60] * 7},
+                })
+                self.assertEqual(result['video']['format'], expected)
+                self.assertFalse(result['video']['hdr'])
+                self.assertEqual([profile for profile, _ in fixture.attempts], ['fast'])
+
+    def test_inspect_does_not_wait_for_unoffered_hevc_or_uhd_avc(self):
+        caps = {'avc': [60] * 6 + [30], 'vp9': [30] * 7, 'hevc-10': [60] * 6 + [32], 'hdr10': True}
+        hd = video('299', 1920, 1080, 60, 'avc1.64002a')
+        uhd = video('313', 3840, 2160, 24, 'vp9')
+        for prefer_fps, fmt in ((True, hd), (False, uhd)):
+            fixture = InventoryWorker(fast=[fmt])
+            result = worker['inspect_video'](fixture, {'id': ID, 'caps': caps, 'prefer_fps': prefer_fps})
+            self.assertEqual(result['video']['format'], fmt['format_id'])
+            self.assertEqual(result['qualityDowngrade'], '')
+            self.assertEqual([profile for profile, _ in fixture.attempts], ['fast'])
+
+    def test_inspect_accepts_ntsc_hdr_as_full_quality_alongside_integer_sdr(self):
+        fixture = InventoryWorker(fast=[video('299', 1920, 1080, 60, 'avc1.64002a'),
+                                        video('337', 3840, 2160, 59.94, 'vp09.02.51.10', 'HDR10')])
+        result = worker['inspect_video'](fixture, {'id': ID})
+        self.assertEqual(result['video']['format'], '337')
+        self.assertEqual(result['qualityDowngrade'], '')
+        self.assertEqual([profile for profile, _ in fixture.attempts], ['fast'])
+
+    def test_upgrades_reduced_inventory_without_probing_complete_30_fps(self):
+        request = {'id': ID, 'prefer_fps': True, 'caps': {'avc': AVC}}
+        for width, height, expect_upgrade in ((1280, 720, True), (1920, 1080, False)):
+            with self.subTest(height=height):
+                fixture = InventoryWorker(fast=[video('136', width, height, 30, 'avc1.640028')],
+                                          full=[video('137', 1920, 1080, 60, 'avc1.640028')])
+                result = worker['inspect_video'](fixture, request)
+                self.assertEqual(result['video']['fps'], 60 if expect_upgrade else 30)
+                self.assertEqual(result['qualityDowngrade'], '')
+                profiles = [profile for profile, _ in fixture.attempts]
+                self.assertEqual(profiles, ['fast', 'full'] if expect_upgrade else ['fast'])
+                if expect_upgrade:
+                    self.assertLessEqual(fixture.attempts[-1][1], worker['FULL_UPGRADE_SECONDS'] * 1000)
+
+
+class ExtractorInventory(unittest.TestCase):
+    def setUp(self):
+        self.instance = worker['Worker'](None)
+        ie = type(self.instance.fast.get_info_extractor('Youtube'))
+
+        class OfflineYoutubeIE(ie):
+            @classmethod
+            def ie_key(cls):
+                return ie.ie_key()
+
+            def _real_extract(self, url):
+                id = self._match_id(url)
+                if id != ID:
+                    return self.url_result(f'https://www.youtube.com/watch?v={ID}', self.ie_key())
+                fmt = video('137/hd', 1920, 1080, 60, 'avc1.640028')
+                fmt.pop('protocol')
+                fmt['http_headers'] = {'Referer': 'https://www.youtube.com/'}
+                fmt['cookies'] = 'ticket=private-test-marker; Domain=.googlevideo.com; Path=/; Secure'
+                drm = {**video('337', 3840, 2160, 60, 'vp09.02.51.10', 'HDR10'), 'has_drm': True}
+                return {'id': id, 'title': 'Fixture', 'duration': 120,
+                        'availability': 'public', 'is_live': False, 'was_live': False,
+                        'formats': [fmt, drm],
+                        'subtitles': {'en': [{'url': 'https://www.youtube.com/captions.vtt', 'name': 'English'}]}}
+
+        self.instance.fast.add_info_extractor(OfflineYoutubeIE())
+
+    def inventory(self, id=ID, **options):
+        return self.instance.handle({'op': 'inventory', 'profile': 'fast', 'id': id,
+                                     'budgetMs': 1000, **options})
+
+    def test_inventory_preserves_yt_dlp_normalization(self):
+        info = self.inventory()['info']
+        self.assertEqual(info['id'], ID)
+        self.assertEqual(info['live_status'], 'not_live')
+        self.assertEqual([fmt['format_id'] for fmt in info['formats']], ['137_hd'])
+        fmt = info['formats'][0]
+        self.assertEqual(fmt['protocol'], 'https')
+        self.assertEqual(fmt['http_headers']['Referer'], 'https://www.youtube.com/')
+        self.assertTrue(fmt['http_headers']['User-Agent'])
+        self.assertNotIn('private-test-marker', json.dumps(info))
+        self.assertEqual(info['subtitles']['en'], [
+            {'ext': 'vtt', 'url': 'https://www.youtube.com/captions.vtt', 'name': 'English'},
+        ])
+
+    def test_redirect_preserves_resolved_identity_without_caching_under_requested_id(self):
+        requested = 'zyxwvutsrqp'
+        self.assertEqual(self.inventory(requested)['info']['id'], ID)
+        self.assertEqual(self.inventory(requested, cacheOnly=True)['reason'], 'uncached')
+
+
+class InventoryFailures(unittest.TestCase):
+    SENSITIVE = 'https://r1.googlevideo.com/videoplayback?sig=private-test-marker'
+    INFO = {'id': ID, 'title': 'Fixture', 'duration': 120, 'availability': 'public',
+            'formats': [video('137', 1920, 1080, 60, 'avc1.640028')]}
+
+    def fixture(self, outcome, warning=None):
+        instance = worker['Worker'].__new__(worker['Worker'])
+        instance.logger = worker['QuietLogger']()
+        instance.recent = OrderedDict()
+        instance.full = instance.qjs = None
+
+        def extract(*_args, **_kwargs):
+            if warning:
+                instance.logger.warning(f'[youtube] {ID}: {warning} {self.SENSITIVE}')
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        instance.fast = SimpleNamespace(extract_info=extract)
+        return instance
+
+    def inventory(self, instance, **options):
+        return instance.handle({'op': 'inventory', 'profile': 'fast', 'id': ID,
+                                'budgetMs': 1000, **options})
+
+    def test_partial_sign_in_and_drm_warnings_keep_public_inventory_cacheable(self):
+        for warning, reason in (
+                ('One or more player clients are being asked to sign in; some formats may be missing.',
+                 'client-sign-in'),
+                ('Some tv client https formats have been skipped as they are DRM protected.', 'format-drm')):
+            with self.subTest(warning=reason):
+                instance = self.fixture(self.INFO, warning)
+                result = self.inventory(instance)
+                self.assertEqual(result['info']['formats'][0]['format_id'], '137')
+                self.assertEqual(result['_timing']['fastExtractWarning'], reason)
+                self.assertNotIn(self.SENSITIVE, json.dumps(result))
+                cached = self.inventory(instance, cacheOnly=True)
+                self.assertEqual(cached['info']['formats'][0]['format_id'], '137')
+                self.assertNotIn('fastExtractWarning', cached['_timing'])
+
+    def test_item_wide_restriction_warning_prevents_returning_or_caching_inventory(self):
+        for info, warning, diagnostic in (
+                (self.INFO, 'This video is age-restricted; some formats may be missing.', 'age-gated'),
+                ({**self.INFO, 'formats': []},
+                 'This video is DRM protected and only images are available for download.', 'drm-only')):
+            with self.subTest(diagnostic=diagnostic):
+                instance = self.fixture(info, warning)
+                result = self.inventory(instance)
+                self.assertEqual((result['reason'], result['errorKind']), ('restricted', 'access'))
+                self.assertEqual(result['_timing']['fastExtractWarning'], diagnostic)
+                self.assertEqual(self.inventory(instance, cacheOnly=True)['reason'], 'uncached')
+
+    def test_optional_http_refusal_is_not_a_global_challenge(self):
+        warning = 'Unable to download API page: HTTP Error 403: Forbidden'
+        public = self.inventory(self.fixture(self.INFO, warning))
+        self.assertEqual(public['info']['formats'][0]['format_id'], '137')
+        self.assertEqual(public['_timing']['fastExtractStatus'], 403)
+        failure = self.inventory(self.fixture(worker['DownloadError']('Failed to extract any player response'), warning))
+        self.assertEqual((failure['reason'], failure['errorKind']), ('http-rejected', 'rejected'))
+        self.assertEqual(failure['_timing']['fastExtractStatus'], 403)
+        self.assertNotIn(self.SENSITIVE, json.dumps(failure))
+
+    def test_observed_rate_limit_is_not_ignored_when_an_optional_request_failed(self):
+        warning = 'Unable to download API page: HTTP Error 429: Too Many Requests'
+        result = self.inventory(self.fixture(self.INFO, warning))
+        self.assertEqual((result['reason'], result['errorKind']), ('rate', 'access'))
+        self.assertNotIn('info', result)
+        self.assertEqual(result['_timing']['fastExtractStatus'], 429)
+
+    def test_final_playability_reason_is_redacted_and_specific(self):
+        for message, reason in (
+                ('Sign in to confirm you’re not a bot. See', 'verification'),
+                ('Video unavailable. YouTube is requiring a captcha challenge before playback.', 'verification'),
+                ('Video unavailable. Please sign in to confirm your age.', 'restricted'),
+                ('This video is private.', 'restricted'),
+                ('This video is DRM protected.', 'restricted'),
+                ("This content isn’t available, try again later.", 'rate'),
+                ('Video unavailable; for other items you can sign in. See', 'unavailable')):
+            with self.subTest(message=message):
+                error = worker['DownloadError'](f'ERROR: [youtube] {ID}: {message} {self.SENSITIVE}')
+                result = self.inventory(self.fixture(error))
+                self.assertEqual(result['reason'], reason)
+                self.assertNotIn(self.SENSITIVE, json.dumps(result))
+                self.assertNotIn('fastExtractStatus', result['_timing'])
+
+    def test_wrapped_status_classifies_metadata_transport_not_media(self):
+        for status, reason, kind in ((401, 'http-rejected', 'rejected'), (403, 'http-rejected', 'rejected'),
+                                     (429, 'rate', 'access'), (451, 'restricted', 'access'),
+                                     (408, 'temporary', 'network'), (503, 'temporary', 'network')):
+            with self.subTest(status=status):
+                http = worker['HTTPError'](SimpleNamespace(status=status, reason=self.SENSITIVE))
+                extractor = worker['ExtractorError']('Unable to download player response', cause=http)
+                wrapped = worker['DownloadError']('error occurred', (type(extractor), extractor, None))
+                result = self.inventory(self.fixture(wrapped))
+                self.assertEqual((result['reason'], result['errorKind']), (reason, kind))
+                self.assertEqual(result['_timing']['fastExtractStatus'], status)
+                self.assertNotIn(self.SENSITIVE, json.dumps(result))
+
+    def test_tls_failure_is_not_a_temporary_extraction_failure(self):
+        result = self.inventory(self.fixture(worker['SSLError'](self.SENSITIVE)))
+        self.assertEqual((result['reason'], result['errorKind']), ('metadata', 'network'))
+        self.assertNotIn(self.SENSITIVE, json.dumps(result))
+
+    def test_solver_warning_does_not_make_an_unavailable_item_retryable(self):
+        for message, reason in (('This video has been removed.', 'unavailable'),
+                                ('No video formats found!', 'solver')):
+            with self.subTest(message=message):
+                error = worker['DownloadError'](f'ERROR: [youtube] {ID}: {message}')
+                result = self.inventory(self.fixture(error, 'Signature solving failed.'))
+                self.assertEqual(result['reason'], reason)
+
+    def test_advisory_sign_in_does_not_mask_a_deadline(self):
+        result = self.inventory(self.fixture(worker['MetadataDeadline'](),
+                                             'One or more player clients are being asked to sign in; some formats may be missing.'))
+        self.assertEqual(result['reason'], 'timeout')
+        self.assertEqual(result['_timing']['fastExtractWarning'], 'client-sign-in')
+
+
+class StreamHeadFailures(unittest.TestCase):
+    def test_http_refusals_do_not_all_renew_the_signed_url(self):
+        for status, header, reason in (
+                (403, None, 'stream-rejected'), (404, None, 'stream-rejected'),
+                (403, ('WWW-Authenticate', 'Bearer'), 'http-rejected'),
+                (403, ('Retry-After', '60'), 'rate'), (401, None, 'http-rejected'),
+                (429, None, 'rate'), (451, None, 'restricted'), (503, None, 'network')):
+            with self.subTest(status=status, header=header):
+                headers = Message()
+                if header:
+                    headers[header[0]] = header[1]
+
+                def open_head(request, **_kwargs):
+                    self.assertEqual(request.get_method(), 'HEAD')
+                    raise urllib.error.HTTPError(request.full_url, status, 'not logged', headers, None)
+
+                result = worker['stream_head'](SimpleNamespace(open=open_head),
+                                               'https://r1.googlevideo.com/videoplayback', {})
+                self.assertEqual(result, (status, reason))
+
+
+if __name__ == '__main__':
+    unittest.main()

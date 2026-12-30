@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use crate::{
     i18n::Language,
     library::{Library, live, number, text},
+    osd::{self, CONTROL_TIMEOUT_MS, Control, Direction},
 };
 
 use super::{
@@ -153,14 +154,14 @@ impl Focus {
         }
     }
 
-    fn next_in_row(self, mut row: impl Iterator<Item = Self>) -> Self {
-        let first = row.next().expect("control row is not empty");
-        if self == first {
-            row.next().unwrap_or(first)
-        } else {
-            row.skip_while(|button| *button != self)
-                .nth(1)
-                .unwrap_or(first)
+    fn from_control(control: Control) -> Self {
+        match control {
+            Control::AudioTrack => Self::Track(Kind::Audio),
+            Control::SubtitleTrack => Self::Track(Kind::Subtitle),
+            Control::Qr => Self::Qr,
+            Control::Language => Self::Language,
+            Control::Power => Self::TV_POWER,
+            transport => Self::Transport(transport as usize),
         }
     }
 
@@ -175,6 +176,7 @@ impl Focus {
         // None means live: no seek buttons or scene column.
         let live = scenes.is_none();
         let scenes = scenes.unwrap_or(0);
+        let direction = Direction::from_key(key);
         match (self, key) {
             (
                 focus @ (Self::Transport(_)
@@ -182,26 +184,17 @@ impl Focus {
                 | Self::Qr
                 | Self::Language
                 | Self::TvPower(_)),
-                "left" | "right",
-            ) => {
-                let row = (0..CONTROLS.len())
-                    .filter(|&i| !live || !seeks(CONTROLS[i]))
-                    .map(Self::Transport)
-                    .chain(buttons.tracks.0.then_some(Self::Track(Kind::Audio)))
-                    .chain(buttons.tracks.1.then_some(Self::Track(Kind::Subtitle)))
-                    .chain(buttons.audio.then_some(Self::Qr))
-                    .chain([Self::Language])
-                    .chain(buttons.power.then_some(Self::TV_POWER));
+                _,
+            ) if direction.is_some_and(Direction::horizontal) => {
+                let row = osd::linux_controls(live, buttons.audio, buttons.tracks, buttons.power)
+                    .map(Self::from_control);
                 let focus = if matches!(focus, Self::TvPower(_)) {
                     Self::TV_POWER
                 } else {
                     focus
                 };
-                if key == "left" {
-                    focus.next_in_row(row.rev())
-                } else {
-                    focus.next_in_row(row)
-                }
+                osd::step_row(row, focus, direction == Some(Direction::Right))
+                    .expect("transport controls are always present")
             }
             (Self::Qr, "ok") => Self::Pairing,
             (Self::Pairing, "ok" | "back" | "menu") => Self::Qr,
@@ -235,11 +228,7 @@ impl Focus {
             .chain(music.then_some(Self::PhotoMusic))
             .chain([Self::Language])
             .chain(power.then_some(Self::TV_POWER));
-        if right {
-            focus.next_in_row(row)
-        } else {
-            focus.next_in_row(row.rev())
-        }
+        osd::step_row(row, focus, right).expect("slideshow controls are always present")
     }
 
     fn slideshow_action(
@@ -260,7 +249,9 @@ impl Focus {
             "down" | "forward" | "fast_forward" => "next",
             "ok" if music_focused => return Some(json!({"op":"toggle"})),
             "play" | "pause" | "toggle" if music_focused => return Some(json!({"op":key})),
-            "previous" | "previous_track" | "next" if music => return Some(playback_action(key)),
+            "previous" | "previous_track" | "next" if music => {
+                return Some(osd::playback_command(key, false));
+            }
             "ok" | "toggle" => "toggle",
             "play" => "resume",
             "previous_track" => "previous",
@@ -300,11 +291,7 @@ impl Focus {
 }
 
 pub(super) fn vertical(index: usize, count: usize, down: bool) -> usize {
-    if down {
-        (index + 1) % count
-    } else {
-        index.checked_sub(1).unwrap_or(count - 1)
-    }
+    osd::step_index(index, count, down)
 }
 
 fn seek(position: f64, delta: f64) -> Value {
@@ -370,13 +357,6 @@ impl ChannelPreview {
                 until_ms,
             });
         }
-    }
-}
-
-fn playback_action(op: &str) -> Value {
-    match op {
-        "previous_track" => json!({"op":"previous","skip_restart":true}),
-        _ => json!({"op":op}),
     }
 }
 
@@ -644,7 +624,7 @@ impl Controller {
             self.focus = Focus::default();
         }
         self.note_interaction(now);
-        self.overlay_until = now + Duration::from_secs(8);
+        self.overlay_until = now + Duration::from_millis(CONTROL_TIMEOUT_MS);
         match op {
             "channel_up" | "channel_down" => return self.browse_channel(op == "channel_up"),
             "ok" if self.channel.is_some() => return self.channel_action(),
@@ -771,7 +751,7 @@ impl Controller {
             }
             "ok" => match self.focus {
                 Focus::Transport(i) if matches!(CONTROLS[i], "next" | "previous") => {
-                    return Some(json!({"op":CONTROLS[i], "_osd_wrap":true}));
+                    return Some(osd::playback_command(CONTROLS[i], true));
                 }
                 Focus::Transport(i) => CONTROLS[i],
                 Focus::Track(kind) => return self.remote_track(kind),
@@ -820,7 +800,7 @@ impl Controller {
                 };
                 json!({"op":"settings","patch":{"volume":volume}})
             }
-            _ => playback_action(op),
+            _ => osd::playback_command(op, false),
         })
     }
 
@@ -870,7 +850,7 @@ mod tests {
             ("channel_down", &mapped, Previous::Track("first".into())),
             ("previous", &empty, Previous::Restart(20.)),
         ] {
-            let command = playback_action(cec_action(key, map));
+            let command = osd::playback_command(cec_action(key, map), false);
             assert_eq!(command["op"], "previous");
             assert_eq!(
                 previous_target(&lib, &order, 24., command["skip_restart"] == true, false),

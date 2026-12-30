@@ -1,7 +1,8 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
 import { cachedMediaFor, command, photoRequest, usePhotoQuery } from './api.js';
-import { Artwork, CachedDownload, Choice, Icon, IconButton, LiveBadge, PlaybackCache, PlaybackModePicker, time } from './ui.js';
-import { activeAudioOutput, codecName, hasPlayback, join, playbackDecoding, playbackVideo, playerStatus, recommendationTitle, videoTier } from './capability.js';
+import { Artwork, CachedDownload, Choice, Details, DynamicRangePicker, Icon, IconButton, LiveBadge, PlaybackCache, PlaybackModePicker, time, VideoPriorityPicker } from './ui.js';
+import { activeAudioOutput, androidPlaybackMetrics, codecName, hasPlayback, join, playbackDecoding, playbackVideo, playerStatus, recommendationTitle, videoTier } from './capability.js';
+import { previewArtworkHint, usePreviewStage } from './screen.js';
 import { sponsorLabel } from './sponsorblock.js';
 import { LivePhotoVideos } from './photo-editor.js';
 import { locale, mark, message as systemMessage, n, t } from './i18n.js';
@@ -267,8 +268,8 @@ function StillDetails({ player }) {
 function PlayerReadiness({ device, settings, connected }) {
   if (!connected) return t('Waiting for LineUp…');
   if (!device?.recommended) return t('Checking the display and speakers…');
-  if (device.mpv_available === false) return withLink(t('Install mpv on the player, then {linkStart}check outputs{linkEnd}.', linkSlots), '#hardware');
-  if (!device.audio?.length && settings.audio_device === 'auto') {
+  if (device.android !== true && device.mpv_available === false) return withLink(t('Install mpv on the player, then {linkStart}check outputs{linkEnd}.', linkSlots), '#hardware');
+  if (device.android !== true && !device.audio?.length && settings.audio_device === 'auto') {
     return withLink(t('Connect speakers or choose an {linkStart}audio output in Settings{linkEnd}.', linkSlots), '#settings');
   }
   return withLink(t('Recommended: {recommendation}. {linkStart}Check hardware{linkEnd}', {
@@ -276,15 +277,23 @@ function PlayerReadiness({ device, settings, connected }) {
   }), '#hardware');
 }
 
+function AndroidStats({ player }) {
+  const [open, setOpen] = useState(false);
+  return html`<details class="now-facts now-android-stats" onToggle=${(event) => setOpen(event.currentTarget.open)}>
+    <summary>${t('Current playback')}</summary>${open && html`<${Details} rows=${androidPlaybackMetrics(player)} />`}
+  </details>`;
+}
+
 export function NowPlaying({ item, player = {}, settings = {}, device, connected, cache = {}, cacheDownloads, segments = emptySegments, tracks, message, run }) {
+  const android = device?.android === true;
   const live = item?.provider === 'live';
   const still = live && player.live_still;
   const active = !still && hasPlayback(player.status);
-  const video = !still && playbackVideo(player);
+  const video = active && (playbackVideo(player) || (android && Boolean(player.video)));
   const media = cachedMediaFor(item, cacheDownloads);
-  const quality = video && videoTier(player.height, player.fps);
-  const playback = active && join(codecName(player.codec), playbackDecoding(player, video));
-  const sink = activeAudioOutput(player);
+  const quality = video && (videoTier(player.height, player.fps) || (android && player.quality));
+  const playback = active && (android ? join(player.video, player.audio) : join(codecName(player.codec), playbackDecoding(player, video)));
+  const sink = !android && activeAudioOutput(player);
   const title = item?.title || (item ? item.id : t('Nothing playing'));
   const immich = item?.provider === 'immich';
   const liveWarning = live && (player.status === 'playing' || player.status === 'buffering') && player.live_warning;
@@ -309,6 +318,8 @@ export function NowPlaying({ item, player = {}, settings = {}, device, connected
             : t('Current video quality')}>
             <${Icon} name="screen" />${quality}
           </span>`}
+          ${item && android && video && typeof player.hdr === 'boolean' && html`<span class="tag">${player.hdr ? t('HDR') : t('SDR')}</span>`}
+          ${item && android && active && player.tunnel && html`<span class="tag">${t('Tunneled')}</span>`}
         </div>
         <h2>${youtubeUrl && !uploadDate ? html`<a class="now-youtube" href=${youtubeUrl} target="_blank" rel="noreferrer"
           aria-label=${t('{title} · Watch on YouTube (opens in a new tab)', { title })} title=${t('Watch on YouTube (opens in a new tab)')}>${title}</a>` : title}</h2>
@@ -322,6 +333,8 @@ export function NowPlaying({ item, player = {}, settings = {}, device, connected
         <${PlaybackModePicker} value=${settings.mode ?? 'auto'} update=${(mode) => run('settings', { patch: { mode } })} />
         ${item && !live && html`<${PlaybackCache} ...${{ player, cache }} />`}
       </div>
+      ${android && html`<${DynamicRangePicker} preferSdr=${settings.prefer_sdr} connected=${connected} update=${(prefer_sdr) => run('settings', { patch: { prefer_sdr } })} />`}
+      <${VideoPriorityPicker} preferFps=${settings.prefer_fps} connected=${connected} update=${(prefer_fps) => run('settings', { patch: { prefer_fps } })} />
       ${media && html`<${CachedDownload} ...${{ item, media }} showSaved=${true} />`}
     </div>
     ${youtubeUrl && active && (tracks || player.status === 'loading') && html`<${MediaTracks}
@@ -335,6 +348,7 @@ export function NowPlaying({ item, player = {}, settings = {}, device, connected
         href=${player.position >= 1 ? `${youtubeUrl}&t=${Math.floor(player.position)}s` : youtubeUrl}
         title=${t('Open this clip in a new tab on this device')}>${player.position >= 1 ? t('Watch on YouTube at {time}', { time: time(player.position) }) : t('Watch on YouTube')}</a>`}
     </div>`}
+    ${item && android && active && (player.video || player.audio || player.playing) && html`<${AndroidStats} player=${player} />`}
     ${youtubeUrl && html`<${VideoFacts} key=${`facts:${item.key}`} ...${{ item, uploadDate, youtubeUrl }} />`}
     ${youtubeUrl && segments.length > 0 && html`<${SegmentDetails} key=${item.key} segments=${segments} />`}
   </section>`;
@@ -507,9 +521,11 @@ function PlaybackPhotos({ presentation, immich, active, connected, showPhotos, r
 }
 
 export function PlaybackScreen({ screen, device, presentation, immich, active, showTV, showPhotos, tvTheme, run, notify }) {
-  const { frame, imageFailed, canCapture, busy, display, connected, paused, error, refresh, togglePaused } = screen;
+  const { frame, imageFailed, canCapture, busy, display, connected, paused, error, refresh, togglePaused, android, player } = screen;
+  const stage = usePreviewStage(screen);
   const [size, setSize] = useState(null);
-  const resolution = device?.mode || (size?.url === frame?.url ? size?.label : '');
+  const outputResolution = !android && device?.mode;
+  const resolution = outputResolution || (size?.url === frame?.url ? size?.label : '');
   const status = screen.unavailable || (busy ? t('Capturing…') : paused ? t('Automatic updates paused')
     : frame ? t('Last image at {time}', { time: frame.time }) : screen.loading ? t('Waiting for playback') : t('No image yet'));
   const theme = tvTheme === 'light' ? 'dark' : 'light';
@@ -524,18 +540,19 @@ export function PlaybackScreen({ screen, device, presentation, immich, active, s
         <${IconButton} icon="expand" label=${t('Open TV screen and remote')} onClick=${showTV} />
       </div>`}
     </header>
-    ${display !== false && html`<div class="screen-frame">
+    ${display !== false && html`<div class="screen-frame" ref=${stage}>
       ${frame ? html`<img key=${frame.url} src=${frame.url} alt=${t('Captured TV screen')} onError=${() => imageFailed(frame)}
         onLoad=${(event) => {
-          if (device?.mode) return;
+          if (outputResolution) return;
           const { naturalWidth, naturalHeight } = event.currentTarget;
           setSize({ url: frame.url, label: t('{width} × {height}', { width: dimension.format(naturalWidth), height: dimension.format(naturalHeight) }) });
         }} />` : html`<span class="home-tv-placeholder" aria-hidden="true"><${Icon} name="screen" /></span>`}
     </div>`}
     <div class="home-tv-caption">
       <small class="muted">${status}</small>
-      ${resolution && html`<small class="tag" title=${device?.mode ? t('TV output resolution') : t('Captured frame resolution')}>${resolution}</small>`}
+      ${resolution && html`<small class="tag" title=${outputResolution ? t('TV output resolution') : t('Captured frame resolution')}>${resolution}</small>`}
     </div>
+    ${android && display === true && html`<small class="home-tv-error muted">${previewArtworkHint(player?.tunnel)}</small>`}
     ${error && html`<small class="home-tv-error muted" role="status">${device?.output === 'x11' || device?.output === 'wayland'
       ? t('Desktop previews may require a playing video. See TV screen for details.') : error}</small>`}
     <${PlaybackPhotos} ...${{ presentation, immich, active, connected, showPhotos, run, notify }} />

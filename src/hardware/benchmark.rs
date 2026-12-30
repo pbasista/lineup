@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -219,18 +219,24 @@ impl Cache {
                 .all(|(path, old)| stamp(path).as_ref() == Some(old))
     }
 
-    fn load(path: &Path, key: &str) -> Option<Self> {
-        let file = fs::File::open(path).ok()?;
-        if file.metadata().ok()?.len() > CACHE_BYTES {
+    fn read(path: &Path) -> Option<Self> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > CACHE_BYTES {
             return None;
         }
         let input = std::io::BufReader::new(file.take(CACHE_BYTES));
         let mut cache: Self = serde_json::from_reader(input).ok()?;
-        if !cache.matching(key) {
-            return None;
-        }
         cache.history.truncate(HISTORY_LIMIT);
         Some(cache)
+    }
+
+    fn load(path: &Path, key: &str) -> Option<Self> {
+        Self::read(path).filter(|cache| cache.matching(key))
     }
 
     fn apply_evidence(&mut self, device: &mut Value) {
@@ -327,6 +333,14 @@ pub(super) fn restore(device: &mut Value, key: &str) {
     cache.apply_evidence(device);
     device["benchmark_retained"] = json!(cache.retained);
     device["benchmark_history"] = Value::Array(cache.history);
+}
+
+// The passive verifier does not open DRM devices to reproduce the fingerprint.
+// Report these observations as history only, never as current capabilities.
+pub(super) fn previous_runs() -> Vec<Value> {
+    cache_path()
+        .and_then(|path| Cache::read(&path))
+        .map_or_else(Vec::new, |cache| cache.history)
 }
 
 fn history_run(device: &Value, quick: bool, retained: bool) -> Value {
@@ -671,6 +685,7 @@ fn renderer<'a>(vo: Option<&str>, gl: Option<&'a str>, yu12: bool) -> (&'a str, 
 }
 
 mod decoder;
+pub(super) use decoder::smoke_detail;
 
 fn evaluate(
     m: &Measurement,

@@ -1,6 +1,12 @@
 # LineUp guide
 
-[First installation](README.md#install-on-linux) · [Troubleshooting](#troubleshooting) · [Playback](#playback-and-playlists) · [TV remote](#tv-remote) · [Cameras](#live-cameras-and-broadcasts) · [Photos](#immich-photos-and-videos) · [Other remotes](#kodi-and-enigma2-remotes) · [Administration](#administration)
+[Install on Linux](README.md#install-on-linux) · [Install on Android](README.md#install-on-android) · [Troubleshooting](#troubleshooting) · [Playback](#playback-and-playlists) · [TV remote](#tv-remote) · [Cameras](#live-cameras-and-broadcasts) · [Photos](#immich-photos-and-videos) · [Other remotes](#kodi-and-enigma2-remotes) · [Administration](#administration)
+
+## Android TV, phones and tablets
+
+The experimental [Android app](ANDROID.md#download-and-install) runs on ARMv7 and ARM64 devices with Android 8 or later. Open LineUp to start the player and its browser controller. It does not start at boot. Use the [address shown on the device](#network-access).
+
+Android uses the device’s media decoders and audio output. There is no Linux service, mpv installation or separate YouTube tool download. Install a newer signed APK to update the app and its YouTube tools. See [Android playback](ANDROID.md#playback) for HDR, remote controls, standby and previews.
 
 ## Other Linux systems
 
@@ -20,9 +26,9 @@ Download `SHA256SUMS` and the matching archive from [Releases](https://github.co
 
 | Linux system | Archive |
 | --- | --- |
-| ARM64 (`arm64`, `aarch64`) | `lineup-0.1.2-linux-aarch64.tar.gz` |
-| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.1.2-linux-x86_64.tar.gz` |
-| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.1.2-linux-armv7.tar.gz` |
+| ARM64 (`arm64`, `aarch64`) | `lineup-0.2.0-linux-aarch64.tar.gz` |
+| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.2.0-linux-x86_64.tar.gz` |
+| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.2.0-linux-armv7.tar.gz` |
 
 For YouTube, LineUp installs and verifies yt-dlp. It uses system Deno 2.3+ or Node.js 22+ if present. On 64-bit ARM and x86 with glibc 2.27+, it can install Deno itself. On 32-bit ARM or musl, install a supported JavaScript runtime system-wide first. The portable yt-dlp fallback on ARM32 also needs system Python 3.11+.
 
@@ -31,7 +37,7 @@ On 32-bit ARM, some distributions provide only an older Node.js. Install a suppo
 Verify and extract the archive, substituting its filename:
 
 ```sh
-archive=lineup-0.1.2-linux-aarch64.tar.gz
+archive=lineup-0.2.0-linux-aarch64.tar.gz
 grep -F "  $archive" SHA256SUMS | sha256sum --check - && tar -xzf "$archive"
 ```
 
@@ -66,7 +72,7 @@ For a **dedicated player** instead, run `bash install.sh --source .` in a truste
 
 The automatic installer takes this build path when no binary is published for the installed architecture. It downloads the matching source tag, or the same version from `main` if there is no tag yet. It uses a temporary minimal Rust toolchain from rustup.rs if needed. Compilation runs as your normal user, one job at a time. Allow several GB of free space. A failed transfer or checksum mismatch stops installation rather than switching to a build.
 
-### Network access
+## Network access
 
 LineUp uses HTTP without authentication. **Use one trusted private network.** Anyone with access can change settings, control the player, download cached media, see personal photos and read camera credentials. Do not expose it to the internet. Restrict incoming connections in the firewall to trusted devices, including on routed networks.
 
@@ -74,20 +80,24 @@ LineUp uses HTTP without authentication. **Use one trusted private network.** An
 - **Desktop:** run `./usr/bin/lineup --listen 192.168.1.20:8080` from the extracted archive or `lineup --listen 192.168.1.20:8080` for an installed executable. Replace the example address. Open the printed address, not `127.0.0.1`, on your phone.
 - **Change a system service:** set `LINEUP_LISTEN=192.168.1.20:8080` in `/etc/lineup/lineup.conf` and run `sudo systemctl restart lineup.service`. Create the directory and file if missing. The desktop user service reads `~/.config/lineup/lineup.conf` instead.
 
-LineUp can start before the network is ready. An address that no longer belongs to the player will not work. The IP, local hostname, `hostname.local` and matching names in `/etc/hosts` work when the client can resolve them. For a name known only to your router, set `LINEUP_HOST=player.home.arpa` or `--host player.home.arpa` and restart. This changes the advertised name, not the listening address. For systemd-resolved, the optional `/usr/share/lineup/lineup.dnssd` can be installed in `/etc/systemd/dnssd/` on a trusted network with mDNS enabled. Match its port to the controller.
+Linux uses the configured port. Android remembers its last working port and otherwise tries 8080–8099 before asking the system for a free port. The name beside LineUp identifies the player, not the browser. It prefers a configured name or a LAN DNS name and falls back to the local hostname, device name, model or IP address. Hover over the name for more details. A name shown here does not change the controller address.
+
+On **Android**, you can replace the IP in the displayed address with the TV’s LAN DNS name if the network maps the IP to that name and the name back to the same IP. Keep the port number. A TV nickname is not a DNS name.
+
+On **Linux**, the IP, local hostname, `hostname.local` and matching names in `/etc/hosts` work when the client can resolve them. For a name known only to your router, set `LINEUP_HOST=player.home.arpa` or `--host player.home.arpa` and restart. This changes the advertised name, not the listening address. For systemd-resolved, the optional `/usr/share/lineup/lineup.dnssd` can be installed in `/etc/systemd/dnssd/` on a trusted network with mDNS enabled. Match its port to the controller.
 
 ## Troubleshooting
 
 | Problem | First check |
 | --- | --- |
 | The phone cannot open LineUp | Use the full `http://` address and port shown by the player. Check the phone is on the same network, not guest Wi-Fi or mobile data. An address starting with `127.` works only on the player. |
-| The TV is blank | Select the correct HDMI input, stop other players using the display, and check **Hardware** in the browser. A running desktop needs the desktop instructions. |
-| No sound | Check mute and volume on both the TV and LineUp. In **Settings → Audio output**, Automatic prefers a connected HDMI output. Check the active output during playback or select another device. |
-| Music plays without video | **Auto** may select audio until video playback is tested. Stop playback, open **Hardware** and run the test with the TV on. **Cancel test** ends it early. Check the recommended quality. |
-| YouTube is not ready | Check internet access and the tool status in **Hardware**. The first download and verification take time. Failed updates retry automatically. |
+| The TV is blank | On Android, open LineUp from the launcher. On Linux, select the correct HDMI input, stop other players using the display and check **Hardware** in the browser. |
+| No sound | Check mute and volume on the device and in LineUp. On Linux, **Settings → Audio output** shows the active output. Automatic prefers HDMI. |
+| Music plays without video | Select video mode. On Linux, **Auto** may select audio until you stop playback and run **Hardware → Test playback** with the TV on. |
+| YouTube is not ready | Check internet access. On Linux, check the tool status in **Hardware**. On Android, check for an updated APK. |
 | YouTube requests sign-in | Fully cached copies can still play. Try later or use **Watch on YouTube** in the browser. LineUp does not use browser cookies. |
-| The TV remote does not respond | Enable HDMI-CEC on the TV, select the player input and check the last key in **Settings**. Some TVs keep volume or channel keys for themselves. Use **TV screen** in the browser as an alternative. |
-| The service did not start | Run `systemctl status lineup.service` and `journalctl -u lineup -u lineup-update -b`. Check for a port already in use, missing mpv or device permissions. |
+| The TV remote does not respond | On Android, bring LineUp to the foreground. On Linux, enable HDMI-CEC, select the player input and check the last key in **Settings**. Some TVs keep volume or channel keys for themselves. |
+| The Linux service did not start | Run `systemctl status lineup.service` and `journalctl -u lineup -u lineup-update -b`. Check for a port already in use, missing mpv or device permissions. |
 
 ## Interface languages
 
@@ -108,6 +118,7 @@ LineUp starts with one empty playlist, **Queue**. You can rename or delete it li
 - **Select and remove:** click a clip, Ctrl/Command-click to toggle, Shift-click for a range, or Ctrl/Command+A for all visible clips. Delete removes the focused selection. Confirm bulk removal, playlist deletion, clearing a list or resetting play counts with the check mark. Cancel with the cross or Escape. Clearing or deleting the active playlist stops playback.
 - **Undo:** open the latest message in the top bar. Select a change to undo it and all newer changes highlighted with it. Muted changes can be redone until the next edit. Ctrl/Command+Z undoes one change; Ctrl/Command+Shift+Z or Ctrl+Y redoes it. Changes, seeks and volume are shared. History resets on restart. Clip selections stay in your browser.
 - **Stop and resume:** Stop saves the clip’s position. Play continues from there. Use Rewind to return to the beginning. Rewinding a different clip clears its saved position without starting it. Live streams always reopen at the live edge.
+- **YouTube quality:** choose **Resolution** (default) or **Frame rate** in **Playback** or **Settings**. If the player can handle 4K at 30 fps or 1080p at 60 fps, **Frame rate** selects 1080p60. It still selects 4K60 when available and supported. The choice applies to everyone using this player.
 - **Tracks:** select audio or subtitles in **Now playing**. The player remembers these choices for everyone. Edit the order under **Settings → YouTube languages**. Without a match, LineUp uses the default audio and leaves subtitles off. Switching subtitles off preserves the language list.
 - **SponsorBlock:** hover over a colored segment or open the segment list. Muted segments play normally. Disabling all skip categories keeps the markers. Requests use the first five hexadecimal characters of the video ID’s SHA-256 hash.
 - **Clip details:** the upload date links to YouTube. Selecting **?** sends the video ID to [Return YouTube Dislike](https://returnyoutubedislike.com/) for an unofficial estimate.
@@ -126,7 +137,9 @@ JSON and M3U8 exports transfer links rather than media files. **These exports in
 
 ## TV remote
 
-Enable HDMI-CEC on the TV and select LineUp’s input. The Linux driver must expose `/dev/cec*`. Reconnect a USB adapter after installing device rules. Use `--no-cec` if another application manages it.
+**Android:** open LineUp and press **Back** to show the controls. Android forwards remote keys while the app is in the foreground. Use **Home** to leave the app. TV power and HDMI input selection remain under Android’s control.
+
+**Linux:** enable HDMI-CEC on the TV and select LineUp’s input. The driver must expose `/dev/cec*`. Reconnect a USB adapter after installing device rules. Use `--no-cec` if another application manages it.
 
 These buttons control clip playback. For slideshow navigation, see [Immich photos and videos](#immich-photos-and-videos).
 
@@ -137,9 +150,13 @@ These buttons control clip playback. For slideshow navigation, see [Immich photo
 | Down | Browse clips. Press Right for playlists, then Up or Down and OK to select. Browsing alone does not start a clip. |
 | Up in audio mode | Browse saved scenes. Select a scene with OK to seek. Right moves to clips. |
 | Channel Up / Down | Preview the next or previous clip. It starts after two seconds. OK starts now; Back cancels. |
-| Power in LineUp | Pause and put the TV in standby. The computer stays on. Use **Wake TV** in the browser or the remote to return. |
+| Power in LineUp (Linux with CEC) | Pause and put the TV in standby. The computer stays on. Use **Wake TV** in the browser or the remote to return. |
 
-The progress line shows played sections in red and upcoming sections in black. SponsorBlock colors match the browser. Video controls hide automatically. In audio mode, scenes share the replay cache. On a shared network, select the QR symbol to connect another phone.
+The number beside the people icon on the welcome screen counts connected browser tabs. On a shared network, select the QR symbol to connect another phone.
+
+The progress line shows played sections in red and upcoming sections in black. SponsorBlock colors match the browser. Video controls hide automatically. In audio mode, scenes share the replay cache.
+
+### Linux TV power and previews
 
 By default, pressing Play for a clip or presentation asks the TV to wake and select LineUp’s HDMI input. To leave the TV alone, turn off **Settings → Playback & display → Wake TV and switch input on Play**. Some TVs need a separate wake setting or manual input selection.
 
@@ -212,7 +229,11 @@ Use the controller’s address and HTTP port. Leave the username and password bl
 
 ### Kodi ports and artwork
 
-If the browser uses a different port, Kodi clients can keep HTTP 8080 and notifications on 9090:
+On **Android**, use the IP address shown on the TV. LineUp listens for Kodi on HTTP **8080** (including artwork) and WebSocket/TCP **9090** when available. Enigma2 uses the **controller port** shown on the TV. Android TV reports screen power, but cannot switch the TV on or off.
+
+If Kodi is installed on the same device, the two apps cannot both own the same ports. To target LineUp specifically, set **both** the HTTP and WebSocket ports in the Kodi client to LineUp’s controller port, for example `8081`. If Home Assistant shows **Off** while LineUp is playing, check the WebSocket port and reload the integration.
+
+On **Linux**, if the browser uses a different port, Kodi clients can keep HTTP 8080 and notifications on 9090:
 
 ```sh
 lineup --listen 192.168.1.20:18739 --kodi-http-port 8080 --kodi-port 9090
@@ -226,6 +247,8 @@ For a regularly refreshed still including overlays, request `/grab?format=jpg&r=
 
 ### TV power commands
 
+Power control requires Linux with HDMI-CEC. Android can report the TV’s power state but cannot change it.
+
 - **Enigma2:** `GET /api/powerstate` reads status. Append `?newstate=5` for standby, `?newstate=4` to wake or `?newstate=0` to toggle. Use `/web/powerstate` for XML. Choose standby, not deep standby.
 - **Kodi:** `System.Suspend` and `System.Shutdown` request TV standby, not computer shutdown. `Addons.ExecuteAddon` accepts `{"addonid":"script.json-cec","params":{"command":"activate"}}` to wake, or `standby` or `toggle`. No add-on is executed. Use [Home Assistant’s Kodi triggers](https://www.home-assistant.io/integrations/kodi/#turning-kodi-onoff-media-player-action) with `kodi.call_method`. Stopping playback first prevents automatic resume.
 - **LineUp extensions:** `LineUp.SetTVPower` accepts `{"action":"standby"}` or `{"action":"wake"}`. Poll `LineUp.GetTVPower` for `power` and `power_error`. The request may finish before the TV switches.
@@ -233,6 +256,8 @@ For a regularly refreshed still including overlays, request `/grab?format=jpg&r=
 ## Administration
 
 ### System service
+
+These service, desktop and hardware setup instructions are for Linux. For Android, see [app installation and updates](ANDROID.md#download-and-install).
 
 `sudo systemctl stop lineup.service` stops playback and the controller. `sudo systemctl start lineup.service` starts them. Use `sudo systemctl disable --now lineup.service lineup-update.timer` before switching to a desktop player. System installations run as `lineup`, with the library in `/var/lib/lineup`, temporary media in `/var/cache/lineup` and sockets in `/run/lineup`. Install additional fonts system-wide, not in a personal home directory.
 
@@ -267,9 +292,20 @@ A system package already includes the user unit. Disable the system player first
 
 If the H.264 hardware decoder fails to start, LineUp retries once. On the same setup, a temporary startup failure can leave the previous verified recommendation in place. A measured performance failure can lower it. Open the test history in **Hardware** to compare the last six runs, including retries, software fallback and dropped frames.
 
-On a Pi 3, hardware decoding requires the BCM2835 V4L2 codec driver. LineUp does not install kernel modules. With VC4 and this decoder, direct HDMI prefers progressive 60 Hz, then 59.94 Hz. The direct 1080p60 test runs for 24 seconds. If the picture freezes, check **Hardware → CPU & power** for recent low voltage and reduced speed. A past alert does not indicate current throttling. A systemd `CPUQuota` can also delay frames; consider `CPUWeight` on a shared device.
+On a new dedicated player the installer runs a silent check as the service user before starting LineUp. To repeat it, run `lineup --verify-playback` as the playback user with the player stopped. It checks H.264 decoding, the display path, HDMI audio and CEC without playing sound or switching the TV input. Access to an output does not prove that the TV displays the picture, plays sound or forwards remote buttons. Use **Hardware → Test playback** with the TV on to measure actual playback.
 
-The optional Arch Linux ARM package in `packaging/arch/mpv-lineup-yu12` adds planar output for compatible VC4 displays. Build with `makepkg -si` as a regular user. Set `LINEUP_MPV=/usr/bin/mpv-lineup-yu12` in `/etc/lineup/lineup.conf`, restart and retest. Use version 0.42.0-15 or newer for smooth photo panning at the display refresh rate, up to 60 Hz. Standard mpv still supports panning in software. Remove the setting to return to system mpv.
+#### Raspberry Pi 3 on Arch Linux ARM
+
+Use a current 64-bit system. After a kernel update, reboot into the installed kernel before installing acceleration. On a dedicated Pi 3 the [installer](README.md#install-on-linux) asks before adding these optional packages:
+
+- [mpv-drm-yu12](https://github.com/pbasista/mpv-drm-yu12) provides direct YUV output and hardware-assisted photo panning. It does not replace system mpv. LineUp selects it automatically outside desktop sessions. To use stock mpv, set `LINEUP_MPV=/usr/bin/mpv` in `/etc/lineup/lineup.conf` and restart LineUp.
+- [bcm2835-codec-dkms](https://github.com/pbasista/bcm2835-codec-dkms) provides the H.264 decoder for the upstream `linux-aarch64` kernel when the native driver is absent. It uses a matching prebuilt module when possible. DKMS needs the matching kernel headers for installation and rebuilds on updates. Check `dkms status` and `systemctl status bcm2835-codec.service` if the decoder disappears after an update.
+
+Use `--pi-acceleration yes` for an unattended opt-in or `--pi-acceleration no` to skip the packages. Without a terminal the default is to skip them. Manual, staging and dependencies-only installations do not install them. If a package is unavailable, the base installation can continue. The installer does not change clocks, memory reservations or boot files.
+
+With VC4 and the BCM2835 decoder, direct HDMI prefers progressive 60 Hz, then 59.94 Hz. The 1080p60 test runs for 24 seconds. If the picture freezes, check **Hardware → CPU & power** for recent low voltage and reduced speed. A past alert does not indicate current throttling. A systemd `CPUQuota` can also delay frames; consider `CPUWeight` on a shared device.
+
+#### Picture and startup diagnostics
 
 If blacks look gray, check the TV’s HDMI range setting. Try Auto first. A screenshot cannot show processing performed by the TV.
 
@@ -277,9 +313,9 @@ LineUp can preload the next clip, a pasted clip or a highlighted selection befor
 
 ### Packages and releases
 
-From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.1.2.tar.gz` source archive containing `lineup-0.1.2/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
+From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.2.0.tar.gz` source archive containing `lineup-0.2.0/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
 
-The [Linux workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) builds static archives for all three architectures. Publishing a tag matching the Cargo version, such as `v0.1.2`, publishes archives and `SHA256SUMS` after checks pass. Untagged workflow artifacts have individual `.sha256` files instead.
+The [Linux and Android workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) publishes three static Linux archives, one signed Android APK for both ARM architectures and a shared `SHA256SUMS`. Before pushing a matching version tag such as `v0.2.0`, [configure Android signing](ANDROID.md#distribution-checks). A signing failure prevents publication of all four downloads. Untagged builds provide test artifacts, not signed releases.
 
 Use media only as authorized. SponsorBlock data has a separate [API and data license](https://github.com/ajayyy/SponsorBlock/wiki/Database-and-API-License). Distribute binaries with corresponding source or a link to it. See [LICENSE](LICENSE).
 
@@ -291,14 +327,22 @@ Run `python3 scripts/locales.py --sync` to update `web/locales/*.json`. Fill in 
 
 ### Refresh the screenshots
 
-Use a display with mpv and YouTube access. Stop any LineUp service using that display first. The script uses a temporary library and cache, disables CEC and mutes playback. It imports the three example playlists, cues J.Fla’s “2002” and prepares the recent scenes without waiting for 1:23 to elapse. Captures replace both README images on success.
+The script imports the three example playlists into a temporary library, mutes playback and seeks to 1:23. The default is J.Fla’s cover of “2002” in audio mode. Add `--video` for full-screen video with controls using her cover of “Girls Like You”. Use `--title` and `--position` to change the clip and time in seconds.
 
-From the source folder with [uv](https://docs.astral.sh/uv/):
+Each run updates `screenshots/controller.png` and the selected device image only after both captures succeed. Run the view you want featured in the browser screenshot last. Use `--output DIR` for a trial run.
+
+Install Chromium once with [uv](https://docs.astral.sh/uv/): `uvx --from playwright==1.66.0 playwright install chromium --only-shell`.
+
+**Linux** (`tv.jpg`, `tv-video.jpg`): stop the service using the display first. From the source folder run `cargo build --release --locked`, then `uv run scripts/screenshots.py` and `uv run scripts/screenshots.py --video`. For a remote player add `--ssh user@tv --binary /usr/local/bin/lineup`. Supply `--tools /path/to/lineup/tools` to reuse verified tools on the player. Restart your usual service afterwards.
+
+**Android TV** (`android.png`, `android-video.png`): use an awake device on the same trusted network with USB or network debugging authorized. Follow the [Android build prerequisites](ANDROID.md#build-and-install) and replace `SERIAL` with the device shown by `adb devices`:
 
 ```sh
-uvx --from playwright==1.66.0 playwright install chromium --only-shell
-cargo build --release --locked
-uv run scripts/screenshots.py
+android/build.sh --screenshots
+uv run scripts/screenshots.py --android SERIAL
+uv run scripts/screenshots.py --android SERIAL --video
 ```
 
-For another machine use `uv run scripts/screenshots.py --ssh user@tv --binary /usr/local/bin/lineup`. Supply `--tools /path/to/lineup/tools` to reuse verified tools on the player. Use `--output DIR` for a trial capture. Restart your usual service afterwards.
+The script installs a separate capture app, brings it to the foreground and removes it afterwards. It does not replace your normal LineUp installation. Only this build disables tunneled video so Android can capture the picture. Stop other playback first and leave the remote alone during capture.
+
+To use your own copy on Android, add `--media-file /path/to/u9BVsezZM-8.m4a` for audio or `--media-file /path/to/V-3QdZX4SzU.mp4` with `--video`. The filename must match the selected YouTube video ID. Playlist metadata and artwork still need network access.

@@ -6,7 +6,8 @@ use tempfile::TempPath;
 
 use super::{Controller, Job, Phase, Update, media, remote::Focus};
 use crate::{
-    library::{PREFERENCE_LIMIT, text, youtube},
+    library::{text, youtube},
+    settings::tracks::promote,
     source,
 };
 
@@ -118,17 +119,7 @@ fn remember(settings: &mut Value, kind: Kind, id: &str, enable: bool) -> bool {
             ("subtitle_preferences", id)
         }
     };
-    let preferences = settings[key].as_array_mut().expect("validated preferences");
-    if preferences.first().is_some_and(|p| p == preference) {
-        return changed;
-    }
-    if let Some(index) = preferences.iter().position(|p| p == preference) {
-        preferences[..=index].rotate_right(1);
-    } else {
-        preferences.truncate(PREFERENCE_LIMIT - 1);
-        preferences.insert(0, preference.into());
-    }
-    true
+    promote(&mut settings[key], preference) || changed
 }
 
 #[derive(Default)]

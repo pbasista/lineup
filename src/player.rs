@@ -262,10 +262,10 @@ pub(crate) fn configure_drm(
         "--gpu-context=drm",
         "--gpu-api=opengl",
     ]);
-    command.env_remove("LINEUP_SCANOUT_CPU");
+    command.env_remove("MPV_DRM_SCANOUT_CPU");
     if yu12 {
         if let Some(cpu) = scanout_cpu() {
-            command.env("LINEUP_SCANOUT_CPU", cpu.to_string());
+            command.env("MPV_DRM_SCANOUT_CPU", cpu.to_string());
         }
         command.args([
             "--drm-format=yu12",
@@ -505,13 +505,13 @@ impl Mpv {
             arg.push(script);
             command.arg(arg).arg("--prefetch-playlist=yes");
         }
-        command.env_remove("LINEUP_SCANOUT_V1");
+        command.env_remove("MPV_DRM_SCANOUT_V1");
         if matches!(output, Output::Drm { yu12: true, .. }) {
             // Only this mpv child and the serialized capture worker share
             // the request page. Older players simply leave it unclaimed.
             match crate::scanout::prepare_lease(dir.path()) {
                 Ok(path) => {
-                    command.env("LINEUP_SCANOUT_V1", path);
+                    command.env("MPV_DRM_SCANOUT_V1", path);
                 }
                 Err(error) => eprintln!("LineUp: buffered TV preview unavailable: {error:#}"),
             }
@@ -2371,7 +2371,8 @@ impl Session {
                         .any(|field| self.view[field] != view[field])
                         || self.view["device"]["reason"] != view["device"]["reason"]
                         || (self.active.is_none()
-                            && self.view["player"]["status"] != view["player"]["status"]));
+                            && (self.view["client_count"] != view["client_count"]
+                                || self.view["player"]["status"] != view["player"]["status"])));
                 // Only audible presentation loads explicitly set silent=false.
                 // Keep the file-local setting on a decoder restart as well.
                 if let Some(boost) = view["settings"]["slideshow_audio_boost"].as_bool()
@@ -2824,7 +2825,7 @@ pub(crate) async fn run(
     mut captures: mpsc::Receiver<ScreenRequest>,
 ) {
     let mut worker = None;
-    let exe = std::env::var_os("LINEUP_MPV").unwrap_or_else(|| "mpv".into());
+    let exe = crate::hardware::linux::mpv_command();
     let mut session = Session::new(runtime.clone(), exe.clone(), cache);
     let mut process: Option<Mpv> = None;
     let mut starting = None;

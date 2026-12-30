@@ -1,12 +1,9 @@
 use serde_json::{Value, json};
 
 use super::{Params, RpcError, RpcResult, View, view};
-use crate::{
-    library::{number, text},
-    server::{
-        catalog::{self, Playlist},
-        valid_key,
-    },
+use super::super::backend::{
+    catalog::{self, Playlist},
+    linux_only, number, text, valid_key,
 };
 
 const ROOT: &str = "lineup://playlists";
@@ -393,6 +390,7 @@ pub(super) fn return_schema(method: &str) -> Value {
     })
 }
 
+linux_only! {
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,7 +428,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hosts = AllowedHosts::new(listener.local_addr().unwrap(), None).unwrap();
         let url = format!("{}/jsonrpc", hosts.base_url());
-        let app = router(
+        let (app, _) = router(
             hosts,
             tx,
             rx,
@@ -764,4 +762,5 @@ mod tests {
         state["playback"]["saved"]["current"] = json!("removed");
         assert_entry_point(state, "first");
     }
+}
 }

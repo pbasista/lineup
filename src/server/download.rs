@@ -412,7 +412,7 @@ mod tests {
         let (_, snapshots) = watch::channel(Arc::new(library()));
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).await.unwrap();
-        let app = router(
+        let (app, _) = router(
             hosts,
             mpsc::channel(1).0,
             snapshots,

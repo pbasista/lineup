@@ -1,9 +1,9 @@
 [package]
 name = "lineup"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "EUPL-1.2"
-description = "LineUp — a shared audio and video player for a trusted LAN"
+description = "LineUp — a browser-controlled media player for Linux and Android on a trusted LAN"
 repository = "https://github.com/pbasista/lineup"
 readme = "README.md"
 keywords = ["youtube", "mpv", "media-player", "hdmi-cec", "immich"]

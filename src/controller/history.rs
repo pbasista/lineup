@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
@@ -10,92 +7,17 @@ use super::{Controller, Phase, media, playback::Status, queue::Import};
 use crate::{
     immich::Photos,
     library::{
-        self, Clips, LIMIT, Library, Playback, Playlist, media_permitted, number, set_resume, text,
+        self, Clips, LIMIT, Library, Playback, Playlist,
+        history::{Entry, Journal, PlaybackOptions as Options, Side, client_name, seek_label, timestamp},
+        media_permitted, number,
+        operations::insertion_index,
+        resume, set_resume, text,
     },
 };
 
-const MAX_STEPS: usize = 64;
-// Count retained clip payloads and references as well as action count: a
-// history of repeatedly clearing a full library should not grow by 64 libraries.
-const MAX_WEIGHT: usize = 10 * LIMIT;
+pub(super) type History = Journal<Action>;
 
-pub(super) struct History {
-    token: String,
-    undo: VecDeque<Action>,
-    redo: VecDeque<Action>,
-}
-
-impl Default for History {
-    fn default() -> Self {
-        Self {
-            token: library::key(),
-            undo: VecDeque::new(),
-            redo: VecDeque::new(),
-        }
-    }
-}
-
-impl History {
-    pub(super) fn snapshot(&self) -> Value {
-        let mut result = json!({"token": self.token});
-        result["undo"] = self.undo.iter().rev().map(Action::summary).collect();
-        result["redo"] = self.redo.iter().rev().map(Action::summary).collect();
-        result
-    }
-
-    fn record(&mut self, action: Action) -> String {
-        self.redo.clear();
-        // The first undo token also identifies the journal entry. Later
-        // undo/redo operations rotate the token without renaming the action.
-        self.token.clone_from(&action.change_id);
-        self.undo.push_back(action);
-        self.trim();
-        self.token.clone()
-    }
-
-    fn invalidate(&mut self) {
-        self.token = library::key();
-    }
-
-    fn trim(&mut self) {
-        let mut weight: usize = self.undo.iter().chain(&self.redo).map(Action::weight).sum();
-        while self.undo.len() + self.redo.len() > MAX_STEPS || weight > MAX_WEIGHT {
-            // Remove the distant end of a stack, never skip an intermediate action.
-            let removed = if self.undo.len() >= self.redo.len() {
-                self.undo.pop_front()
-            } else {
-                self.redo.pop_front()
-            };
-            let Some(removed) = removed else { break };
-            weight -= removed.weight();
-        }
-    }
-
-    fn owns_import(&self, job: &str) -> bool {
-        self.undo.iter().rev().any(|action| action.owns_import(job))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Before,
-    After,
-}
-
-impl Side {
-    fn restoring(self, added: bool) -> bool {
-        (self == Self::After) == added
-    }
-
-    fn get<T>(self, pair: &(T, T)) -> &T {
-        match self {
-            Self::Before => &pair.0,
-            Self::After => &pair.1,
-        }
-    }
-}
-
-struct Action {
+pub(super) struct Action {
     change_id: String,
     label: &'static str,
     client: String,
@@ -109,18 +31,18 @@ impl Action {
     fn owns_import(&self, job: &str) -> bool {
         self.imports.iter().any(|key| key == job)
     }
+}
+
+impl Entry for Action {
+    // Limit both retained payloads and references combined on Linux.
+    const BUDGET: [usize; 2] = [10 * LIMIT, 0];
+
     fn summary(&self) -> Value {
         let label = match &self.change {
             Change::Seek {
                 positions: (from, to),
                 ..
-            } => {
-                let clock = |position: f64| {
-                    let seconds = position as u64;
-                    format!("{}:{:02}", seconds / 60, seconds % 60)
-                };
-                format!("{} · {} → {}", self.label, clock(*from), clock(*to))
-            }
+            } => seek_label(self.label, *from, *to),
             Change::Settings { fields, .. }
                 if let [(key, (Some(from), Some(to)))] = fields.as_slice()
                     && key == "volume" =>
@@ -132,12 +54,13 @@ impl Action {
         json!({"change_id": self.change_id, "label": label, "client": self.client, "at": self.at})
     }
 
-    fn weight(&self) -> usize {
-        1 + match &self.change {
+    fn weight(&self) -> [usize; 2] {
+        let weight = match &self.change {
             Change::Structure(change) => change.weight(),
             Change::Counts { counts, .. } => counts.len(),
             _ => 0,
-        }
+        };
+        [1 + weight, 0]
     }
 }
 
@@ -214,21 +137,18 @@ struct ResumeReset {
 
 impl ResumeReset {
     fn replay(&self, lib: &mut Library, side: Side) -> bool {
-        let Ok(item) = lib.inactive_resume_item(&self.selector, &self.key) else {
+        let Ok((items, index)) =
+            lib.inactive_resume_slot(&self.selector, &self.key, "Clip is currently selected")
+        else {
             return false;
         };
-        let expected = (side == Side::After).then_some(self.before);
-        // Progress updated by subsequent playback takes precedence over this
-        // metadata edit, as does the clock of the currently selected clip.
-        if item["resume"].as_f64() != expected {
+        let redo = side == Side::After;
+        // Newer playback progress takes precedence over the history edit.
+        if items[index]["resume"].as_f64() != redo.then_some(self.before) {
             return false;
         }
-        let position = if side == Side::Before {
-            self.before
-        } else {
-            number(item, "start")
-        };
-        set_resume(item, position)
+        let position = if redo { number(&items[index], "start") } else { self.before };
+        set_resume(&mut items[index], position)
     }
 }
 
@@ -299,32 +219,9 @@ fn destination<'a>(lib: &'a Library, name: &'a str) -> &'a str {
     }
 }
 
-#[derive(Default)]
-struct Options {
-    repeat: String,
-    repeat_limit: u64,
-    reshuffle: bool,
-    repeats: u64,
-}
-
-impl Options {
-    fn read(lib: &Library, playlist: &str) -> Self {
-        let p = lib.playback.get(playlist);
-        Self {
-            repeat: p.map_or_else(|| "off".into(), |p| p.repeat.clone()),
-            repeat_limit: p.map_or(0, |p| p.repeat_limit),
-            reshuffle: p.is_some_and(|p| p.reshuffle),
-            repeats: p.map_or(0, |p| p.repeats),
-        }
-    }
-}
-
 struct OptionChange {
     playlist: String,
-    repeat: Option<(String, String)>,
-    repeat_limit: Option<(u64, u64)>,
-    reshuffle: Option<(bool, bool)>,
-    repeats: Option<(u64, u64)>,
+    states: (Options, Options),
 }
 
 fn different<T: PartialEq>(before: T, after: T) -> Option<(T, T)> {
@@ -333,37 +230,14 @@ fn different<T: PartialEq>(before: T, after: T) -> Option<(T, T)> {
 
 impl OptionChange {
     fn finish(playlist: String, before: Options, lib: &Library) -> Option<Self> {
-        let after = Options::read(lib, &playlist);
-        let change = Self {
-            playlist,
-            repeat: different(before.repeat, after.repeat),
-            repeat_limit: different(before.repeat_limit, after.repeat_limit),
-            reshuffle: different(before.reshuffle, after.reshuffle),
-            repeats: different(before.repeats, after.repeats),
-        };
-        (change.repeat.is_some()
-            || change.repeat_limit.is_some()
-            || change.reshuffle.is_some()
-            || change.repeats.is_some())
-        .then_some(change)
+        let states = different(before, Options::read(lib, &playlist))?;
+        Some(Self { playlist, states })
     }
 
     fn apply(&self, lib: &mut Library, side: Side) {
-        if saved(lib, &self.playlist).is_none() {
-            return;
-        }
-        let p = lib.playback.entry(self.playlist.clone()).or_default();
-        if let Some(repeat) = &self.repeat {
-            p.repeat.clone_from(side.get(repeat));
-        }
-        if let Some(limit) = &self.repeat_limit {
-            p.repeat_limit = *side.get(limit);
-        }
-        if let Some(reshuffle) = &self.reshuffle {
-            p.reshuffle = *side.get(reshuffle);
-        }
-        if let Some(repeats) = &self.repeats {
-            p.repeats = *side.get(repeats);
+        if saved(lib, &self.playlist).is_some() {
+            let playback = lib.playback.entry(self.playlist.clone()).or_default();
+            side.get(&self.states).restore(playback, Some(side.opposite().get(&self.states)));
         }
     }
 }
@@ -663,26 +537,7 @@ impl Placement {
     }
 
     fn index(&self, items: &[Value]) -> usize {
-        if (self.after.is_some()
-            && self
-                .at
-                .checked_sub(1)
-                .and_then(|i| items.get(i))
-                .map(item_key)
-                == self.after.as_deref())
-            || (self.at == 0 && items.first().map(item_key) == self.before.as_deref())
-        {
-            return self.at;
-        }
-        self.after
-            .as_deref()
-            .and_then(|key| items.iter().position(|i| item_key(i) == key).map(|i| i + 1))
-            .or_else(|| {
-                self.before
-                    .as_deref()
-                    .and_then(|key| items.iter().position(|i| item_key(i) == key))
-            })
-            .unwrap_or_else(|| self.at.min(items.len()))
+        insertion_index(items, self.after.as_deref(), self.before.as_deref(), self.at)
     }
 }
 
@@ -1091,7 +946,7 @@ impl Controller {
                         .filter(|_| is_import)
                         .into_iter()
                         .chain(result_keys(result, "import_keys"))
-                        .filter(|key| !self.history.owns_import(key))
+                        .filter(|key| !self.history.undo.iter().rev().any(|action| action.owns_import(key)))
                         .map(str::to_owned),
                 );
                 let deliberate = before.transport;
@@ -1223,29 +1078,24 @@ impl Controller {
                 }
             }
         };
-        Some(
-            self.history.record(Action {
-                change_id: library::key(),
+        let token = library::key();
+        self.history.record(
+            Action {
+                change_id: token.clone(),
                 label: if !imports.is_empty() && label == "Add to list" {
                     "Import clips"
                 } else {
                     label
                 },
-                client: if client.is_empty() {
-                    "TV remote"
-                } else {
-                    client
-                }
-                .to_owned(),
-                at: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
+                client: client_name(client).to_owned(),
+                at: timestamp(),
                 change,
                 selection: selection_change,
                 imports,
-            }),
-        )
+            },
+            &token,
+        );
+        Some(token)
     }
 
     pub(super) fn history_import_playback(&self, playlist: &str) -> ImportPlayback {
@@ -1610,33 +1460,8 @@ impl Structure {
 
 impl Controller {
     pub(super) async fn apply_history(&mut self, command: &Value) -> Result<()> {
-        ensure!(
-            text(command, "token") == self.history.token,
-            "History has changed. Refresh and try again."
-        );
-        let side = if command["op"] == "undo" {
-            Side::Before
-        } else {
-            Side::After
-        };
-        let stack = if side == Side::Before {
-            &self.history.undo
-        } else {
-            &self.history.redo
-        };
-        let steps = if command["steps"].is_null() {
-            1
-        } else {
-            command["steps"]
-                .as_u64()
-                .context("Invalid number of history steps")?
-        };
-        ensure!(
-            steps > 0 && steps <= stack.len() as u64,
-            "Not enough history steps"
-        );
-        let steps = steps as usize;
-        let batch = stack.iter().rev().take(steps);
+        let (side, steps) = self.history.validate(command)?;
+        let batch = self.history.stack(side).iter().rev().take(steps);
         if batch
             .clone()
             .any(|action| action.change.affects_membership())
@@ -1649,19 +1474,11 @@ impl Controller {
 
         self.history.invalidate();
         for _ in 0..steps {
-            let mut action = if side == Side::Before {
-                self.history.undo.pop_back().unwrap()
-            } else {
-                self.history.redo.pop_back().unwrap()
-            };
+            let mut action = self.history.pop(side);
             let applied = self.replay_history(&mut action, side).await;
             // A transport failure can occur after the library or player state
             // was changed. Do not retry the same mutation on a second undo.
-            if side == Side::Before {
-                self.history.redo.push_back(action);
-            } else {
-                self.history.undo.push_back(action);
-            }
+            self.history.finish_step(action, side);
             if applied.is_err() {
                 self.history.trim();
                 return applied;
@@ -1721,10 +1538,10 @@ impl Controller {
                 // Restoring playback can reset repeat-one when it selects a
                 // different clip. Restore the recorded counter after transport.
                 if let Some(options) = &change.options
-                    && let Some(repeats) = &options.repeats
+                    && options.states.0.repeats != options.states.1.repeats
                     && let Some(playback) = self.lib.playback.get_mut(&options.playlist)
                 {
-                    playback.repeats = *side.get(repeats);
+                    playback.repeats = side.get(&options.states).repeats;
                 }
                 self.structural();
                 result?;
@@ -1748,12 +1565,7 @@ impl Controller {
                         .collect();
                     for item in items {
                         if let Some(&removed) = counts.get(item_key(item)) {
-                            let plays = item["plays"].as_u64().unwrap_or_default();
-                            item["plays"] = json!(if side == Side::Before {
-                                plays.saturating_add(removed)
-                            } else {
-                                plays.saturating_sub(removed)
-                            });
+                            side.apply_play_count(item, removed);
                         }
                     }
                     self.dirty_lib = true;
@@ -2048,12 +1860,6 @@ impl Structure {
             }
         }
     }
-}
-
-fn resume(item: &Value) -> f64 {
-    item["resume"]
-        .as_f64()
-        .unwrap_or_else(|| number(item, "start"))
 }
 
 #[cfg(test)]

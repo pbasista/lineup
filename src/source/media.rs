@@ -1,11 +1,12 @@
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{Link, extract::Terminal, item, network, subtitles};
+use super::{Link, extract::Terminal, item, network, subtitles, youtube::policy};
+use policy::{AudioIdentity, Codec, TextStyle};
 
 fn integer(value: &Value) -> u64 {
     value.as_u64().unwrap_or_default()
@@ -17,27 +18,8 @@ fn cap(value: u64) -> u64 {
     if value == 0 { u64::MAX } else { value }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Codec {
-    H264,
-    Vp9,
-    Vp8,
-    Av1,
-    Hevc,
-}
-
 fn codec(name: &str) -> Option<Codec> {
-    if name == "H.264" {
-        return Some(Codec::H264);
-    }
-    match name.split('.').next()? {
-        "avc1" | "avc3" | "h264" => Some(Codec::H264),
-        "vp9" | "vp09" | "VP9" => Some(Codec::Vp9),
-        "vp8" | "vp08" | "VP8" => Some(Codec::Vp8),
-        "av1" | "av01" | "AV1" => Some(Codec::Av1),
-        "hvc1" | "hev1" | "hevc" | "HEVC" => Some(Codec::Hevc),
-        _ => None,
-    }
+    Codec::read(name)
 }
 
 fn sdr_profile(codec: &str) -> bool {
@@ -51,10 +33,7 @@ pub(crate) fn h264_codec(name: &str) -> bool {
 }
 
 pub(crate) fn audio_codec(name: &str) -> bool {
-    matches!(
-        name.split('.').next(),
-        Some("opus" | "mp4a" | "aac" | "vorbis")
-    )
+    policy::audio_codec(name).is_some()
 }
 
 #[derive(PartialEq, Eq)]
@@ -77,14 +56,8 @@ struct Format<'a> {
 
 impl<'a> Format<'a> {
     fn new(info: &'a Value) -> Option<Self> {
-        if info["protocol"] != "https"
-            || !matches!(info["has_drm"], Value::Null | Value::Bool(false))
-        {
-            return None;
-        }
-        let format = info["format_id"].as_str()?;
-        if format.is_empty()
-            || format.len() > 96
+        let format = policy::https_format(info)?;
+        if format.len() > 96
             || !format
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -145,25 +118,7 @@ impl<'a> Format<'a> {
 }
 
 fn allowed_headers(input: &Value) -> impl Iterator<Item = (&'static str, &Value)> {
-    input
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, value)| {
-            let name = [
-                "User-Agent",
-                "Referer",
-                "Origin",
-                "Accept",
-                "Accept-Language",
-            ]
-            .into_iter()
-            .find(|h| name.eq_ignore_ascii_case(h))?;
-            let valid = value
-                .as_str()
-                .is_some_and(|s| s.len() <= 2048 && !s.bytes().any(|b| b.is_ascii_control()));
-            valid.then_some((name, value))
-        })
+    policy::allowed_headers(input, TextStyle::Plain)
 }
 
 fn headers(input: &Value) -> serde_json::Map<String, Value> {
@@ -286,7 +241,28 @@ impl VideoLimit {
     }
 }
 
-type VideoRank = (u8, u64, u64, u32, bool);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct VideoRank {
+    // Zero for the default ordering, so frame rate doesn't affect its tie breaks.
+    pub(crate) frame_rate: u32,
+    priority: u8,
+    height: u64,
+    width: u64,
+    fps: u32,
+    h264: bool,
+}
+
+fn nominal_frame_rate(fps: f64) -> u32 {
+    let nominal = fps.round();
+    // Exact 1000/1001 rates and their advertised decimal approximations
+    // belong to the same tier as the corresponding integer frame rate.
+    let fps = if (fps - nominal * 1000.0 / 1001.0).abs() <= 0.001 {
+        nominal
+    } else {
+        fps
+    };
+    (fps * 1000.0).round() as u32
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Evidence {
@@ -313,6 +289,7 @@ pub(crate) struct VideoPolicy {
     explicit: Option<VideoLimit>,
     display_refresh: Option<f64>,
     fallback_limit: Option<VideoLimit>,
+    prefer_fps: bool,
 }
 
 impl VideoPolicy {
@@ -416,6 +393,7 @@ impl VideoPolicy {
             explicit: (settings["mode"] == "video").then_some(estimate),
             display_refresh: device["display_refresh"].as_f64().filter(|n| *n > 0.0),
             fallback_limit,
+            prefer_fps: settings["prefer_fps"] == true,
         };
         // Keep height and frame rate from the same trial. For example, 1080p30
         // and 720p60 are separate limits; neither demonstrates 1080p60.
@@ -495,193 +473,77 @@ impl VideoPolicy {
         codec(raw_codec).is_some() && sdr_profile(raw_codec)
     }
 
-    pub(crate) fn rank(
+    pub(crate) fn track_priority(&self, track: &Value) -> Option<u8> {
+        self.priority(
+            track["codec"].as_str().unwrap_or_default(),
+            integer(&track["height"]),
+            integer(&track["width"]),
+            positive(&track["fps"]),
+        )
+    }
+
+    fn rank(
         raw_codec: &str,
         height: u64,
         width: u64,
         fps: f64,
         priority: u8,
+        prefer_fps: bool,
     ) -> VideoRank {
-        (
+        let frame_rate = if prefer_fps {
+            nominal_frame_rate(fps)
+        } else {
+            0
+        };
+        VideoRank {
+            frame_rate,
             priority,
             height,
             width,
-            (fps * 1000.0) as u32,
-            codec(raw_codec) == Some(Codec::H264),
+            fps: if prefer_fps { 0 } else { (fps * 1000.0) as u32 },
+            h264: codec(raw_codec) == Some(Codec::H264),
+        }
+    }
+
+    pub(crate) fn track_rank(track: &Value, priority: u8, prefer_fps: bool) -> VideoRank {
+        Self::rank(
+            track["codec"].as_str().unwrap_or_default(),
+            integer(&track["height"]),
+            integer(&track["width"]),
+            positive(&track["fps"]),
+            priority,
+            prefer_fps,
         )
+    }
+
+    pub(crate) fn selected_rank(&self, track: &Value) -> Option<VideoRank> {
+        Some(Self::track_rank(
+            track,
+            self.track_priority(track)?,
+            self.prefer_fps,
+        ))
     }
 
     fn choice(&self, format: &Format) -> Option<(VideoRank, bool, u64)> {
         let width = format.width();
         let priority = self.priority(format.vcodec, format.height, width, format.fps)?;
         Some((
-            Self::rank(format.vcodec, format.height, width, format.fps, priority),
+            Self::rank(
+                format.vcodec,
+                format.height,
+                width,
+                format.fps,
+                priority,
+                self.prefer_fps,
+            ),
             format.kind == Kind::Combined,
             format.bitrate as u64,
         ))
     }
 }
 
-#[derive(Clone, Copy)]
-enum AudioRole {
-    Main,
-    Original,
-    Dubbed,
-    AutoDubbed,
-    Descriptive,
-    Secondary,
-}
-
-impl AudioRole {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Main => "main",
-            Self::Original => "original",
-            Self::Dubbed => "dub",
-            Self::AutoDubbed => "auto",
-            Self::Descriptive => "description",
-            Self::Secondary => "secondary",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Main => "",
-            Self::Original => " (original)",
-            Self::Dubbed => " (dubbed)",
-            Self::AutoDubbed => " (auto-dubbed)",
-            Self::Descriptive => " (audio description)",
-            Self::Secondary => " (secondary)",
-        }
-    }
-}
-
-struct AudioIdentity<'a> {
-    language: Cow<'a, str>,
-    role: AudioRole,
-    drc: bool,
-    name: &'a str,
-}
-
-impl<'a> AudioIdentity<'a> {
-    fn new(format: &'a Format<'_>) -> Self {
-        // Direct YouTube streams encode the actual content type alongside the
-        // language. In particular, "English (default)" alone does not identify a dub.
-        let tags = format
-            .url
-            .query_pairs()
-            .find_map(|(name, tags)| (name == "xtags").then_some(tags));
-        let tag = |name| {
-            tags.as_deref()?.split(['&', ':']).find_map(|part| {
-                let (key, value) = part.split_once('=')?;
-                (key == name).then_some(value)
-            })
-        };
-        let language = format.info["language"].as_str().unwrap_or_default();
-        let base_language = language.strip_suffix("-desc").unwrap_or(language);
-        let note = format.info["format_note"].as_str().unwrap_or_default();
-        let name = note.split(',').next().unwrap_or_default().trim();
-        let lower_name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(name)
-        };
-        let role = match tag("acont") {
-            Some("original") => AudioRole::Original,
-            Some("dubbed") => AudioRole::Dubbed,
-            Some("dubbed-auto") => AudioRole::AutoDubbed,
-            Some("descriptive") => AudioRole::Descriptive,
-            Some("secondary") => AudioRole::Secondary,
-            _ if language.ends_with("-desc")
-                || ["descriptive", "audio description"]
-                    .into_iter()
-                    .any(|marker| lower_name.contains(marker)) =>
-            {
-                AudioRole::Descriptive
-            }
-            _ if ["auto-dub", "auto dub", "automatic dub"]
-                .into_iter()
-                .any(|marker| lower_name.contains(marker)) =>
-            {
-                AudioRole::AutoDubbed
-            }
-            _ if lower_name.contains("dubbed") => AudioRole::Dubbed,
-            _ if lower_name.contains("secondary") => AudioRole::Secondary,
-            _ if lower_name.contains("original") || format.info["language_preference"] == 10 => {
-                AudioRole::Original
-            }
-            _ => AudioRole::Main,
-        };
-        let drc = tag("drc") == Some("1")
-            || format.info["format_id"]
-                .as_str()
-                .is_some_and(|id| id.split('-').any(|part| part == "drc"));
-        let language = match tag("lang").and_then(subtitles::language_tag) {
-            Some(lang) if lang != base_language => Cow::Owned(lang.to_owned()),
-            _ => Cow::Borrowed(subtitles::language_tag(base_language).unwrap_or("und")),
-        };
-        let name = [
-            " (default)",
-            " (original)",
-            " - original",
-            " original",
-            " (auto-dubbed)",
-            " - auto-dubbed",
-            " (dubbed)",
-            " - dubbed",
-            " (descriptive)",
-            " - descriptive",
-            " (audio description)",
-            " - audio description",
-            " (secondary)",
-            " - secondary",
-        ]
-        .into_iter()
-        .filter_map(|suffix| lower_name.find(suffix))
-        .min()
-        .map_or(name, |index| name[..index].trim());
-        Self {
-            language,
-            role,
-            drc,
-            name,
-        }
-    }
-
-    fn id(&self) -> String {
-        let mut id = format!(
-            "audio_{}_{}{}",
-            self.language,
-            self.role.tag(),
-            if self.drc { "_drc" } else { "" },
-        );
-        id.make_ascii_lowercase();
-        id
-    }
-
-    fn label(&self) -> String {
-        let name = super::clean_text(self.name, 96);
-        let name: &str = if name.is_empty()
-            || matches!(
-                name.as_str(),
-                "tiny" | "low" | "medium" | "high" | "unknown"
-            )
-            || name.contains("//")
-        {
-            if self.language == "und" {
-                "Audio"
-            } else {
-                &self.language
-            }
-        } else {
-            &name
-        };
-        format!(
-            "{name}{}{}",
-            self.role.label(),
-            if self.drc { " (stable volume)" } else { "" }
-        )
-    }
+fn identity<'a>(format: &Format<'a>) -> AudioIdentity<'a> {
+    AudioIdentity::read(format.info, &format.url, TextStyle::Plain)
 }
 
 fn formats(info: &Value) -> &[Value] {
@@ -708,19 +570,14 @@ impl AudioCatalog {
         requested: Option<&str>,
         preferences: Option<&Value>,
     ) -> Option<(u8, u8)> {
-        let track = AudioIdentity::new(format);
+        let track = identity(format);
         let id = track.id();
         let selected = requested.is_none_or(|requested| requested == id);
         let score = selected.then(|| {
             let priority = preferences
                 .and_then(|prefs| super::audio_priority(prefs, &id))
                 .unwrap_or(0);
-            let default = match track.role {
-                AudioRole::Original => 2,
-                AudioRole::Main => 1,
-                _ => 0,
-            };
-            (priority, default)
+            (priority, track.role.default_rank())
         });
         self.0.entry(id).or_insert_with(|| track.label());
         score
@@ -782,8 +639,13 @@ impl std::fmt::Display for AudioTrackUnavailable {
 
 impl std::error::Error for AudioTrackUnavailable {}
 
-pub(super) fn select(link: &Link, info: &Value, settings: &Value, device: &Value) -> Result<Value> {
-    let display = device["display"] == true;
+pub(super) fn select(
+    link: &Link,
+    info: &Value,
+    settings: &Value,
+    display: bool,
+    policy: Option<&VideoPolicy>,
+) -> Result<Value> {
     let live = matches!(
         info["live_status"].as_str(),
         Some("is_live" | "is_upcoming" | "post_live")
@@ -819,10 +681,10 @@ pub(super) fn select(link: &Link, info: &Value, settings: &Value, device: &Value
         .max_by_key(|(_, priority, _)| *priority);
     let highest = audio.map_or(0, |(_, score, _)| *score);
     let mut video = None;
-    let policy = VideoPolicy::new(settings, device);
     let wants_video = policy.is_some();
     if let Some(policy) = policy {
         let mut best = None;
+        let rank = |audio, quality: (VideoRank, bool, u64)| (quality.0.frame_rate, audio, quality);
         for format in formats
             .iter()
             .filter(|f| f["vcodec"] != "none")
@@ -834,7 +696,7 @@ pub(super) fn select(link: &Link, info: &Value, settings: &Value, device: &Value
             if requested.is_some() && format.kind == Kind::Combined {
                 continue;
             }
-            let improve = best.is_none_or(|old| (highest, quality) > old);
+            let improve = best.is_none_or(|old| rank(highest, quality) > old);
             let default_improve =
                 preferences.is_some() && default_video.is_none_or(|old| quality > old);
             if !improve && !default_improve {
@@ -864,15 +726,14 @@ pub(super) fn select(link: &Link, info: &Value, settings: &Value, device: &Value
                 default_audio = default;
                 default_video = Some(quality);
             }
-            // Prefer a compatible language pair over muxed video, but never
-            // lose video solely because of an automatic preference.
-            let rank = (partner.map_or(0, |(_, score, _)| *score), quality);
+            // Keep the existing language ordering after the optional frame-rate tier.
+            let candidate = rank(partner.map_or(0, |(_, score, _)| *score), quality);
             if improve
                 && (format.kind == Kind::Combined || partner.is_some())
-                && best.is_none_or(|old| rank > old)
+                && best.is_none_or(|old| candidate > old)
             {
                 audio = partner;
-                best = Some(rank);
+                best = Some(candidate);
                 video = Some(format);
             }
         }
@@ -916,13 +777,13 @@ pub(super) fn select(link: &Link, info: &Value, settings: &Value, device: &Value
     };
     let default_is_selected = audio.zip(default).is_some_and(|(a, b)| std::ptr::eq(a, b));
     let mut default_id = if requested.is_none() && !default_is_selected {
-        default.map(|(format, _, _)| AudioIdentity::new(format).id())
+        default.map(|(format, _, _)| identity(format).id())
     } else {
         None
     };
     let audio = audio.map(|(f, _, _)| {
         let mut track = f.track(!live);
-        let identity = AudioIdentity::new(f);
+        let identity = identity(f);
         let label = identity.label();
         if label != "Audio" {
             track["audio_label"] = label.into();
@@ -998,6 +859,16 @@ fn storyboard(format: &Value, id: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn select(link: &Link, info: &Value, settings: &Value, device: &Value) -> Result<Value> {
+        super::select(
+            link,
+            info,
+            settings,
+            device["display"] == true,
+            VideoPolicy::new(settings, device).as_ref(),
+        )
+    }
 
     #[test]
     fn recovery_requires_a_readable_range_and_distinguishes_rate_limits() {
@@ -1117,6 +988,52 @@ mod tests {
         device["codecs"][0]["fps"] = json!(60);
         device["codecs"][1]["fps"] = json!(30);
         assert_eq!(chosen(&info, &auto, &device)["video"]["format"], "299");
+    }
+
+    #[test]
+    fn fps_priority_respects_support_and_uses_resolution_at_equal_nominal_rates() {
+        let (link, mut info, _) = example();
+        let formats = info["formats"].as_array_mut().unwrap();
+        let mut hd = formats[2].clone();
+        hd["format_id"] = json!("1080p60");
+        hd["vcodec"] = json!("vp09.00");
+        hd["height"] = json!(1080);
+        hd["width"] = json!(1920);
+        formats.push(hd.clone());
+        hd["format_id"] = json!("4k60");
+        hd["height"] = json!(2160);
+        hd["width"] = json!(3840);
+        hd["fps"] = json!(59.94);
+        formats.push(hd.clone());
+        hd["format_id"] = json!("4k60-hdr");
+        hd["dynamic_range"] = json!("HDR10");
+        hd["tbr"] = json!(99999);
+        formats.push(hd.clone());
+        hd["format_id"] = json!("4k30");
+        hd["dynamic_range"] = json!("SDR");
+        hd["vcodec"] = json!("avc1.640033");
+        hd["fps"] = json!(30);
+        formats.push(hd);
+
+        let mut device = json!({
+            "display":true, "recommended":"video", "display_height":2160, "display_refresh":59.94,
+            "codecs":[{"name":"h264","status":"verified","hardware":true,"height":2160,"fps":30},
+                {"name":"vp9","status":"verified","hardware":false,"height":1080,"fps":60}]
+        });
+        let chosen = |settings, device: &Value| {
+            select(&link, &info, &settings, device).unwrap()["video"]["format"].clone()
+        };
+        assert_eq!(chosen(json!({}), &device), "4k30");
+        assert_eq!(chosen(json!({"prefer_fps":true}), &device), "1080p60");
+
+        device["codecs"][1]["height"] = json!(2160);
+        assert_eq!(chosen(json!({"prefer_fps":true}), &device), "4k60");
+        assert_eq!(
+            chosen(json!({"prefer_fps":true,"max_height":1080}), &device),
+            "1080p60"
+        );
+        device["display_refresh"] = json!(50);
+        assert_eq!(chosen(json!({"prefer_fps":true}), &device), "4k30");
     }
 
     #[test]
@@ -1433,7 +1350,7 @@ mod tests {
 
     #[test]
     fn explicit_audio_never_falls_back_to_muxed_or_to_a_header_compatible_wrong_track() {
-        let (link, mut info, device) = example();
+        let (link, mut info, mut device) = example();
         let mut dub = info["formats"][0].clone();
         dub["format_id"] = json!("140-1");
         dub["language"] = json!("fr");
@@ -1449,6 +1366,14 @@ mod tests {
             select(&link, &info, &json!({}), &device).unwrap()["video"]["format"],
             "136"
         );
+
+        device["fps"] = json!(60);
+        info["formats"][1]["http_headers"]["User-Agent"] = json!("Another YouTube client");
+        info["formats"][3]["fps"] = json!(60);
+        let settings = json!({"audio_track":"audio_fr_auto","prefer_fps":true});
+        let preferred = select(&link, &info, &settings, &device).unwrap();
+        assert_eq!(preferred["video"]["format"], "136");
+        assert_eq!(preferred["audio"]["format"], "140-1");
     }
 
     #[test]

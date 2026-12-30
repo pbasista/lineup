@@ -38,11 +38,13 @@ impl<'a, const N: usize> QueueCard<&'a str, N> {
     pub(super) fn new(view: &View<'a>, current: Option<usize>) -> Self {
         let queue = view.queue;
         let focus = queue_focus(view.tv, queue.len());
-        let start = focus
-            .or(current)
-            .unwrap_or(0)
-            .saturating_sub(1)
-            .min(queue.len().saturating_sub(N));
+        let start = osd::list_window(
+            queue.len(),
+            N,
+            focus.or(current).unwrap_or(0),
+            osd::Scroll::Lead(1),
+        )
+        .start;
         Self {
             total: queue.len(),
             start,
@@ -201,6 +203,7 @@ impl<S> Trial<S> {
 
 #[derive(PartialEq)]
 pub(super) struct Welcome<S> {
+    clients: u64,
     recommendation: Recommendation,
     tested: bool,
     reason: S,
@@ -213,6 +216,7 @@ pub(super) struct Welcome<S> {
 impl<S> Welcome<S> {
     pub(super) fn map_text<'a, T>(&'a self, f: impl Fn(&'a S) -> T) -> Welcome<T> {
         Welcome {
+            clients: self.clients,
             recommendation: self.recommendation,
             tested: self.tested,
             reason: f(&self.reason),
@@ -237,6 +241,7 @@ impl<'a> Welcome<&'a str> {
             })
             .or_else(|| tested.into_iter().find(|row| row["vo"].is_string()));
         Self {
+            clients: view.state["client_count"].as_u64().unwrap_or_default(),
             recommendation: match device["recommended"].as_str() {
                 Some(_)
                     if device["audio"].as_array().is_some_and(Vec::is_empty)
@@ -301,6 +306,24 @@ impl<'a> Welcome<&'a str> {
         );
         lineup_mark(ass, MARGIN - 2, 76);
         ass.text(Rect(MARGIN + 58, 60, 617, 82), 65, "LineUp", p.text, 0);
+        let color = if self.clients == 0 { p.muted } else { p.accent };
+        ass.path(
+            644,
+            89,
+            color,
+            0,
+            "m 9 1 b 15 1 15 10 9 10 3 10 3 1 9 1 \
+             m 0 21 b 0 9 18 9 18 21 l 18 22 0 22 \
+             m 15 2 b 23 0 24 11 15 10 17 8 17 4 15 2 \
+             m 17 13 b 23 13 26 17 26 22 l 21 22 b 21 18 20 15 17 13",
+        );
+        ass.text(
+            Rect(679, 88, 48, 34),
+            25,
+            &self.clients.to_string(),
+            color,
+            0,
+        );
         ass.rect(Rect(MARGIN, 142, 674, 1), p.rail, 0);
 
         let address = self.connection.address();

@@ -695,7 +695,7 @@ mod tests {
         let target = Target::for_output(&output).expect("direct HDMI");
         assert!(target.vc4().unwrap(), "requires the VC4 DRM driver");
         let dir = tempfile::tempdir().unwrap();
-        let exe = std::env::var_os("LINEUP_MPV").unwrap_or_else(|| "mpv".into());
+        let exe = crate::hardware::linux::mpv_command();
         let mut retirement = super::super::Retirement::default();
         let mut mpv = Mpv::start(&exe, dir.path(), output.clone(), &mut retirement)
             .await

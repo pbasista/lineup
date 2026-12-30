@@ -14,8 +14,12 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{discovery, onvif};
-use crate::library::{Library, live, text};
+use super::{
+    discovery,
+    library::{Library, live, text},
+    onvif,
+    stream,
+};
 
 // A vendor's authenticated snapshot link may be a bearer credential. Match
 // the complete ONVIF URI (including the channel), never just the host. This
@@ -172,6 +176,7 @@ pub(crate) async fn inspect_camera(
     user: &str,
     password: &str,
     max_height: u64,
+    max_pixels: u64,
 ) -> Result<Value> {
     let rtsp = camera_url(host, user, password)?;
     let camera = tokio::time::timeout(Duration::from_secs(12), onvif::inspect(&rtsp))
@@ -179,7 +184,7 @@ pub(crate) async fn inspect_camera(
         .context("ONVIF camera timed out")?
         .filter(|camera| !camera.profiles.is_empty())
         .context("No ONVIF profiles. Check the address and viewer permissions.")?;
-    let best = recommended(&camera.profiles, max_height, super::max_pixels());
+    let best = recommended(&camera.profiles, max_height, max_pixels);
     let profiles = camera.profiles.into_iter().enumerate().map(|(i,p)| {
         // Never take user info from an advertised URI. Only return the
         // credentials just supplied by this client, and only for this IP.
@@ -187,7 +192,7 @@ pub(crate) async fn inspect_camera(
         ensure!(url.scheme() == "rtsp" && url.host_str() == rtsp.host_str(), "Invalid camera profile address");
         url.set_username(rtsp.username()).map_err(|_|anyhow::anyhow!("Invalid profile username"))?;
         url.set_password(rtsp.password()).map_err(|_|anyhow::anyhow!("Invalid profile password"))?;
-        super::parse(url.as_str())?.context("Invalid profile address")?;
+        stream::parse(url.as_str())?.context("Invalid profile address")?;
         Ok(json!({"width":p.width,"height":p.height,"fps":p.fps,"url":url.as_str(),"recommended":Some(i)==best}))
     }).collect::<Result<Vec<_>>>()?;
     let mut result = json!({"ok":true,"name":camera.name,"manufacturer":camera.manufacturer,"model":camera.model,"profiles":profiles});
@@ -205,7 +210,7 @@ mod tests {
 
     #[test]
     fn camera_picker_deduplicates_but_distinguishes_saved_and_found() {
-        let mut lib = Library::default();
+        let mut lib = Library::new(Value::Null);
         for link in [
             "rtsp://viewer:secret@192.168.3.8/main",
             "rtsp://192.168.3.8/sub",
@@ -215,7 +220,7 @@ mod tests {
             "http://192.168.3.22/video",
         ] {
             lib.queue
-                .push(super::super::item(Url::parse(link).unwrap(), "Feed").unwrap());
+                .push(stream::item(Url::parse(link).unwrap(), "Feed").unwrap());
         }
         let found = discovery::Camera {
             host: "192.168.3.8".parse().unwrap(),

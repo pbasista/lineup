@@ -616,6 +616,9 @@ mod tests {
             runtime: root.path().join("runtime"),
             tools: root.path().join("tools"),
             base_url: "http://127.0.0.1:8080".into(),
+            hostname: None,
+            local_hostname: None,
+            resolve_hostname: false,
             controller_listen: ([127, 0, 0, 1], 8080).into(),
             sample: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/h264-360p30.mp4").into()),
             activity: Default::default(),
@@ -627,7 +630,7 @@ mod tests {
         let (state, mut snapshots) = watch::channel(Arc::new(crate::snapshot::Snapshot::default()));
         let (_screen, captures) = mpsc::channel(1);
         let (keys, cec) = mpsc::channel(16);
-        let task = controller::run(options, requests, state, captures, cec);
+        let task = controller::run(options, requests, state, captures, cec, watch::channel(0).1);
         let exercise = async move {
             let send = async |key: &str| keys.send(key.to_owned()).await.unwrap();
             let power = async |action: &str| {

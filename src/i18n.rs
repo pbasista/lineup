@@ -1,40 +1,13 @@
 //! Translate LineUp copy, never stream, playlist or user-supplied names.
 use std::{borrow::Cow, collections::HashMap, sync::OnceLock};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::settings::LANGUAGES;
+pub(crate) use crate::settings::Language;
 
 // Keep the English path allocation-free and parse only catalogs actually used by the TV.
 type Catalog = HashMap<String, Value>;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Language {
-    #[default]
-    En,
-    Fr,
-    Es,
-    Sk,
-    Cs,
-    Pl,
-    Uk,
-    Hu,
-    De,
-}
-
-// In remote-control order. The browser uses these same endonyms even when the
-// selected language isn't readable to the person changing it.
-const LANGUAGES: [(&str, &str, Language); 9] = [
-    ("en", "English", Language::En),
-    ("fr", "Français", Language::Fr),
-    ("es", "Español", Language::Es),
-    ("sk", "Slovenčina", Language::Sk),
-    ("cs", "Čeština", Language::Cs),
-    ("pl", "Polski", Language::Pl),
-    ("uk", "Українська", Language::Uk),
-    ("hu", "Magyar", Language::Hu),
-    ("de", "Deutsch", Language::De),
-];
 
 /// Mark a static key in a table whose lookup occurs later, at render time.
 pub(crate) const fn mark(key: &'static str) -> &'static str {
@@ -42,23 +15,11 @@ pub(crate) const fn mark(key: &'static str) -> &'static str {
 }
 
 impl Language {
-    pub(crate) fn parse(code: &str) -> Option<Self> {
-        LANGUAGES.iter().find(|row| row.0 == code).map(|row| row.2)
-    }
-
     pub(crate) fn from_settings(settings: &Value) -> Self {
         settings["tv_language"]
             .as_str()
             .and_then(Self::parse)
             .unwrap_or_default()
-    }
-
-    pub(crate) fn code(self) -> &'static str {
-        LANGUAGES[self as usize].0
-    }
-
-    pub(crate) fn name(self) -> &'static str {
-        LANGUAGES[self as usize].1
     }
 
     pub(crate) fn next(self) -> Self {

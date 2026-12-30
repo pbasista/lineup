@@ -116,6 +116,9 @@ impl Controller {
         let mut snapshot = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "base_url": self.options.base_url,
+            "hostname": self.options.hostname,
+            "local_hostname": self.options.local_hostname,
+            "address": self.options.controller_listen,
             "revision": self.lib.revision,
             "current": self.lib.current,
             "active_playlist": self.lib.active_playlist,
@@ -199,6 +202,7 @@ impl Controller {
         let mut view = json!({
             "base_url": self.options.base_url,
             "controller_listen": self.options.controller_listen,
+            "client_count": self.client_count,
             "loading": self.phase == Phase::Resolving
         });
         view["device"] = self.device_view();

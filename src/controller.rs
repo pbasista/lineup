@@ -162,6 +162,7 @@ enum Update {
 
 struct Controller {
     options: Options,
+    client_count: usize,
     local: Option<Arc<local::Sample>>,
     store: Store,
     lib: Library,
@@ -246,10 +247,18 @@ pub async fn run(
     state: watch::Sender<Arc<crate::snapshot::Snapshot>>,
     captures: mpsc::Receiver<player::ScreenRequest>,
     mut cec_events: mpsc::Receiver<String>,
+    mut clients: watch::Receiver<usize>,
 ) -> Result<()> {
     tokio::fs::create_dir_all(&options.data).await?;
     tokio::fs::create_dir_all(&options.runtime).await?;
     let (store, mut lib, mut position) = Store::open(&options.data.join("library.sqlite3"))?;
+    // A LAN name is a display hint only. Never delay playback, change the
+    // advertised URL or add reverse DNS results to the HTTP Host allowlist.
+    let mut names = tokio::task::JoinSet::new();
+    if options.resolve_hostname {
+        let ip = options.controller_listen.ip();
+        names.spawn_blocking(move || crate::identity::reverse_name(ip));
+    }
     // The controller shares its task with axum. Keep driver calls (including
     // potentially blocking DRM closes) off it while the replay cache opens.
     let mut discovery = tokio::task::spawn_blocking(|| {
@@ -307,7 +316,11 @@ pub async fn run(
             result = &mut discovery => break result.context("Discover playback hardware")?,
             Some(reading) = readings.next() => {
                 cpu.record(reading);
-                let partial = json!({"base_url":options.base_url,"cpu":cpu});
+                let partial = json!({
+                    "base_url":options.base_url, "cpu":cpu, "version":env!("CARGO_PKG_VERSION"),
+                    "hostname":options.hostname, "local_hostname":options.local_hostname,
+                    "address":options.controller_listen,
+                });
                 state.send_replace(Arc::new(crate::snapshot::Snapshot::startup(partial)));
             }
         }
@@ -331,6 +344,7 @@ pub async fn run(
     let volume = lib.settings["volume"].as_u64().unwrap_or(55);
     let mut c = Controller {
         options,
+        client_count: *clients.borrow_and_update(),
         local: sample.as_ref().map(|(sample, _)| sample.clone()),
         store,
         lib,
@@ -448,6 +462,23 @@ pub async fn run(
         let result = tokio::select! {
             _ = sigterm.recv() => break,
             signal = &mut interrupt => { signal?; break; }
+            Ok(()) = clients.changed() => {
+                c.client_count = *clients.borrow_and_update();
+                // Only the landing screen uses this badge. Don't republish the
+                // web library or disturb video playback when a tab connects.
+                if !c.phase.wants_media() && !c.slides.active() && c.device["display"] == true {
+                    let current = state.borrow().clone();
+                    c.send_view(Some(&current)).await?;
+                }
+                continue;
+            }
+            Some(Ok(Some(name))) = names.join_next(), if !names.is_empty() => {
+                if name.contains('.') || !c.options.hostname.as_deref().is_some_and(|h| h.contains('.')) {
+                    c.options.hostname = Some(name);
+                    c.publish(&state, true).await?;
+                }
+                continue;
+            }
             command = commands.recv() => {
                 let Some((command, reply)) = command else {break};
                 let (result, publish) = match command {
@@ -872,6 +903,20 @@ impl Controller {
         fresh: bool,
         prefetch: Option<Prefetch>,
     ) -> Result<()> {
+        let start = if fresh {
+            media::Start::Refresh
+        } else {
+            media::Start::Normal
+        };
+        self.begin_with(position, start, prefetch).await
+    }
+
+    async fn begin_with(
+        &mut self,
+        position: f64,
+        start: media::Start,
+        prefetch: Option<Prefetch>,
+    ) -> Result<()> {
         let item = self.current().context("No queue entry selected")?.clone();
         let refresh_view = self.stop_benchmark().await?;
         self.invalidate_load();
@@ -912,7 +957,7 @@ impl Controller {
                 self.priming = None;
             }
             self.prepare_decoder();
-            self.source_loading = Some(Work::spawn(input, fresh, prefetch, self.generation));
+            self.source_loading = Some(Work::spawn(input, start, prefetch, self.generation));
         }
         // Preparation can run while the outgoing player command is queued.
         let result = async {
@@ -1525,6 +1570,7 @@ impl Controller {
             self.skips.configure(&self.lib.settings["categories"]);
         }
         let audio_changed = old["audio_preferences"] != self.lib.settings["audio_preferences"];
+        let fps_changed = old["prefer_fps"] != self.lib.settings["prefer_fps"];
         let captions_changed = ["subtitle_preferences", "subtitles_enabled"]
             .into_iter()
             .any(|key| old[key] != self.lib.settings[key]);
@@ -1550,9 +1596,14 @@ impl Controller {
             self.player.set_volume(volume);
             self.send(json!({"op":"volume","volume":volume})).await?;
         }
+        let reselect_fps = fps_changed
+            && self.current().is_some_and(youtube)
+            && !self.soundtrack.active
+            && source::VideoPolicy::requested(&self.lib.settings, &self.device);
         let changed_source = cleared_override
             || retry_video
             || changed_cache_policy
+            || reselect_fps
             || (audio_changed && self.current().is_some_and(youtube))
             || old["scenes"] != self.lib.settings["scenes"];
         let changed_output = old["audio_device"] != self.lib.settings["audio_device"];
@@ -1563,7 +1614,7 @@ impl Controller {
         if reload {
             self.cancel_channel_preview();
         }
-        if reload || changed_budget || audio_changed {
+        if reload || changed_budget || audio_changed || fps_changed {
             self.cancel_prefetch();
         }
         if changed_source {
@@ -1573,7 +1624,12 @@ impl Controller {
         }
         if self.phase.wants_media() && reload {
             self.message.clear();
-            self.begin(self.position(), false, None).await?;
+            let start = if reselect_fps {
+                media::Start::Reselect
+            } else {
+                media::Start::Normal
+            };
+            self.begin_with(self.position(), start, None).await?;
         } else if changed_categories {
             self.maybe_prefetch();
             self.schedule_skip().await?;
@@ -2661,6 +2717,9 @@ mod tests {
             runtime: root.path().join("runtime"),
             tools: root.path().join("tools"),
             base_url: "http://127.0.0.1:8080".into(),
+            hostname: None,
+            local_hostname: None,
+            resolve_hostname: false,
             controller_listen: ([127, 0, 0, 1], 8080).into(),
             sample: Some(sample.clone()),
             activity: Default::default(),
@@ -2801,7 +2860,10 @@ mod tests {
             drop(commands);
         };
         let (result, ()) = time::timeout(Duration::from_secs(15), async {
-            tokio::join!(run(options, requests, state, captures, cec), exercise)
+            tokio::join!(
+                run(options, requests, state, captures, cec, watch::channel(0).1),
+                exercise
+            )
         })
         .await
         .unwrap();

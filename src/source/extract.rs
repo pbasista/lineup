@@ -18,9 +18,10 @@ use tokio::{
     time::timeout,
 };
 
+pub(super) use super::youtube::policy::Profile;
 pub(super) use worker::Primer;
 
-use super::{clean_playlist_title, item, network, playlist_import_name, video_id};
+use super::{clean_playlist_title, item, network, playlist_import_name, video_id, youtube::policy};
 
 const MAX_VIDEO_OUTPUT: usize = 6 * 1024 * 1024;
 const MAX_ENTRY_OUTPUT: usize = 64 * 1024;
@@ -37,13 +38,6 @@ const VIDEO_FIELDS: &str = "%(.{id,ie_key,title,channel,uploader,duration,availa
 const FORMAT_FIELDS: &str = "%(formats.:.{format_id,format_note,url,protocol,ext,acodec,vcodec,width,height,fps,filesize,abr,tbr,language,language_preference,http_headers,dynamic_range,has_drm,rows,columns,fragments})j";
 static PLAYBACK: Semaphore = Semaphore::const_new(1);
 static IMPORT: Semaphore = Semaphore::const_new(1);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Profile {
-    Fast,
-    Recovery,
-    Full,
-}
 
 enum Mode {
     Video(Profile),
@@ -342,10 +336,8 @@ fn terminal_diagnostic(message: &str) -> Option<Terminal> {
 }
 
 pub(super) fn retryable_formats(info: &Value, stderr: &[u8]) -> bool {
-    !matches!(
-        info["availability"].as_str(),
-        Some("private" | "premium_only" | "subscriber_only" | "needs_auth")
-    ) && terminal_diagnostic(&String::from_utf8_lossy(stderr).to_ascii_lowercase()).is_none()
+    !policy::restricted(info)
+        && terminal_diagnostic(&String::from_utf8_lossy(stderr).to_ascii_lowercase()).is_none()
 }
 
 pub(super) fn diagnostic(stderr: &[u8]) -> Option<anyhow::Error> {

@@ -2,14 +2,22 @@ mod cache;
 mod controller;
 mod hardware;
 mod i18n;
+#[path = "shared/identity.rs"]
+mod identity;
 mod immich;
 mod library;
 mod live;
 mod native;
 mod network;
+#[path = "shared/osd.rs"]
+mod osd;
+#[path = "shared/playback.rs"]
+mod playback;
 mod player;
 mod scanout;
 mod server;
+#[path = "shared/settings.rs"]
+mod settings;
 mod snapshot;
 mod source;
 mod startup;
@@ -40,6 +48,9 @@ pub struct Options {
     pub runtime: PathBuf,
     pub tools: PathBuf,
     pub base_url: String,
+    pub hostname: Option<String>,
+    pub local_hostname: Option<String>,
+    pub resolve_hostname: bool,
     pub controller_listen: SocketAddr,
     pub sample: Option<PathBuf>,
     pub(crate) activity: server::Activity,
@@ -85,6 +96,9 @@ struct Cli {
     /// Play an authorized local test fixture; never settable over HTTP.
     #[arg(long, global = true, value_name = "FILE")]
     sample: Option<PathBuf>,
+    /// Check local playback readiness without displaying video, playing audio or sending CEC.
+    #[arg(long, conflicts_with = "sample")]
+    verify_playback: bool,
     /// Leave HDMI-CEC control of the TV to another application.
     #[arg(long, global = true)]
     no_cec: bool,
@@ -197,6 +211,14 @@ async fn update_loop(dir: &Path) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.verify_playback {
+        ensure!(
+            cli.command.is_none(),
+            "--verify-playback cannot be combined with a subcommand"
+        );
+        print!("{}", hardware::verify::playback().await);
+        return Ok(());
+    }
     if matches!(cli.command, Some(Action::Probe)) {
         println!("{}", serde_json::to_string_pretty(&hardware::probe())?);
         return Ok(());
@@ -314,6 +336,9 @@ async fn main() -> Result<()> {
         runtime,
         tools,
         base_url,
+        hostname: authority.instance_name(),
+        local_hostname: identity::local_hostname(),
+        resolve_hostname: cli.host.is_none() && !bind_ip.to_canonical().is_loopback(),
         controller_listen,
         sample,
         activity: server::Activity::default(),
@@ -321,11 +346,13 @@ async fn main() -> Result<()> {
         tv_power_tx,
     };
     let (commands, requests) = mpsc::channel(32);
-    let (state, snapshots) = watch::channel(Arc::new(snapshot::Snapshot::startup(
-        json!({"base_url": options.base_url}),
-    )));
+    let (state, snapshots) = watch::channel(Arc::new(snapshot::Snapshot::startup(json!({
+        "base_url": options.base_url, "version": env!("CARGO_PKG_VERSION"),
+        "hostname": options.hostname, "local_hostname": options.local_hostname,
+        "address": controller_listen,
+    }))));
     let (screen, captures) = mpsc::channel(1);
-    let app = server::router(
+    let (app, clients) = server::router(
         authority,
         commands,
         snapshots,
@@ -355,7 +382,7 @@ async fn main() -> Result<()> {
         );
     }
     let result = tokio::select! {
-        result = controller::run(options, requests, state, captures, cec) => result.context("Playback controller stopped"),
+        result = controller::run(options, requests, state, captures, cec, clients) => result.context("Playback controller stopped"),
         result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => result.context("HTTP listener stopped"),
     };
     if let Some(updater) = updater {

@@ -94,7 +94,7 @@ pub(crate) fn child_card(pid: u32, device: &Path) -> Result<(File, File)> {
         .find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok());
     ensure!(
         exe.file_name()
-            .is_some_and(|name| name == "mpv" || name == "mpv-lineup-yu12")
+            .is_some_and(|name| name == "mpv" || name == "mpv-drm-yu12")
             && ppid == Some(std::process::id()),
         "DRM capture requires LineUp's direct mpv child"
     );

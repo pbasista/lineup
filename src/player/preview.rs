@@ -798,7 +798,7 @@ mod tests {
         let work = Job {
             client: None,
             runtime: runtime.path().into(),
-            exe: std::env::var_os("LINEUP_MPV").unwrap_or_else(|| "mpv".into()),
+            exe: crate::hardware::linux::mpv_command(),
             storyboards: Value::Null,
             video: Some(file.to_string_lossy().into_owned()),
             headers: Value::Null,

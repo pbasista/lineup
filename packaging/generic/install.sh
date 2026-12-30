@@ -178,6 +178,18 @@ if [ -z "$dest" ]; then
         fi
     fi
     systemctl daemon-reload
+    # Use the service account, not root. Never compete with a running player
+    # for the codec, or misreport an administrator's custom unit environment.
+    if [ -n "$overridden" ] || systemctl is-active --quiet lineup.service; then
+        echo 'Kept the current player configuration. Check playback in Hardware → Test playback.'
+    elif ! systemd-run --quiet --wait --pipe --collect \
+        -p User=lineup -p Group=lineup -p 'SupplementaryGroups=audio video render' \
+        -p 'EnvironmentFile=-/etc/lineup/lineup.conf' -p NoNewPrivileges=yes \
+        -p Environment=STATE_DIRECTORY=/var/lib/lineup \
+        -p ProtectHome=yes -p PrivateTmp=yes -p RuntimeMaxSec=20s \
+        /usr/bin/lineup --verify-playback; then
+        echo 'Playback check unavailable. Use Hardware → Test playback with the TV on.' >&2
+    fi
     if ! systemctl try-restart lineup.service lineup-update.timer ||
         ! systemctl enable --now lineup.service lineup-update.timer; then
         die 'Could not start LineUp or its updater. Check sudo journalctl -u lineup.service -u lineup-update.timer -n 40 --no-pager.'

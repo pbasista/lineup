@@ -1,7 +1,8 @@
 import { html, useState } from './vendor/preact-htm.module.js';
 import { Details, Icon, PlaybackCache, playbackModeLabels, time } from './ui.js';
 import {
-  activeAudioOutput, audioPath, benchmarkResultLabel, cecSetupHint, codecName, decoderIssueLabel, decodingLabel, displayHelp, displaySummary,
+  activeAudioOutput, androidDisplayFacts, androidPlaybackMetrics, androidRemoteHint, audioPath, benchmarkResultLabel, cecSetupHint,
+  codecName, decoderIssueLabel, decodingLabel, displayHelp, displaySummary,
   frameRate, join, playbackDecoding, playbackVideo, playerStatus, recommendationEvidence, recommendationTitle, recommendedTrial,
   renderingLabel, trialFailureLabel, videoTier,
 } from './capability.js';
@@ -133,9 +134,24 @@ function TestHistory({ history, running, latestTests }) {
   </section>`;
 }
 
-function CurrentPlayback({ player, cache, active, message: statusMessage, segments, presentation }) {
-  const video = playbackVideo(player);
-  const decoding = playbackDecoding(player, video);
+function androidPlaybackFacts(player) {
+  const video = playbackVideo(player) || Boolean(player.video);
+  return [
+    ...(video ? [
+      [t('Selected video'), player.video],
+      [t('Video size'), player.width > 0 && player.height > 0 ? `${player.width} × ${player.height}` : t('Not reported')],
+      [t('Source frame rate'), frameRate(player.fps) || t('Not reported')],
+      [t('Stream dynamic range'), typeof player.hdr === 'boolean' ? player.hdr ? t('HDR') : t('SDR') : t('Not reported')],
+      [t('Display rendering'), player.tunnel ? t('Tunneled') : ''],
+    ] : []),
+    [t('Audio track'), player.audio],
+    ...androidPlaybackMetrics(player),
+  ];
+}
+
+function CurrentPlayback({ player, cache, active, message: statusMessage, segments, presentation, android }) {
+  const video = !android && playbackVideo(player);
+  const decoding = !android && playbackDecoding(player, video);
   const buffer = join(measure(player.buffer_percent, (value) => percentage.format(value / 100)),
     measure(player.buffer_seconds, (value) => t('{value} s buffered', { value: decimal.format(value) })));
   const note = /^(Video playback is overloaded|Video output failed|No compatible video format)/.test(statusMessage) ? message(statusMessage) : '';
@@ -144,23 +160,25 @@ function CurrentPlayback({ player, cache, active, message: statusMessage, segmen
     : player.status === 'error' ? (statusMessage ? message(statusMessage) : t('Press Play to retry.'))
     : presentation?.audio_sink ? ''
     : !active ? t('Start playback to see the active decoder and outputs.')
-    : decoding ? '' : t('Waiting for the player to report the selected tracks.');
+    : (android ? player.video || player.audio : decoding) ? '' : t('Waiting for the player to report the selected tracks.');
   return html`<section class="settings-block stack"><h3>${t('Current playback')}</h3>
     ${detail && html`<p class="muted">${detail}</p>`}
     <${Facts} rows=${[
       [t('Status'), still ? player.status === 'paused' ? t('Snapshots paused') : t('Snapshots (not live)') : playerStatus(player.status)],
-      [t('Active audio output'), presentation?.audio_sink || (active ? join(activeAudioOutput(player), player.audio_sink && player.audio) : '')],
+      [t('Active audio output'), presentation?.audio_sink || (!android && active ? join(activeAudioOutput(player), player.audio_sink && player.audio) : '')],
       ...(active && !still ? [
-        [t('Video decoding'), decoding], [t('Selected video'), video ? join(codecName(player.codec), player.profile, frameRate(player.fps)) : ''],
-        [t('Video size'), video && player.height > 0 ? (player.width > 0 ? `${player.width} × ${player.height}` : `${player.height}p`) : ''],
-        [t('Video decoder'), video && player.decoder !== 'unknown' ? player.decoder : ''], [t('Pixel format'), video ? player.pixel_format : ''],
-        [t('Decoder interop'), video ? player.hwdec_interop : ''], [t('Copy-back'), video ? player.copy_back : null],
-        [t('Display rendering'), renderingLabel(player.render_path)], [t('Active renderer'), player.render_path === 'none' ? '' : player.renderer && message(player.renderer)],
-        [t('Video output / context'), player.render_path === 'none' ? '' : join(player.vo, player.gpu_context)],
-        [t('Audio track'), join(codecName(player.audio_codec), player.audio_channels && n('{count} channel', '{count} channels', player.audio_channels))],
-        [t('Output format'), join(player.output_channels, player.output_rate && t('{value} kHz', { value: audioRate.format(player.output_rate / 1000) }))],
-        [t('Dropped frames'), video ? count(player.dropped) : ''], [t('Decoder drops'), video ? count(player.decoder_dropped) : ''],
-        [t('A/V offset'), video && Number.isFinite(player.avsync) ? ms(player.avsync * 1000) : ''],
+        ...(android ? androidPlaybackFacts(player) : [
+          [t('Video decoding'), decoding], [t('Selected video'), video ? join(codecName(player.codec), player.profile, frameRate(player.fps)) : ''],
+          [t('Video size'), video && player.height > 0 ? (player.width > 0 ? `${player.width} × ${player.height}` : `${player.height}p`) : ''],
+          [t('Video decoder'), video && player.decoder !== 'unknown' ? player.decoder : ''], [t('Pixel format'), video ? player.pixel_format : ''],
+          [t('Decoder interop'), video ? player.hwdec_interop : ''], [t('Copy-back'), video ? player.copy_back : null],
+          [t('Display rendering'), renderingLabel(player.render_path)], [t('Active renderer'), player.render_path === 'none' ? '' : player.renderer && message(player.renderer)],
+          [t('Video output / context'), player.render_path === 'none' ? '' : join(player.vo, player.gpu_context)],
+          [t('Audio track'), join(codecName(player.audio_codec), player.audio_channels && n('{count} channel', '{count} channels', player.audio_channels))],
+          [t('Output format'), join(player.output_channels, player.output_rate && t('{value} kHz', { value: audioRate.format(player.output_rate / 1000) }))],
+          [t('Dropped frames'), video ? count(player.dropped) : ''], [t('Decoder drops'), video ? count(player.decoder_dropped) : ''],
+          [t('A/V offset'), video && Number.isFinite(player.avsync) ? ms(player.avsync * 1000) : ''],
+        ]),
         [t('Buffer'), buffer || (player.status === 'buffering' ? t('Buffering') : '')],
         [t('Playback adjustment'), note], [t('Replay cache'), player.cache_status, () => html`<${PlaybackCache} ...${{ player, cache }} />`],
         [t('Audio scene preview'), player.preview && message(player.preview)],
@@ -199,17 +217,18 @@ function CpuPower({ cpu }) {
 }
 
 function Recommendation({ device, latestTest, settings, connected, running, testError, run }) {
-  const trial = recommendedTrial(device) || device.tests?.find((test) => test.name && test.vo);
+  const android = device.android === true;
+  const trial = !android && (recommendedTrial(device) || device.tests?.find((test) => test.name && test.vo));
   const paths = trial && join(codecName(trial.name), decodingLabel(trial.hwdec, trial.hardware), renderingLabel(trial.render_path));
   const retained = device.benchmark_retained;
   const evidence = running ? t('Testing…') : testError ? t('Latest test incomplete')
     : retained ? t('Earlier hardware recommendation kept') : recommendationEvidence(device);
   const override = join(settings.mode !== 'auto' && playbackModeLabels[settings.mode],
-    settings.max_height > 0 && t('{height}p limit', { height: settings.max_height }), settings.hwdec === false && t('Hardware decoding off'));
-  const advertised = device.codecs?.filter((codec) => codec.advertised?.length).map((codec) => codecName(codec.name)).join(', ');
-  const setup = device.mpv_available === false ? t('Install mpv')
-    : device.audio?.length === 0 && settings.audio_device === 'auto' ? t('No audio output detected') : '';
-  const canVerifyVideo = device.display === true && !setup && !running && !testError;
+    settings.max_height > 0 && t('{height}p limit', { height: settings.max_height }), !android && settings.hwdec === false && t('Hardware decoding off'));
+  const advertised = !android && device.codecs?.filter((codec) => codec.advertised?.length).map((codec) => codecName(codec.name)).join(', ');
+  const setup = !android && (device.mpv_available === false ? t('Install mpv')
+    : device.audio?.length === 0 && settings.audio_device === 'auto' ? t('No audio output detected') : '');
+  const canVerifyVideo = !android && device.display === true && !setup && !running && !testError;
   const nextStep = canVerifyVideo && !device.tested && !device.tests?.length ? t('Run the playback tests to check which video quality works on this device.')
     : canVerifyVideo && device.recommended === 'audio' && device.tests?.length ? t('If you expected video, check the outputs and test again.') : '';
   return html`<section class="settings-block recommendation stack" aria-labelledby="recommendation-title">
@@ -227,7 +246,9 @@ function Recommendation({ device, latestTest, settings, connected, running, test
       <p class="muted">${override ? t('Current settings: {settings}. Using the recommendation resets these choices.', { settings: override })
         : t('Auto mode follows the device recommendation.')}</p>
       <div class="actions">
-        <button type="button" disabled=${!connected || !device.recommended || !override} onClick=${() => run('settings', { patch: { mode: 'auto', max_height: 0, hwdec: true } }, { success: t('Using the device recommendation.') })}><${Icon} name="check" />${t('Use recommended')}</button>
+        <button type="button" disabled=${!connected || !device.recommended || !override} onClick=${() => run('settings', {
+          patch: android ? { mode: 'auto', max_height: 0 } : { mode: 'auto', max_height: 0, hwdec: true },
+        }, { success: t('Using the device recommendation.') })}><${Icon} name="check" />${t('Use recommended')}</button>
         <button type="button" disabled=${!connected || settings.mode === 'audio'} onClick=${() => run('settings', { patch: { mode: 'audio' } }, { success: t('Audio-only mode selected.') })}><${Icon} name="speaker" />${t('Use audio only')}</button>
       </div>
     </div>`}
@@ -238,13 +259,29 @@ function Recommendation({ device, latestTest, settings, connected, running, test
   </section>`;
 }
 
+function AndroidDisplay({ device, player, baseUrl, captureTV, screenAvailable }) {
+  return html`<section class="settings-block stack">
+    <h3>${t('Android TV')}</h3>
+    <${Facts} rows=${[
+      [t('Device'), join(device.model, device.arch)], [t('Android version'), device.android_version],
+      ...androidDisplayFacts(device, player),
+      [t('Display HDR formats'), device.hdr?.length ? device.hdr : t('None reported')],
+      [t('Hardware video codecs'), device.codecs?.length ? device.codecs : t('None reported')],
+      [t('Codecs with tunneled playback'), device.tunneled?.map((codec) => codecName(codec === 'avc' ? 'h264' : codec))],
+      [t('Controller address'), baseUrl],
+    ]} />
+    <div><button type="button" disabled=${!screenAvailable} onClick=${captureTV}><${Icon} name="screen" />${t('Capture screen')}</button></div>
+  </section>`;
+}
+
 export default function Diagnostics({ snapshot, run, captureTV, screenAvailable, connected }) {
   const {
     cpu, device = {}, player = {}, cache, settings = {}, tools = {}, remote, base_url, message: statusMessage = '', segments = [],
     presentation, tv, playback_active, benchmark_running, benchmark_error, benchmark_history: history = [],
   } = snapshot;
   const [pending, setPending] = useState(null);
-  const running = benchmark_running || pending === 'benchmark';
+  const android = device.android === true;
+  const running = !android && (benchmark_running || pending === 'benchmark');
   const audioOnlyTest = device.display === false;
   const busy = playback_active || presentation?.active;
   const missingPlayer = device.mpv_available === false;
@@ -273,11 +310,13 @@ export default function Diagnostics({ snapshot, run, captureTV, screenAvailable,
   const cecMissing = device.cec === 'No CEC adapter' || device.cec === 'Disabled by --no-cec';
   const toolStatus = toolStatuses[tools.status] ?? t('Waiting for status');
   return html`<div class="view-stack">
-    <header class="view-heading"><div><p class="eyebrow">${t('Device diagnostics')}</p><h2>${t('Hardware')}</h2><p>${t('Inspect device health and playback, test outputs, and check the TV remote.')}</p></div><span class="view-icon"><${Icon} name="chip" /></span></header>
+    <header class="view-heading"><div><p class="eyebrow">${t('Device diagnostics')}</p><h2>${t('Hardware')}</h2><p>${android
+      ? t('Inspect the display, playback, and TV remote.')
+      : t('Inspect device health and playback, test outputs, and check the TV remote.')}</p></div><span class="view-icon"><${Icon} name="chip" /></span></header>
     <div class="settings-layout">
     <div class="settings-stack">
-    <${Recommendation} ...${{ device, settings, connected, running, run }} testError=${benchmark_error} latestTest=${history[0]} />
-    <section class="settings-block stack">
+    <${Recommendation} ...${{ device, settings, connected, running, run }} testError=${!android && benchmark_error} latestTest=${history[0]} />
+    ${!android && html`<section class="settings-block stack">
       <h3>${t('Outputs & tests')}</h3>
       <div class="actions">
         <button type="button" disabled=${!connected || Boolean(pending) || running} onClick=${() => test('probe')}><${Icon} name="refresh" />${pending === 'probe' ? t('Checking…') : t('Check outputs')}</button>
@@ -298,12 +337,13 @@ export default function Diagnostics({ snapshot, run, captureTV, screenAvailable,
       ${device.audio?.length === 0 && html`<p class="muted">${t('No accessible audio output was found. Connect speakers or headphones to the LineUp device, or check its sound settings, then check outputs again.')}</p>`}
     </section>
     ${history.length > 0 && html`<${TestHistory} history=${history} running=${running}
-      latestTests=${!device.benchmark_retained && tests.length > 0 && tests} />`}
-    <${CurrentPlayback} ...${{ player, cache, segments, presentation }} message=${statusMessage} active=${playback_active} />
-    ${cpu && html`<${CpuPower} cpu=${cpu} />`}
+      latestTests=${!device.benchmark_retained && tests.length > 0 && tests} />`}`}
+    <${CurrentPlayback} ...${{ player, cache, segments, presentation, android }} message=${statusMessage} active=${playback_active} />
+    ${!android && cpu && html`<${CpuPower} cpu=${cpu} />`}
     </div>
     <div class="settings-stack">
-    <section class="settings-block stack"><h3>${t('Rendering & video decoders')}</h3>
+    ${android ? html`<${AndroidDisplay} ...${{ device, player, captureTV, screenAvailable }} baseUrl=${base_url} />`
+      : html`<section class="settings-block stack"><h3>${t('Rendering & video decoders')}</h3>
       <p class="muted">${t('Rendering puts frames on the display. Decoding can use the CPU even when rendering uses the GPU.')}</p>
       ${device.benchmark_retained && html`<p class="muted">${t('The rendering and codec results shown here come from the earlier test used for the recommendation.')}</p>`}
       ${device.render_path ? html`<${Facts} rows=${[
@@ -314,19 +354,22 @@ export default function Diagnostics({ snapshot, run, captureTV, screenAvailable,
       ${testSummary ? html`<details class="test-results"><summary>${testSummary}</summary>
         <${TrialList} tests=${tests} /></details>`
         : !history.length && !running && html`<p class="muted">${t('No playback test results yet.')}</p>`}
-    </section>
+    </section>`}
     <section class="settings-block stack">
       <div><h3>${t('TV remote input')}</h3>
-        <p class="muted">${cecSetupHint(device.cec)}</p>
+        <p class="muted">${android ? androidRemoteHint() : cecSetupHint(device.cec)}</p>
       </div>
-      <${Facts} rows=${[[t('Last TV remote key'), remote || t('None received')], ['HDMI-CEC', device.cec ? message(device.cec) : t('Not checked yet')]]} />
-      ${device.cec && !cecMissing && html`<p class="muted">${t('When playback is idle, try a direction key to check reception. The key still performs its assigned action.')}</p>`}
+      <${Facts} rows=${[
+        [t('Last TV remote key'), remote || t('None received')],
+        ...(!android ? [['HDMI-CEC', device.cec ? message(device.cec) : t('Not checked yet')]] : []),
+      ]} />
+      ${!android && device.cec && !cecMissing && html`<p class="muted">${t('When playback is idle, try a direction key to check reception. The key still performs its assigned action.')}</p>`}
     </section>
-    <section class="settings-block stack"><h3>${t('YouTube tools')}</h3>
+    ${!android && html`<section class="settings-block stack"><h3>${t('YouTube tools')}</h3>
       ${tools.status === 'missing' && html`<p class="muted">${t('LineUp normally installs these automatically. If this persists, check the device’s internet connection and that tool updates are enabled.')}</p>`}
       ${tools.status === 'error' && html`<p class="muted">${t('New YouTube links cannot play until these tools are ready. Check the error below and the device’s internet connection.')}</p>`}
       <${Facts} rows=${[[t('Status'), toolStatus], [t('Version'), tools.version], [t('Last check'), checkTime(tools.last_check)], [t('Next retry'), checkTime(tools.next_retry)], [t('Last error'), tools.error && message(tools.error)], [t('Rollback'), tools.rollback_reason && message(tools.rollback_reason)], [t('Controller address'), base_url]]} />
-    </section>
+    </section>`}
     </div>
     </div>
   </div>`;

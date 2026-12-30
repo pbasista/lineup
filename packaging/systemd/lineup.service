@@ -1,8 +1,9 @@
 [Unit]
 Description=LineUp media player (dedicated display or headless)
 Wants=lineup-update.service lineup-update.timer modprobe@cec.service
-# Resolve the CEC device class before building the sandbox allowlist.
-After=modprobe@cec.service
+# Resolve device classes before building the sandbox allowlist. Only wait
+# for the optional decoder when it is enabled independently.
+After=modprobe@cec.service bcm2835-codec.service
 StartLimitIntervalSec=2min
 StartLimitBurst=10
 

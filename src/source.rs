@@ -5,8 +5,10 @@ mod preferences;
 mod preview;
 mod sponsor;
 mod subtitles;
+#[path = "shared/youtube.rs"]
+mod youtube;
 
-pub(crate) use media::{VideoPolicy, audio_codec, h264_codec};
+pub(crate) use media::{VideoPolicy, VideoRank, audio_codec, h264_codec};
 pub(crate) use network::PublicDns;
 pub(crate) use preferences::{
     audio_preference, audio_priority, preferred_subtitle, valid_audio_preference,
@@ -15,6 +17,7 @@ pub(crate) use preferences::{
 pub(crate) use preview::{PlaylistMetadata, PreviewMetadata, playlist_preview, preview_metadata};
 pub(crate) use sponsor::SponsorSegment;
 pub(crate) use subtitles::subtitle;
+pub(crate) use youtube::{clean_playlist_title, playlist_import_name, video_id};
 
 use std::{
     collections::VecDeque,
@@ -24,182 +27,22 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
-use serde_json::{Value, json};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
 use tokio::{
     sync::mpsc,
     time::{Instant as Deadline, timeout_at},
 };
-use url::Url;
 
 use extract::Profile;
+use youtube::{
+    Link, MAX_URL, parse_link, playlist_id,
+    policy::{Fallback, TextStyle, public_vod, video_metadata},
+};
+pub(crate) use youtube::policy::VIDEO_DETAIL_FIELDS;
 
-const MAX_URL: usize = 8192;
 const TABLE_TTL: Duration = Duration::from_secs(300);
 const SPECULATION_BACKOFF: Duration = Duration::from_secs(120);
-pub(crate) const VIDEO_DETAIL_FIELDS: [&str; 4] =
-    ["upload_date", "view_count", "like_count", "dislike_count"];
-
-#[derive(Serialize)]
-struct Link {
-    id: String,
-    start: f64,
-    list: bool,
-    url: String,
-}
-
-fn token(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-pub(crate) fn video_id(value: &str) -> bool {
-    value.len() == 11 && token(value)
-}
-
-fn playlist_id(value: &str) -> bool {
-    value == "RDMM"
-        || (value.len() <= 128
-            && token(value)
-            && [
-                "PL", "RD", "UU", "OLAK5uy_", "FL", "LL", "UL", "PU", "TL", "EC",
-            ]
-            .iter()
-            .any(|prefix| {
-                value
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.len() >= 10)
-            }))
-}
-
-fn seconds(value: &str) -> Option<f64> {
-    fn decimal(value: &str) -> Option<f64> {
-        (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-            .then(|| value.parse::<f64>().ok())?
-    }
-    let total = if let Some(total) = decimal(value) {
-        total
-    } else {
-        let mut total = 0.0;
-        let mut previous = 3601;
-        let mut start = 0;
-        for (i, b) in value.bytes().enumerate() {
-            let unit = match b {
-                b'0'..=b'9' | b'.' => continue,
-                b'h' => 3600,
-                b'm' => 60,
-                b's' => 1,
-                _ => return None,
-            };
-            if unit >= previous {
-                return None;
-            }
-            total += decimal(&value[start..i])? * f64::from(unit);
-            previous = unit;
-            start = i + 1;
-        }
-        if start == 0 || start != value.len() {
-            return None;
-        }
-        total
-    };
-    (total <= 365.0 * 24.0 * 3600.0).then_some(total)
-}
-
-fn parse_link(input: &str, entire_playlist: bool) -> Result<Link> {
-    let input = input.trim();
-    ensure!(
-        input.len() <= MAX_URL
-            && !input.contains(['\\', '@'])
-            && !input.bytes().any(|b| b.is_ascii_control()),
-        "Invalid YouTube URL"
-    );
-    let url = Url::parse(input).map_err(|_| anyhow::anyhow!("Enter a complete YouTube URL"))?;
-    ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none(),
-        "Invalid YouTube URL"
-    );
-    let path = url.path().strip_suffix('/').unwrap_or(url.path());
-    let (path_id, is_playlist_path) = match url.host_str() {
-        Some("youtu.be") => (path.strip_prefix('/'), false),
-        Some("youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com") => {
-            match path {
-                "/watch" => (None, false),
-                "/playlist" => (None, true),
-                _ => {
-                    let id = ["/shorts/", "/live/", "/embed/"]
-                        .iter()
-                        .find_map(|prefix| path.strip_prefix(prefix));
-                    ensure!(id.is_some(), "Unsupported YouTube link");
-                    (id, false)
-                }
-            }
-        }
-        _ => bail!("Only YouTube links are supported"),
-    };
-    let (mut video, mut list, mut t, mut start, mut time_continue) = (None, None, None, None, None);
-    for (name, value) in url.query_pairs() {
-        let field = match name.as_ref() {
-            "v" => &mut video,
-            "list" => &mut list,
-            "t" => &mut t,
-            "start" => &mut start,
-            "time_continue" => &mut time_continue,
-            _ => continue,
-        };
-        ensure!(
-            field.replace(value).is_none(),
-            "Duplicate YouTube link parameter"
-        );
-    }
-    let video = if is_playlist_path {
-        None
-    } else if let Some(id) = path_id {
-        ensure!(video_id(id), "Invalid YouTube video ID");
-        Some(id)
-    } else {
-        video.as_deref()
-    };
-    if is_playlist_path || entire_playlist || video.is_none() {
-        let id = list
-            .as_deref()
-            .filter(|id| playlist_id(id))
-            .ok_or_else(|| anyhow::anyhow!("Link does not contain a supported YouTube playlist"))?;
-        return Ok(Link {
-            id: id.into(),
-            start: 0.0,
-            list: true,
-            url: format!("https://www.youtube.com/playlist?list={id}"),
-        });
-    }
-    let id = video
-        .filter(|id| video_id(id))
-        .ok_or_else(|| anyhow::anyhow!("Invalid YouTube video ID"))?;
-    let start = t
-        .as_deref()
-        .or(start.as_deref())
-        .or(time_continue.as_deref())
-        .or_else(|| url.fragment().and_then(|f| f.strip_prefix("t=")))
-        .map(|value| seconds(value).ok_or_else(|| anyhow::anyhow!("Invalid YouTube start time")))
-        .transpose()?
-        .unwrap_or(0.0);
-    let mut url = format!("https://www.youtube.com/watch?v={id}");
-    if start > 0.0 {
-        use std::fmt::Write;
-        write!(url, "&t={start}").expect("writing to String cannot fail");
-    }
-    Ok(Link {
-        id: id.into(),
-        start,
-        list: false,
-        url,
-    })
-}
 
 pub fn parse(url: &str, playlist: bool) -> Result<Value> {
     Ok(serde_json::to_value(parse_link(url, playlist)?)?)
@@ -256,14 +99,6 @@ pub struct Resolver {
     primer: extract::Primer,
 }
 
-fn public_vod(info: &Value) -> bool {
-    matches!(info["availability"].as_str(), Some("public" | "unlisted"))
-        && matches!(
-            info["live_status"].as_str(),
-            None | Some("not_live" | "was_live")
-        )
-}
-
 pub(crate) fn merge_track_catalog(current: &mut Value, previous: Value) {
     // Keep current URLs on duplicates; either client can expose tracks the
     // other does not. Reuse an incoming or previous array when one is empty.
@@ -277,8 +112,7 @@ pub(crate) fn merge_track_catalog(current: &mut Value, previous: Value) {
         if let Some(new) = current[&kind].as_array_mut().filter(|new| !new.is_empty()) {
             let count = new.len();
             for track in old {
-                let id = &track["id"];
-                if !new[..count].iter().any(|entry| &entry["id"] == id) {
+                if !new[..count].iter().any(|entry| entry["id"] == track["id"]) {
                     new.push(track);
                 }
             }
@@ -318,26 +152,31 @@ enum Rejected {
 struct Selection<'a> {
     link: &'a Link,
     settings: &'a Value,
-    device: &'a Value,
-    wants_video: bool,
+    display: bool,
+    policy: Option<&'a VideoPolicy>,
     best: Option<(Profile, Value)>,
     other_tracks: Value,
 }
 
 impl<'a> Selection<'a> {
-    fn new(link: &'a Link, settings: &'a Value, device: &'a Value) -> Self {
+    fn new(
+        link: &'a Link,
+        settings: &'a Value,
+        display: bool,
+        policy: Option<&'a VideoPolicy>,
+    ) -> Self {
         Self {
             link,
             settings,
-            device,
-            wants_video: VideoPolicy::requested(settings, device),
+            display,
+            policy,
             best: None,
             other_tracks: Value::Null,
         }
     }
 
     fn enough(&self, selected: &Value) -> bool {
-        !self.wants_video || !selected["video"].is_null()
+        self.policy.is_none() || !selected["video"].is_null()
     }
 
     fn has_playback(&self) -> bool {
@@ -346,11 +185,23 @@ impl<'a> Selection<'a> {
             .is_some_and(|(_, selected)| self.enough(selected))
     }
 
-    fn rank(&self, selected: &Value) -> (bool, u8) {
+    fn rank(&self, selected: &Value) -> (bool, u32, u8, Option<VideoRank>) {
+        let video = if self.settings["prefer_fps"] == true {
+            self.policy
+                .and_then(|policy| policy.selected_rank(&selected["video"]))
+        } else {
+            None
+        };
         (
             self.enough(selected),
+            video.map_or(0, |rank| rank.frame_rate),
             media::audio_score(self.settings, selected),
+            video,
         )
+    }
+
+    fn select(&self, info: &Value) -> Result<Value> {
+        media::select(self.link, info, self.settings, self.display, self.policy)
     }
 
     fn consider(
@@ -360,7 +211,7 @@ impl<'a> Selection<'a> {
         diagnostic: &[u8],
         allow_unknown_expiry: bool,
     ) -> std::result::Result<(), Rejected> {
-        let mut selected = match media::select(self.link, info, self.settings, self.device) {
+        let mut selected = match self.select(info) {
             Ok(selected) => selected,
             Err(error) => {
                 merge_track_catalog(&mut self.other_tracks, media::tracks(info, &self.link.id));
@@ -551,11 +402,7 @@ impl Resolver {
                 Ok((info, diagnostic))
             });
         if let Some(started) = started {
-            let client = match profile {
-                Profile::Fast => "fast",
-                Profile::Recovery => "recovery",
-                Profile::Full => "full",
-            };
+            let client = profile.name();
             let outcome = match &result {
                 Ok(_) => "ok",
                 Err(_) if timed_out => "timeout",
@@ -672,6 +519,31 @@ impl Resolver {
             .await
     }
 
+    // Compare a complete disk replay with already-known online formats without
+    // launching an extractor solely because frame-rate priority is enabled.
+    pub(crate) fn recent_video_rank(
+        &self,
+        id: &str,
+        settings: &Value,
+        policy: &VideoPolicy,
+    ) -> Option<VideoRank> {
+        let cached = self.recent(id, false)?;
+        let link = Link {
+            id: id.into(),
+            start: 0.0,
+            list: false,
+            url: format!("https://www.youtube.com/watch?v={id}"),
+        };
+        let mut selection = Selection::new(&link, settings, true, Some(policy));
+        for profile in PROFILES {
+            if let Some(info) = cached.get(profile) {
+                let _ = selection.consider(profile, info, &[], false);
+            }
+        }
+        let (_, selected) = selection.best?;
+        policy.selected_rank(&selected["video"])
+    }
+
     pub(crate) async fn resolve_speculative(
         &self,
         tool: &Path,
@@ -698,7 +570,9 @@ impl Resolver {
     ) -> Result<Value> {
         let link = parse_link(url, false)?;
         ensure!(!link.list, "Choose a video to play");
-        let mut selection = Selection::new(&link, settings, device);
+        let policy = VideoPolicy::new(settings, device);
+        let mut selection =
+            Selection::new(&link, settings, device["display"] == true, policy.as_ref());
         let deadline = Deadline::now() + extract::VIDEO_TIMEOUT;
         let cached = self.recent(&link.id, refresh).unwrap_or_default();
         let mut recovery_failure = None;
@@ -710,6 +584,7 @@ impl Resolver {
             if cached.selected == Some(Profile::Fast)
                 && cached.get(Profile::Fast).is_some_and(public_vod)
             {
+                let profile = Fallback::Replacement.profiles()[0];
                 // A cold CLI (notably the Python zipapp on ARM) can take
                 // longer to start than a warm worker's entire recovery budget.
                 // Reserve at least half the overall deadline for Full.
@@ -723,9 +598,9 @@ impl Resolver {
                     // Only the outer timeout owns the shorter deadline. If the
                     // inner timeout wins, it looks like a fatal extractor error.
                     let (info, diagnostic) = self
-                        .extract(tool, &link, Profile::Recovery, deadline, explicit)
+                        .extract(tool, &link, profile, deadline, explicit)
                         .await?;
-                    let selected = match media::select(&link, &info, settings, device) {
+                    let selected = match selection.select(&info) {
                         Ok(selected)
                             if selection.enough(&selected) && reusable_media(&selected, true) =>
                         {
@@ -741,10 +616,10 @@ impl Resolver {
                 };
                 match timeout_at(recovery_deadline, recovery).await {
                     Ok(Ok((info, selected))) => {
-                        self.remember(info, Profile::Recovery);
+                        self.remember(info, profile);
                         return Ok(self.finish_selection(
                             &link.id,
-                            (Profile::Recovery, selected),
+                            (profile, selected),
                             Value::Null,
                             false,
                         ));
@@ -800,13 +675,14 @@ impl Resolver {
                 })
             {
                 let quick_deadline = deadline.min(Deadline::now() + extract::QUICK_TRACK_TIMEOUT);
+                let profile = Fallback::Preference.profiles()[0];
                 let alternate = self
-                    .extract(tool, &link, Profile::Recovery, quick_deadline, false)
+                    .extract(tool, &link, profile, quick_deadline, false)
                     .await;
                 self.mark_probed(&link.id);
                 if let Ok((info, diagnostic)) = alternate {
-                    let _ = selection.consider(Profile::Recovery, &info, &diagnostic, true);
-                    self.remember(info, Profile::Recovery);
+                    let _ = selection.consider(profile, &info, &diagnostic, true);
+                    self.remember(info, profile);
                 }
             }
             if selection.has_playback() {
@@ -816,13 +692,14 @@ impl Resolver {
 
         // Full extraction is for real playback shortfalls, explicit missing
         // tracks, and manual discovery, not soft automatic preferences.
+        let profile = Fallback::Playback.profiles()[0];
         let failure = match self
-            .extract(tool, &link, Profile::Full, deadline, explicit)
+            .extract(tool, &link, profile, deadline, explicit)
             .await
         {
             Ok((info, diagnostic)) => {
                 let error = selection
-                    .consider(Profile::Full, &info, &diagnostic, true)
+                    .consider(profile, &info, &diagnostic, true)
                     .err()
                     .map(|rejected| match rejected {
                         Rejected::Expired => {
@@ -830,7 +707,7 @@ impl Resolver {
                         }
                         Rejected::Unavailable(error) => error,
                     });
-                self.remember(info, Profile::Full);
+                self.remember(info, profile);
                 full = true;
                 error
             }
@@ -860,82 +737,8 @@ pub(crate) async fn segments(id: &str) -> Result<Vec<SponsorSegment>> {
     sponsor::segments(id).await
 }
 
-fn text(value: &Value, limit: usize) -> String {
-    clean_text(value.as_str().unwrap_or_default(), limit)
-}
-
 fn clean_text(value: &str, limit: usize) -> String {
-    let mut text: String = value
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(limit)
-        .collect();
-    text.truncate(text.trim_end().len());
-    let start = text.len() - text.trim_start().len();
-    if start != 0 {
-        drop(text.drain(..start));
-    }
-    text
-}
-
-const PLAYLIST_TITLE_LIMIT: usize = 120;
-
-pub(crate) fn clean_playlist_title(value: &str) -> Option<String> {
-    let mut title = String::new();
-    let mut len = 0;
-    for c in value.chars() {
-        let c = if c.is_whitespace() {
-            if title.is_empty() || title.ends_with(' ') {
-                continue;
-            }
-            ' '
-        } else if c.is_control() {
-            continue;
-        } else {
-            c
-        };
-        title.push(c);
-        len += 1;
-        if len == PLAYLIST_TITLE_LIMIT {
-            break;
-        }
-    }
-    if title.ends_with(' ') {
-        title.pop();
-    }
-    (!title.is_empty()).then_some(title)
-}
-
-pub(crate) fn playlist_import_name(mut title: String, owner: Option<String>) -> String {
-    let Some(mut owner) = owner else {
-        return title;
-    };
-    const SEPARATOR: &str = " - ";
-    if title == owner
-        || title
-            .strip_prefix(owner.as_str())
-            .is_some_and(|rest| rest.starts_with(SEPARATOR))
-    {
-        return title;
-    }
-
-    fn truncate(text: &mut String, limit: usize) {
-        if let Some((end, _)) = text.char_indices().nth(limit) {
-            text.truncate(text[..end].trim_end().len());
-        }
-    }
-    // Keep the title visible even if the library appends a collision suffix.
-    let budget = PLAYLIST_TITLE_LIMIT - SEPARATOR.len();
-    let title_room = title
-        .chars()
-        .take(budget / 2)
-        .count()
-        .max(" (999)".len() + 1);
-    truncate(&mut owner, budget - title_room);
-    truncate(&mut title, budget - owner.chars().count());
-    owner.push_str(SEPARATOR);
-    owner.push_str(&title);
-    owner
+    youtube::policy::clean_text(value, limit, TextStyle::Plain)
 }
 
 fn reject_restricted_output(info: &Value, diagnostic: &[u8]) -> Result<()> {
@@ -947,51 +750,12 @@ fn reject_restricted_output(info: &Value, diagnostic: &[u8]) -> Result<()> {
         .unwrap_or_else(|| extract::Terminal::RESTRICTED.into()))
 }
 
-fn upload_date(raw: &str) -> Option<String> {
-    if raw.len() != 8 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let (year, month, day) = (&raw[..4], &raw[4..6], &raw[6..]);
-    let y: u16 = year.parse().ok()?;
-    let m: usize = month.parse().ok()?;
-    let d: u8 = day.parse().ok()?;
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let days = [
-        0,
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    (y != 0 && d != 0 && days.get(m).is_some_and(|&last| d <= last))
-        .then(|| format!("{year}-{month}-{day}"))
-}
-
-fn project_video_details(item: &mut Value, info: &Value) {
-    for key in VIDEO_DETAIL_FIELDS {
-        let value = if key == "upload_date" {
-            info[key].as_str().and_then(upload_date).map(Value::from)
-        } else {
-            info[key].as_u64().map(Value::from)
-        };
-        if let Some(value) = value {
-            item[key] = value;
-        }
-    }
-}
-
 fn item(id: &str, info: &Value, start: f64) -> Value {
-    let mut title = text(&info["title"], 384);
+    let mut item = video_metadata(id, info, TextStyle::Plain, |url, id| {
+        network::image_url(url, id, false)
+    });
     let availability = info["availability"].as_str().unwrap_or_default();
-    let status = match (availability, title.as_str()) {
+    let status = match (availability, item["title"].as_str().unwrap_or_default()) {
         ("private", _) | (_, "[Private video]") => "private",
         (_, "[Deleted video]") => "deleted",
         ("premium_only" | "subscriber_only" | "needs_auth", _) | (_, "[Unavailable video]") => {
@@ -999,40 +763,21 @@ fn item(id: &str, info: &Value, start: f64) -> Value {
         }
         _ => "ready",
     };
-    if title.is_empty() {
-        title.push_str(id);
+    item["key"] = format!("{:032x}", rand::random::<u128>()).into();
+    for field in ["channel", "thumbnail"] {
+        if item[field].is_null() {
+            item[field] = "".into();
+        }
     }
-    let channel = ["channel", "uploader"]
-        .iter()
-        .map(|k| text(&info[k], 192))
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
-    let thumbnail = info["thumbnail"]
-        .as_str()
-        .into_iter()
-        .chain(
-            info["thumbnails"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .rev()
-                .filter_map(|t| t["url"].as_str()),
-        )
-        .find(|url| network::image_url(url, id, false))
-        .unwrap_or_default();
-    let duration = info["duration"]
-        .as_f64()
-        .filter(|d| *d > 0.0)
-        .unwrap_or(0.0);
-    let mut item = json!({"key": format!("{:032x}", rand::random::<u128>()), "id": id, "title": title,
-        "channel": channel, "duration": duration, "thumbnail": thumbnail, "start": start, "status": status});
-    project_video_details(&mut item, info);
+    item["start"] = start.into();
+    item["status"] = status.into();
     item
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn video_details_omit_impossible_dates_and_noninteger_counts() {
@@ -1091,6 +836,49 @@ mod tests {
         assert!(result["video"].is_null());
         assert!(resolver.recent("abcdefghijk", true).is_some());
         assert!(resolver.recent("abcdefghijk", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn reselects_the_best_nominal_rate_across_remembered_extraction_profiles() {
+        let resolver = Resolver::default();
+        for (profile, format, codec, width, height, fps) in [
+            (Profile::Fast, "large", "avc1", 3840, 2160, 30.0),
+            (Profile::Recovery, "smooth", "vp09.00", 1920, 1080, 60.0),
+            (Profile::Full, "large-smooth", "vp09.00", 3840, 2160, 59.94),
+        ] {
+            resolver.remember(
+                json!({
+                    "id":"abcdefghijk",
+                    "formats":[{"format_id":format,"vcodec":codec,"acodec":"mp4a.40.2",
+                        "width":width,"height":height,"fps":fps,"protocol":"https",
+                        "url":"https://r1.googlevideo.com/videoplayback?expire=4102444800"}]
+                }),
+                profile,
+            );
+        }
+        let mut device = json!({
+            "display":true, "recommended":"video", "display_refresh":59.94,
+            "codecs":[{"name":"h264","status":"verified","hardware":true,"height":2160,"fps":30},
+                {"name":"vp9","status":"verified","hardware":false,"height":1080,"fps":60}]
+        });
+        let select = async |settings: &Value, device: &Value| {
+            let media = resolver
+                .resolve(
+                    Path::new("/nonexistent"),
+                    "https://youtu.be/abcdefghijk",
+                    settings,
+                    device,
+                    false,
+                )
+                .await
+                .unwrap();
+            media["video"]["format"].clone()
+        };
+        assert_eq!(select(&json!({}), &device).await, "large");
+        let priority = json!({"prefer_fps":true});
+        assert_eq!(select(&priority, &device).await, "smooth");
+        device["codecs"][1]["height"] = json!(2160);
+        assert_eq!(select(&priority, &device).await, "large-smooth");
     }
 
     fn profile_fixture(

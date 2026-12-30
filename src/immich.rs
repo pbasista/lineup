@@ -1,5 +1,8 @@
+#[path = "immich/api.rs"]
 pub(crate) mod api;
+#[path = "immich/store.rs"]
 pub(crate) mod store;
+#[path = "immich/video.rs"]
 pub(crate) mod video;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -15,7 +18,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -33,7 +36,7 @@ const MAX_REFS: usize = 1000;
 const MAX_SLIDES: usize = 20_000;
 const RESUME_CHECKPOINT: Duration = Duration::from_secs(5);
 
-type Commands = mpsc::Sender<crate::controller::Command>;
+type Observer = Arc<dyn Fn(bool, u64) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Error {
@@ -254,6 +257,17 @@ struct Inventory {
     revoked: Arc<CancellationToken>,
 }
 
+pub(crate) struct AssetPermit {
+    scope: CancellationToken,
+    inventory: Arc<CancellationToken>,
+}
+
+impl AssetPermit {
+    pub(crate) fn revoked(&self) -> bool {
+        self.scope.is_cancelled() || self.inventory.is_cancelled()
+    }
+}
+
 impl Inventory {
     fn new(assets: Vec<Value>) -> Self {
         let by_id = assets
@@ -397,8 +411,15 @@ impl MemoList {
 struct Access {
     epoch: u64,
     scope: Arc<str>,
+    revoked: CancellationToken,
     client: Client,
     store: Store,
+}
+
+impl Access {
+    fn permit(&self, inventory: &Inventory) -> AssetPermit {
+        AssetPermit { scope: self.revoked.clone(), inventory: inventory.revoked.clone() }
+    }
 }
 
 struct Worker {
@@ -420,7 +441,7 @@ struct State {
     resume: BTreeMap<String, String>,
     resume_dirty: Option<Instant>,
     memo: MemoList,
-    commands: Option<mpsc::WeakSender<crate::controller::Command>>,
+    observer: Option<Observer>,
     worker: Option<Worker>,
 }
 
@@ -441,10 +462,17 @@ struct Inner {
     network: Semaphore,
     http: Semaphore,
     video: Video,
+    updates: watch::Sender<()>,
 }
 
 impl Default for Photos {
     fn default() -> Self {
+        Self::with_parallelism(6, 24)
+    }
+}
+
+impl Photos {
+    pub(crate) fn with_parallelism(network: usize, http: usize) -> Self {
         let shutdown = CancellationToken::new();
         Self {
             inner: Arc::new(Inner {
@@ -453,9 +481,10 @@ impl Default for Photos {
                 change: AsyncMutex::default(),
                 cache_gate: AsyncMutex::default(),
                 catalog: AsyncMutex::default(),
-                network: Semaphore::new(6),
-                http: Semaphore::new(24),
+                network: Semaphore::new(network),
+                http: Semaphore::new(http),
                 video: Video::default(),
+                updates: watch::Sender::new(()),
             }),
             _owner: Some(Arc::new(shutdown.drop_guard())),
         }
@@ -634,6 +663,7 @@ impl Photos {
                 Ok(Access {
                     epoch: 1,
                     scope: saved.scope.as_str().into(),
+                    revoked: self.inner.shutdown.child_token(),
                     client: Client::connect(&saved.url, &saved.key)?,
                     store: store.clone(),
                 })
@@ -658,8 +688,29 @@ impl Photos {
         Ok(())
     }
 
-    pub(super) fn bind(&self, commands: Commands) {
-        self.inner.state.lock().unwrap().commands = Some(commands.downgrade());
+    pub(super) fn bind<T: From<Value> + Send + 'static>(
+        &self,
+        commands: mpsc::Sender<(T, oneshot::Sender<Result<Value>>)>,
+    ) {
+        let commands = commands.downgrade();
+        let observer = move |changed, epoch| {
+            let Some(commands) = commands.upgrade() else { return };
+            let (respond, _) = oneshot::channel();
+            let op = if changed { "photos_changed" } else { "photos_status" };
+            let command = (json!({"op":op, "epoch":epoch}).into(), respond);
+            if let Err(mpsc::error::TrySendError::Full(command)) = commands.try_send(command)
+                && changed
+            {
+                tokio::spawn(async move {
+                    let _ = commands.send(command).await;
+                });
+            }
+        };
+        self.inner.state.lock().unwrap().observer = Some(Arc::new(observer));
+    }
+
+    pub(crate) fn updates(&self) -> watch::Receiver<()> {
+        self.inner.updates.subscribe()
     }
 
     pub(super) fn request(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
@@ -667,22 +718,13 @@ impl Photos {
     }
 
     fn notify(&self, changed: bool) {
-        let state = self.inner.state.lock().unwrap();
-        let Some(commands) = state.commands.as_ref().and_then(mpsc::WeakSender::upgrade) else {
-            return;
+        self.inner.updates.send_replace(());
+        let (observer, epoch) = {
+            let state = self.inner.state.lock().unwrap();
+            (state.observer.clone(), state.epoch)
         };
-        let epoch = state.epoch;
-        drop(state);
-        let (respond, _) = oneshot::channel();
-        let value =
-            json!({"op": if changed { "photos_changed" } else { "photos_status" }, "epoch":epoch});
-        if let Err(mpsc::error::TrySendError::Full(command)) =
-            commands.try_send((value.into(), respond))
-            && changed
-        {
-            tokio::spawn(async move {
-                let _ = commands.send(command).await;
-            });
+        if let Some(observer) = observer {
+            observer(changed, epoch);
         }
     }
 
@@ -1150,9 +1192,13 @@ impl Photos {
         let (new_scope, new_allowed, denied) = {
             let mut state = self.inner.state.lock().unwrap();
             state.epoch += 1;
+            if let Some(access) = &state.access {
+                access.revoked.cancel();
+            }
             state.access = saved.as_ref().map(|saved| Access {
                 epoch: state.epoch,
                 scope: saved.scope.as_str().into(),
+                revoked: self.inner.shutdown.child_token(),
                 client: client
                     .or(old_client)
                     .expect("saved Immich settings have a client"),
@@ -1180,6 +1226,9 @@ impl Photos {
             state.catalog_checked = Some(Instant::now());
             (new_scope, new_allowed, denied)
         };
+        // Consumers of leased renditions must stop immediately, not after
+        // outstanding range writes and obsolete disk entries are drained.
+        self.inner.updates.send_replace(());
         self.inner.video.clear().await;
         let cleanup = async {
             if let Some(scope) = &old_scope {
@@ -1542,6 +1591,7 @@ impl Photos {
                     _ => {
                         if !retired_manifest {
                             old.revoked.cancel();
+                            self.notify(false);
                             access.store.remove_prefix(key).await?;
                             retired_manifest = true;
                         }
@@ -1694,7 +1744,41 @@ impl Photos {
         }))
     }
 
+    /// Verify that a rendition still corresponds to the currently allowed asset.
+    /// A playback client can periodically repeat this check while a cached
+    /// rendition is on screen without transferring the image or video again.
+    pub(crate) async fn asset_permit(&self, epoch: u64, asset: &Value) -> Result<AssetPermit> {
+        let access = self.access()?;
+        if epoch != access.epoch {
+            return Err(Error::Changed.into());
+        }
+        let album = asset["album"].as_str().ok_or(Error::Missing)?;
+        let id = asset["id"].as_str().ok_or(Error::Missing)?;
+        let inventory = self.inventory(&access, album).await?;
+        let current = inventory.get(id).ok_or(Error::Missing)?;
+        if current["revision"] != asset["revision"] || current["edited"] != asset["edited"] {
+            return Err(Error::Changed.into());
+        }
+        self.pinned(&access, album)?;
+        inventory.check()?;
+        Ok(access.permit(&inventory))
+    }
+
     pub(crate) async fn image(&self, album: &str, id: &str, preview: bool) -> Result<Bytes> {
+        self.image_rendition(album, id, preview, |bytes, _, _| bytes).await
+    }
+
+    pub(crate) async fn leased_image(&self, album: &str, id: &str, preview: bool) -> Result<(Bytes, AssetPermit)> {
+        self.image_rendition(album, id, preview, |bytes, access, inventory| (bytes, access.permit(inventory))).await
+    }
+
+    async fn image_rendition<T>(
+        &self,
+        album: &str,
+        id: &str,
+        preview: bool,
+        loaded: impl FnOnce(Bytes, &Access, &Inventory) -> T,
+    ) -> Result<T> {
         if !valid_id(id) {
             return Err(Error::Missing.into());
         }
@@ -1702,8 +1786,8 @@ impl Photos {
         let inventory = self.inventory(&access, album).await?;
         let asset = inventory.get(id).ok_or(Error::Missing)?;
         let prefix = asset_prefix(&album_prefix(&access.scope, album), asset);
-        self.get_image(&access, &inventory, asset, &prefix, preview, false)
-            .await
+        let image = self.get_image(&access, &inventory, asset, &prefix, preview, false).await?;
+        Ok(loaded(image, &access, &inventory))
     }
 
     async fn get_image(
@@ -1750,6 +1834,7 @@ impl Photos {
                         let _gate = self.inner.cache_gate.lock().await;
                         self.pinned(access, album)?;
                         inventory.revoked.cancel();
+                        self.notify(false);
                         self.inner.video.clear_prefix(prefix).await;
                         access.store.remove_prefix(prefix).await?;
                     }
@@ -1773,6 +1858,19 @@ impl Photos {
             }
         }
         Ok(bytes)
+    }
+
+    pub(crate) async fn check_video(&self, scope: &str, album: &str, id: &str) -> Result<()> {
+        let access = self.access()?;
+        if scope != access.scope.as_ref() {
+            return Err(Error::Changed.into());
+        }
+        let inventory = self.inventory(&access, album).await?;
+        if !inventory.get(id).is_some_and(|asset| asset["type"] == "video") {
+            return Err(Error::Missing.into());
+        }
+        self.pinned(&access, album)?;
+        inventory.check()
     }
 
     pub(crate) async fn video(&self, album: &str, id: &str) -> Result<String> {
@@ -1959,6 +2057,13 @@ impl Photos {
             Ok(photos.config_value())
         })
         .await?
+    }
+
+    pub(crate) async fn clear_photo_cache(&self) -> Result<()> {
+        self.clear_offline().await?;
+        let _gate = self.inner.cache_gate.lock().await;
+        let store = self.inner.state.lock().unwrap().store.clone().ok_or(Error::Setup)?;
+        store.remove_prefix("").await
     }
 
     pub(crate) async fn clear_offline(&self) -> Result<()> {
@@ -2555,6 +2660,8 @@ mod tests {
             .configure("save", url, KEY.into(), BTreeSet::from([ALBUM.to_owned()]))
             .await
             .unwrap();
+        let assets = photos.assets(ALBUM, 0, 1, None).await.unwrap();
+        let staged = photos.asset_permit(photos.epoch(), &assets["items"][0]).await.unwrap();
         mock.pause_image.store(true, Ordering::Relaxed);
         let pending = tokio::spawn({
             let photos = photos.clone();
@@ -2572,6 +2679,7 @@ mod tests {
             cell.lock().await.as_mut().unwrap().until = Instant::now();
             let assets = photos.assets(ALBUM, 0, 1, None).await.unwrap();
             assert_eq!(assets["items"][0]["title"], "Renamed.jpg");
+            assert_eq!(staged.revoked(), stage == 2);
         }
 
         mock.image_resume.notify_one();
@@ -2598,6 +2706,8 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let assets = photos.assets(ALBUM, 0, 1, None).await.unwrap();
+        let staged = photos.asset_permit(photos.epoch(), &assets["items"][0]).await.unwrap();
         mock.pause_image.store(true, Ordering::Relaxed);
         let pending = tokio::spawn({
             let photos = photos.clone();
@@ -2611,6 +2721,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!photos.permits(&scope, ALBUM));
+        assert!(staged.revoked());
         mock.image_resume.notify_one();
         let error = pending.await.unwrap().unwrap_err();
         assert!(matches!(

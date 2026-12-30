@@ -18,6 +18,8 @@ const tabs = [
 ];
 const statusCopy = { connecting: t('Connecting'), live: t('Connected'), offline: t('Reconnecting') };
 const repository = 'https://github.com/pbasista/lineup';
+const localhost = /(?:^|\.)localhost(?:\.localdomain)?$/i;
+const genericModel = /^(?:unknown(?: unknown)?|generic|android|linux|default string|system product name|to be filled by o\.e\.m\.?)$/i;
 const themeKey = 'lineup.browser-theme';
 const browserThemes = {
   system: { label: t('System'), icon: 'system', next: 'light' },
@@ -25,6 +27,74 @@ const browserThemes = {
   dark: { label: t('Dark'), icon: 'moon', next: 'system' },
 };
 const empty = [];
+
+function hostnameOf(value) {
+  return value?.trim().replace(/\.$/, '') || '';
+}
+
+function isDnsName(name) {
+  return name.length <= 253 && !localhost.test(name) && /[a-z]/i.test(name)
+    && /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)*[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(name);
+}
+
+const browserHost = hostnameOf(location.hostname);
+const browserDns = browserHost.includes('.') && isDnsName(browserHost) ? browserHost : '';
+
+function controllerUrl(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function Brand({ snapshot: { version, hostname, local_hostname, address, base_url, device } }) {
+  const { name, model, arch, description } = device ?? {};
+  const { instance, title } = useMemo(() => {
+    const serverName = hostnameOf(hostname);
+    const localName = hostnameOf(local_hostname);
+    const url = controllerUrl(base_url);
+    const advertisedHost = hostnameOf(url?.hostname);
+    // A bare server name matching the local hostname is only a local fallback.
+    const serverDns = isDnsName(serverName) && (serverName.includes('.') || serverName.toLowerCase() !== localName.toLowerCase())
+      ? serverName : isDnsName(advertisedHost) ? advertisedHost : '';
+    const dns = serverDns || browserDns;
+    const local = localName || (serverName !== serverDns ? serverName : '');
+    const friendly = name?.trim();
+    const hardware = model?.trim() || '';
+    const namedHardware = genericModel.test(hardware) || hardware === `Linux ${arch}` ? '' : hardware;
+    const endpoint = url ?? location;
+    const addressWithPort = address || `${hostnameOf(endpoint.hostname)}:${endpoint.port || (endpoint.protocol === 'https:' ? '443' : '80')}`;
+    const instance = dns || (!localhost.test(local) && local) || friendly || namedHardware
+      || (address ? address.slice(0, address.lastIndexOf(':')) : advertisedHost || browserHost);
+    const seen = new Set();
+    const lines = [];
+    for (const [label, value] of [
+      [t('Device'), dns], [t('On the device'), local], [t('Friendly name'), friendly],
+      [t('Hardware'), description?.trim()], [t('Hardware'), hardware], [t('Controller address'), addressWithPort],
+    ]) {
+      if (!value) continue;
+      const key = value.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      lines.push(`${label}: ${value}`);
+    }
+    return { instance, title: lines.join('\n') };
+  }, [hostname, local_hostname, address, base_url, name, model, arch, description]);
+
+  return html`<div class="brand">
+    <img src="./lineup.svg" width="36" height="36" alt="" />
+    <div class="brand-copy">
+      <h1><a href=${repository} target="_blank" rel="noreferrer">LineUp</a></h1>
+      ${version && html`<a class="brand-version" href=${`${repository}/releases/tag/v${encodeURIComponent(version)}`} target="_blank" rel="noreferrer" title=${`LineUp v${version} · GitHub`}>v${version}</a>`}
+    </div>
+    <div class="brand-instance" title=${title}>
+      <${Icon} name="screen" /><bdi>${instance}</bdi>
+    </div>
+  </div>`;
+}
 
 function LazyView({ load, ...props }) {
   const [view, setView] = useState(null);
@@ -234,7 +304,8 @@ function App() {
   }, [notify, showNotice]);
   const changes = snapshot.history;
   const connected = connection === 'live';
-  const tvPower = connected ? snapshot.tv?.power ?? 'unavailable' : 'unavailable';
+  const android = snapshot.device?.android === true;
+  const tvPower = connected && !android ? snapshot.tv?.power ?? 'unavailable' : 'unavailable';
   const [pendingPower, setPendingPower] = useState(null);
   const power = {
     state: pendingPower === tvPower ? (tvPower === 'on' ? 'sleeping' : 'waking') : tvPower,
@@ -302,18 +373,18 @@ function App() {
     const timer = setTimeout(() => setSettledNotice(notice), 4200);
     return () => clearTimeout(timer);
   }, [notice]);
-  const { queue = empty, current, player = {}, settings, device, tools, message, benchmark_running, benchmark_error, version, presentation } = snapshot;
+  const { queue = empty, current, player = {}, settings, device, tools, message, benchmark_running, benchmark_error, presentation } = snapshot;
   const item = useMemo(() => queue.find(({ key }) => key === current), [queue, current]);
   const clientLabel = connected
     ? n('{count} connected client. Open Clients', '{count} connected clients. Open Clients', clients.length)
     : t('{status}. Open Clients', { status: statusCopy[connection] });
   const screen = useScreenPreview(connected, device?.display, active === 'playback' || active === 'tv', captureRequest, snapshot);
-  const toolsError = tools?.status === 'error' && t('YouTube setup failed. See Hardware for details.');
+  const toolsError = !android && tools?.status === 'error' && t('YouTube setup failed. See Hardware for details.');
   const inlineError = active === 'playback' && player.status === 'error' && !player.live_still;
-  const powerError = snapshot.tv?.power_error;
+  const powerError = !android && snapshot.tv?.power_error;
   const status = toolsError || (!inlineError && !benchmark_running && message !== benchmark_error
     && message !== device?.reason && message !== powerError && translateMessage(message))
-    || (tools?.status === 'missing' ? t('Preparing YouTube playback') : '');
+    || (!android && tools?.status === 'missing' ? t('Preparing YouTube playback') : '');
   useLayoutEffect(() => { setPreferStatus(!!status); }, [status]);
   const headerNotice = powerError ? { error: true, text: t('Failed: {error}', { error: translateMessage(powerError) }) }
     : preferStatus && status ? null : notice;
@@ -331,13 +402,7 @@ function App() {
   }
   return html`
     <header class="topbar"><div class="topbar-inner">
-      <div class="brand">
-        <img src="./lineup.svg" width="36" height="36" alt="" />
-        <div>
-          <h1><a href=${repository} target="_blank" rel="noreferrer">LineUp</a></h1>
-          ${version && html`<a class="brand-version" href=${`${repository}/blob/main/CHANGELOG.md`} target="_blank" rel="noreferrer" aria-label=${t('LineUp {version} changelog', { version })} title=${t('View changelog')}>v${version}</a>`}
-        </div>
-      </div>
+      <${Brand} snapshot=${snapshot} />
       <${Transport} ...${{ item, player, settings, receivedAt, run, connected, showPhotos, presentation }} queueLength=${queue.length} segments=${snapshot.segments} />
       <div class="topbar-end">
         ${snapshot.undo_skip && item?.provider !== 'immich' && item?.provider !== 'live' && !presentation?.active && html`<${IconButton} icon="undo" className="skip-button" label=${t('Undo SponsorBlock skip')} onClick=${() => run('undo_skip')} />`}

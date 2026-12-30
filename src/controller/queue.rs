@@ -20,7 +20,12 @@ use super::{
 };
 use crate::{
     immich::api::valid_id,
-    library::{self, LIMIT, Library, number, text, youtube},
+    library::{
+        self, LIMIT, Library, available, number,
+        operations::{copy_item, insertion_index, selected_before},
+        order::{Advance, RepeatOne, next_step, previous_index, replacement_index},
+        text, youtube,
+    },
     source::{self, VIDEO_DETAIL_FIELDS},
 };
 
@@ -48,14 +53,6 @@ pub(super) enum NextSource {
     Osd,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Advance {
-    Next,
-    RepeatOne,
-    RepeatAll { reshuffle: bool },
-    OsdWrap,
-}
-
 impl Order {
     pub fn next<'a>(&self, lib: &'a Library, eof: bool) -> Option<&'a str> {
         self.next_item(lib, eof).map(|item| text(item, "key"))
@@ -67,51 +64,24 @@ impl Order {
     }
 
     fn step(&self, lib: &Library, eof: bool, current: Option<usize>) -> Option<(usize, Advance)> {
-        let playback = lib.playback.get(&lib.active_playlist);
-        if eof
-            && let Some(index) = current
-            && !media::unavailable(&lib.queue[index])
-            && let Some(playback) = playback.filter(|p| p.repeat == "one")
-        {
-            return playback.can_repeat().then_some((index, Advance::RepeatOne));
-        }
-        let after = current.map_or(0, |index| index + 1);
-        if let Some(offset) = lib.queue[after..]
-            .iter()
-            .position(|item| !media::unavailable(item))
-        {
-            return Some((after + offset, Advance::Next));
-        }
-        let playback = playback.filter(|p| p.repeat == "all" && p.can_repeat())?;
-        let mut available = lib.queue[..after]
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| !media::unavailable(item))
-            .map(|(index, _)| index);
-        let index = if playback.reshuffle {
-            available
-                .filter(|&index| Some(index) != current)
-                .choose(&mut StdRng::seed_from_u64(self.seed))
-                .or_else(|| current.filter(|&index| !media::unavailable(&lib.queue[index])))
-        } else {
-            available.next()
-        }?;
-        Some((
-            index,
-            Advance::RepeatAll {
-                reshuffle: playback.reshuffle,
-            },
-        ))
+        self.choose_step(lib, current, eof, false)
     }
 
     fn osd_step(&self, lib: &Library, current: Option<usize>) -> Option<(usize, Advance)> {
-        self.step(lib, false, current).or_else(|| {
-            // The suffix had no playable successor. This manual wrap is not
-            // another automatic repeat pass.
-            lib.queue[..=current?]
-                .iter()
-                .position(|item| !media::unavailable(item))
-                .map(|index| (index, Advance::OsdWrap))
+        self.choose_step(lib, current, false, true)
+    }
+
+    fn choose_step(&self, lib: &Library, current: Option<usize>, eof: bool, osd: bool) -> Option<(usize, Advance)> {
+        next_step(lib, current, eof, osd, RepeatOne::PlayableStopAtLimit, |items, current, reshuffle| {
+            if reshuffle {
+                items.iter().enumerate()
+                    .filter(|(index, item)| Some(*index) != current && available(item))
+                    .map(|(index, _)| index)
+                    .choose(&mut StdRng::seed_from_u64(self.seed))
+                    .or_else(|| current.filter(|&index| available(&items[index])))
+            } else {
+                items.iter().position(available)
+            }
         })
     }
 
@@ -126,7 +96,7 @@ impl Order {
         let index = if osd {
             Self::circular_index(lib, current, false).filter(|&index| Some(index) != current)
         } else {
-            self.previous_index(lib, current)
+            previous_index(lib, current, false)
         }?;
         Some(text(&lib.queue[index], "key").to_owned())
     }
@@ -147,22 +117,6 @@ impl Order {
         }
     }
 
-    fn previous_index(&self, lib: &Library, from: Option<usize>) -> Option<usize> {
-        let before = from?;
-        let wrap_from = if lib
-            .playback
-            .get(&lib.active_playlist)
-            .is_some_and(|p| p.repeat == "all")
-        {
-            before + 1
-        } else {
-            lib.queue.len()
-        };
-        (0..before)
-            .rev()
-            .chain((wrap_from..lib.queue.len()).rev())
-            .find(|&index| !media::unavailable(&lib.queue[index]))
-    }
 }
 
 #[derive(Default)]
@@ -183,24 +137,7 @@ impl Slot {
         }
     }
     fn index(&self, items: &[Value]) -> usize {
-        if let Some(after) = &self.after
-            && self
-                .index
-                .checked_sub(1)
-                .and_then(|i| items.get(i))
-                .is_some_and(|item| item["key"] == *after)
-        {
-            return self.index;
-        }
-        self.after
-            .as_deref()
-            .and_then(|k| items.iter().position(|v| v["key"] == k).map(|i| i + 1))
-            .or_else(|| {
-                self.before
-                    .as_deref()
-                    .and_then(|k| items.iter().position(|v| v["key"] == k))
-            })
-            .unwrap_or(self.index.min(items.len()))
+        insertion_index(items, self.after.as_deref(), self.before.as_deref(), self.index)
     }
     // Preserve the reserved boundary even when another add lands in the same slot.
     fn inserted(&mut self, items: &[Value], at: usize, key: &str, follows: bool) {
@@ -1057,15 +994,8 @@ impl Controller {
         if playlist == self.lib.active_playlist {
             self.select_none().await?;
         }
-        self.lib
-            .items(selector)
-            .expect("validated playlist")
-            .clear();
+        self.lib.clear_items(selector)?;
         self.imports.retain(|job| job.playlist != playlist);
-        if let Some(state) = self.lib.playback.get_mut(&playlist) {
-            state.current = None;
-            state.repeats = 0;
-        }
         self.structural();
         Ok(())
     }
@@ -1127,11 +1057,10 @@ impl Controller {
             }
             "remove_many" => {
                 let keys = requested_keys(command)?;
-                let entries = remove_entries(&mut self.lib, playlist, &keys)?;
-                if self.lib.playlist_key(playlist) == self.lib.active_playlist
-                    && let Some(index) = &mut old_index
-                {
-                    *index -= entries.partition_point(|(p, _)| p < index);
+                let active = self.lib.is_active(playlist);
+                let before = self.lib.remove_entries(playlist, &keys, old_index.filter(|_| active))?;
+                if active && let Some(index) = &mut old_index {
+                    *index -= before;
                 }
                 json!({"count":keys.len()})
             }
@@ -1156,24 +1085,11 @@ impl Controller {
                 json!({})
             }
             "playlist_duplicate" => {
-                let list = self.lib.list(key)?;
-                let name = list.name.clone();
-                let items = portable_copies(self.lib.items_view(key)?);
-                json!({"key":self.lib.add_list(&name, items)?})
+                json!({"key":self.lib.duplicate_playlist(key, portable)?})
             }
             "playlist_enqueue" => {
-                ensure!(
-                    key != self.lib.active_playlist,
-                    "This playlist is already active"
-                );
-                let incoming = portable_copies(self.lib.items_view(key)?);
-                ensure!(!incoming.is_empty(), "Playlist is empty");
                 let replace = command["replace"] == true;
-                ensure!(
-                    self.lib.size() + incoming.len()
-                        <= LIMIT + if replace { self.lib.queue.len() } else { 0 },
-                    "Library is full"
-                );
+                let incoming = self.lib.playlist_copies(key, replace, portable)?;
                 if replace {
                     self.imports
                         .retain(|job| job.playlist != self.lib.active_playlist);
@@ -1210,11 +1126,8 @@ impl Controller {
             } else {
                 old_index.unwrap_or_default().min(self.lib.queue.len())
             };
-            let next = self.lib.queue[from..]
-                .iter()
-                .chain(self.lib.queue[..from].iter().rev())
-                .find(|i| !media::unavailable(i))
-                .map(|i| text(i, "key").to_owned());
+            let next = replacement_index(&self.lib.queue, from)
+                .map(|i| text(&self.lib.queue[i], "key").to_owned());
             match next {
                 Some(key) if wanted => self.select(key, None, paused).await,
                 _ => self.select_none().await,
@@ -1268,24 +1181,13 @@ impl Controller {
         let key = text(item, "key").to_owned();
         // Manual Next can also wrap (notably a single-item list). Starting
         // a new pass must never seek back to the just-interrupted position.
-        let restart = advance != Advance::Next
-            || (eof
-                && self
-                    .lib
-                    .playback
-                    .get(&self.lib.active_playlist)
-                    .is_some_and(|p| p.repeat == "all" && p.repeats > 0));
-        let position = restart.then(|| number(item, "start"));
-        if matches!(advance, Advance::RepeatOne | Advance::RepeatAll { .. }) {
-            let playback = self.lib.active_playback_mut();
-            playback.repeats = playback.repeats.saturating_add(1);
-        } else if advance == Advance::Next
-            && let Some(playback) = self.lib.playback.get_mut(&self.lib.active_playlist)
-            && playback.repeat == "one"
-        {
-            playback.repeats = 0;
-        }
-        let reshuffle = advance == (Advance::RepeatAll { reshuffle: true });
+        let position = if advance == Advance::OsdWrap {
+            Some(number(item, "start"))
+        } else {
+            advance.restart_position(&self.lib, item, eof)
+        };
+        advance.record(&mut self.lib);
+        let reshuffle = advance.reshuffles();
         if reshuffle {
             self.order.reshuffle(&mut self.lib.queue, index);
         }
@@ -1348,26 +1250,9 @@ fn copy_entries(
     destination: &str,
     keys: &HashSet<&str>,
 ) -> Result<()> {
-    ensure!(lib.size() + keys.len() <= LIMIT, "Library is full");
-    let selected = lib
-        .items(source)?
-        .iter()
-        .filter(|item| keys.contains(text(item, "key")));
-    let mut count = 0;
-    for item in selected.clone() {
-        ensure!(item["local"] != true, "Local entries cannot be copied");
-        count += 1;
-    }
-    ensure!(count == keys.len(), "Entry missing");
-
-    let mut copies = Vec::with_capacity(count);
-    copies.extend(selected.map(|item| portable_copy(item, library::key())));
-    lib.items(destination)?.append(&mut copies);
-    Ok(())
+    lib.copy_entries(source, destination, keys, portable, "Local entries cannot be copied")
 }
 
-// Validate both lists before removing anything. Moving preserves entry identity
-// and requires no extra library capacity.
 fn transfer_entries(
     lib: &mut Library,
     source: &str,
@@ -1375,78 +1260,31 @@ fn transfer_entries(
     keys: &HashSet<&str>,
     current: Option<usize>,
 ) -> Result<usize> {
-    ensure!(
-        lib.playlist_key(source) != lib.playlist_key(destination),
-        "Choose a different playlist"
-    );
+    ensure!(lib.playlist_key(source) != lib.playlist_key(destination), "Choose a different playlist");
     lib.items_view(destination)?;
     ensure!(
-        !lib.items_view(source)?
-            .iter()
-            .any(|i| keys.contains(text(i, "key"))
-                && (i["local"] == true || i["presentation_music"] == true)),
+        lib.selected_items(source, keys)?.all(|item| portable(item) && item["presentation_music"] != true),
         "Temporary entries cannot be moved between playlists"
     );
-    let removed = remove_entries(lib, source, keys)?;
-    let before = removed.partition_point(|(index, _)| *index < current.unwrap_or(0));
-    lib.items(destination)?
-        .extend(removed.into_iter().map(|(_, item)| item));
+    let before = if lib.is_active(source) && let Some(index) = current {
+        selected_before(&lib.queue, index, keys)
+    } else {
+        0
+    };
+    lib.move_entries(source, destination, keys)?;
     Ok(before)
 }
 
-fn remove_entries(
-    lib: &mut Library,
-    playlist: &str,
-    keys: &HashSet<&str>,
-) -> Result<Vec<(usize, Value)>> {
-    let items = lib.items(playlist)?;
-    ensure!(
-        items
-            .iter()
-            .filter(|item| keys.contains(text(item, "key")))
-            .count()
-            == keys.len(),
-        "Entry missing"
-    );
-    let mut removed = Vec::with_capacity(keys.len());
-    let mut index = 0;
-    items.retain_mut(|item| {
-        let keep = !keys.contains(text(item, "key"));
-        if !keep {
-            removed.push((index, std::mem::take(item)));
-        }
-        index += 1;
-        keep
-    });
-    Ok(removed)
-}
-
-fn portable_copies(items: &[Value]) -> Vec<Value> {
-    items
-        .iter()
-        .filter(|i| i["local"] != true)
-        .map(|item| portable_copy(item, library::key()))
-        .collect()
+fn portable(item: &Value) -> bool {
+    item["local"] != true
 }
 
 pub(super) fn music_items(items: &[Value]) -> Vec<Value> {
     items
         .iter()
         .filter(|item| youtube(item) && !media::unavailable(item))
-        .map(|item| portable_copy(item, library::key()))
+        .map(copy_item)
         .collect()
-}
-
-fn portable_copy(item: &Value, key: String) -> Value {
-    let mut copy = item.clone();
-    copy["key"] = Value::String(key);
-    for field in ["presentation_music", "resume", "plays"] {
-        copy.as_object_mut().unwrap().remove(field);
-    }
-    if !media::unavailable(item) {
-        copy["status"] = json!("queued");
-    }
-    copy
 }
 
 fn fill_video_details(item: &mut Value, known: &Value) {
@@ -1719,7 +1557,12 @@ mod tests {
             unavailable,
             json!({"local":true}),
         ];
-        let enqueued = portable_copies(&playlist);
+        let mut library = Library::default();
+        let key = library.add_list("Mixed", playlist.to_vec()).unwrap();
+        let enqueued = library.playlist_copies(&key, false, portable).unwrap();
+        assert_eq!(enqueued.len(), 3);
+        assert!(enqueued[1].get("presentation_music").is_none());
+        assert_eq!(enqueued[2]["status"], "private");
         assert_eq!(enqueued[0]["album"], photo["album"]);
         assert_eq!(enqueued[0]["scope"], photo["scope"]);
         assert_ne!(enqueued[0]["key"], photo["key"]);
@@ -1871,20 +1714,17 @@ mod tests {
         let missing = json!({"keys":["a","missing"]});
         let keys = requested_keys(&missing).unwrap();
         assert_eq!(
-            remove_entries(&mut lib, &saved, &keys)
-                .unwrap_err()
-                .to_string(),
+            lib.remove_entries(&saved, &keys, None).unwrap_err().to_string(),
             "Entry missing"
         );
         assert_eq!(lib.items_view(&saved).unwrap(), original);
 
         let selected = json!({"keys":["e","b","a"]});
         let keys = requested_keys(&selected).unwrap();
-        let removed = remove_entries(&mut lib, &saved, &keys).unwrap();
+        lib.remove_entries(&saved, &keys, None).unwrap();
         assert_eq!(lib.current.as_deref(), Some("a"));
         assert_eq!(lib.queue.as_slice(), &original[..1]);
         assert_eq!(lib.items_view(&saved).unwrap(), &original[2..4]);
-        assert_eq!(removed.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 1, 4]);
     }
 
     fn reserve_import(lib: &Library, selector: &str, position: InsertPosition) -> Import {

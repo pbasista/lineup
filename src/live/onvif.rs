@@ -1,9 +1,9 @@
+#[path = "onvif/transport.rs"]
 mod transport;
 
 use std::{net::IpAddr, time::Duration};
 
 use bytes::Bytes;
-use image::codecs::jpeg::JpegEncoder;
 use roxmltree::{Document, Node, ParsingOptions};
 use tokio::{
     task::spawn_blocking,
@@ -279,15 +279,7 @@ fn inspection_stream(uri: &Url, ip: IpAddr, explicit_port: Option<u16>) -> bool 
 }
 
 fn preview_jpeg(bytes: &[u8]) -> Option<Bytes> {
-    let mut frame = super::still::decode_jpeg(bytes, PREVIEW_SIZE)?;
-    if frame.width() > PREVIEW_SIZE.0 || frame.height() > PREVIEW_SIZE.1 {
-        frame = frame.thumbnail(PREVIEW_SIZE.0, PREVIEW_SIZE.1);
-    }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 75)
-        .encode_image(&frame)
-        .ok()?;
-    (jpeg.len() <= MAX_PREVIEW_BYTES).then(|| Bytes::from(jpeg))
+    super::jpeg::resize_jpeg(bytes, PREVIEW_SIZE, MAX_PREVIEW_BYTES)
 }
 
 fn device_information(xml: &str) -> Option<(String, String)> {
@@ -530,7 +522,9 @@ mod tests {
         for (original, expected) in [((1280, 720), (320, 180)), ((160, 120), (160, 120))] {
             let frame = image::GrayImage::from_pixel(original.0, original.1, image::Luma([96]));
             let mut jpeg = Vec::new();
-            JpegEncoder::new(&mut jpeg).encode_image(&frame).unwrap();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode_image(&frame)
+                .unwrap();
             let preview = preview_jpeg(&jpeg).unwrap();
             let image =
                 image::load_from_memory_with_format(&preview, image::ImageFormat::Jpeg).unwrap();
