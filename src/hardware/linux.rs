@@ -96,7 +96,10 @@ fn default_mpv(pi3: bool, desktop: bool, candidate: &Path) -> OsString {
         {
             return candidate.into();
         }
-        eprintln!("LineUp: {} could not start; using system mpv", candidate.display());
+        eprintln!(
+            "LineUp: {} could not start; using system mpv",
+            candidate.display()
+        );
     }
     "mpv".into()
 }

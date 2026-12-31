@@ -188,8 +188,8 @@ pub extern "system" fn Java_org_lineup_tv_TvPaint_nativePalette(
         Theme::Dark
     };
     let p = theme.palette();
-    let mut colors = [0; 20];
-    colors[..11].copy_from_slice(&[
+    let mut colors = [0; 19];
+    colors[..10].copy_from_slice(&[
         argb(p.background),
         argb(p.panel),
         argb(p.raised),
@@ -198,11 +198,10 @@ pub extern "system" fn Java_org_lineup_tv_TvPaint_nativePalette(
         argb(p.accent),
         argb(p.accent_well),
         argb(p.outline),
-        argb(p.rail),
         argb(p.marker_mute),
         if light != 0 { -1 } else { argb([38, 8, 13]) },
     ]);
-    for (out, category) in colors[11..].iter_mut().zip([
+    for (out, category) in colors[10..].iter_mut().zip([
         "sponsor",
         "intro",
         "outro",

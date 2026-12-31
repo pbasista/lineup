@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::osd::{self, CONTROL_TIMEOUT_MS, Control, Direction};
 
-use super::layout::{CONTROL_LEFT, Layout, MARGIN, MARK_COUNT, Viewport};
+use super::layout::{Layout, MARGIN, MARK_COUNT, Viewport};
 
 const PLAYLISTS: i32 = Control::Playlists as i32;
 const PREVIOUS: i32 = Control::Previous as i32;
@@ -19,7 +19,8 @@ const STOP: i32 = 11;
 const UNDO: i32 = 12;
 const STOP_MUSIC: i32 = 13;
 const PHOTO_LAYOUT: i32 = 14;
-const SEEK: i32 = 15;
+const VIDEO_QUALITY: i32 = 15;
+const SEEK: i32 = 16;
 const NONE: i32 = -1;
 const BACKGROUND: i32 = -2;
 const CLOSE: i32 = -3;
@@ -46,11 +47,13 @@ const PLAY_REQUESTED: i32 = 2048;
 const PHOTO_INFO: i32 = 4096;
 const QR: i32 = 8192;
 const REDUCED_MOTION: i32 = 16384;
+const YOUTUBE_VIDEO: i32 = 32768;
 
 const ITEM_CHANGED: i32 = 1;
 const PHOTO_CHANGED: i32 = 2;
 const PLAYBACK_SAMPLE: i32 = 4;
-const MODEL_LEN: usize = 23;
+const QUALITY_ROWS_CHANGED: i32 = 8;
+const MODEL_LEN: usize = 3 + (Menu::DynamicRange as usize + 1) * 2;
 pub(super) const SNAPSHOT_LEN: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,11 +69,23 @@ enum Menu {
     Language,
     Theme,
     Dim,
+    VideoQuality,
+    Resolution,
+    DynamicRange,
 }
+
+const VIDEO_MENUS: [Menu; 2] = [Menu::Resolution, Menu::DynamicRange];
 
 impl Menu {
     fn is_list(self) -> bool {
         !matches!(self, Self::None | Self::Connect)
+    }
+
+    fn is_video_quality(self) -> bool {
+        matches!(
+            self,
+            Self::VideoQuality | Self::Resolution | Self::DynamicRange
+        )
     }
 }
 
@@ -120,7 +135,11 @@ impl Model {
     }
 
     fn count(&self, menu: Menu) -> usize {
-        self.0[3 + menu as usize * 2] as usize
+        match menu {
+            Menu::VideoQuality => VIDEO_MENUS.len(),
+            Menu::DynamicRange => 2,
+            _ => self.0[3 + menu as usize * 2] as usize,
+        }
     }
 
     fn selected(&self, menu: Menu) -> i32 {
@@ -141,6 +160,10 @@ impl Model {
         } else {
             self.has(AUDIO) || !(self.has(PLAYING) || self.has(PLAY_REQUESTED) && self.has(LOADING))
         }
+    }
+
+    fn can_adjust_video(&self) -> bool {
+        self.has(YOUTUBE_VIDEO) && !self.has(IDLE | AUDIO | PHOTO | LIVE)
     }
 
     fn button_mask(&self) -> u32 {
@@ -170,6 +193,9 @@ impl Model {
             }
             if self.has(UNDO_SKIP) {
                 mask |= available(UNDO);
+            }
+            if self.can_adjust_video() {
+                mask |= available(VIDEO_QUALITY);
             }
             mask
         }
@@ -302,6 +328,7 @@ impl Overlay {
             list_count: self.model.count(self.menu),
             scenes: self.scene_count(),
             qr: self.model.has(QR),
+            compact_video: !self.model.has(IDLE | AUDIO | PHOTO),
         }
     }
 
@@ -362,14 +389,24 @@ impl Overlay {
                 self.controls = false;
             }
         }
+        if self.menu.is_video_quality() && (item || !self.model.can_adjust_video()) {
+            self.close(now);
+        } else if self.menu == Menu::Resolution && reset & QUALITY_ROWS_CHANGED != 0 {
+            self.pressed = NONE;
+        }
         if play && !self.model.has(AUDIO) {
             self.dismissed = false;
         }
-        if play || item || screen || reset & PHOTO_CHANGED != 0 {
+        let cancelled = if self.can_seek() {
+            false
+        } else {
+            if self.focus == SEEK {
+                self.focus = self.seek_return;
+            }
+            self.cancel_scrub()
+        };
+        if cancelled || play || item || screen || reset & PHOTO_CHANGED != 0 {
             self.schedule_hide(now);
-        }
-        if self.focus == SEEK && !self.can_seek() {
-            self.focus = self.seek_return;
         }
         if self.menu.is_list() {
             self.move_list(if highlight >= 0 {
@@ -705,7 +742,6 @@ impl Overlay {
             let index = buttons(self.buttons)
                 .position(|id| id == self.focus)
                 .unwrap_or(0);
-            let columns = self.viewport.columns();
             if self.valid_scene(self.focus) {
                 if enter {
                     self.seek_scene(self.focus, elapsed, reply);
@@ -717,6 +753,8 @@ impl Overlay {
                             right,
                         ) as i32;
                 } else if !up {
+                    self.focus = self.seek_return;
+                } else if self.can_seek() {
                     self.focus = SEEK;
                 }
             } else if enter {
@@ -726,30 +764,32 @@ impl Overlay {
             } else if self.focus == SEEK {
                 if horizontal {
                     self.seek_by(position, if right { 10.0 } else { -10.0 }, elapsed, reply);
-                } else if up && self.scene_count() > 0 {
-                    self.focus = self.closest_scene(position);
                 } else if up {
                     self.open(Menu::Queue, now);
+                } else if self.scene_count() > 0 {
+                    self.focus = self.closest_scene(position);
                 } else {
                     self.focus = self.seek_return;
                 }
             } else if horizontal {
                 let focused = buttons(self.buttons).nth(index).unwrap_or(PLAY);
                 self.focus = osd::step_row(buttons(self.buttons), focused, right).unwrap_or(PLAY);
-            } else if self.model.has(PHOTO) && !self.viewport.stacked {
-                reply.photo(if up { "previous" } else { "next" });
-            } else if up && index >= columns {
-                self.focus = buttons(self.buttons).nth(index - columns).unwrap_or(PLAY);
+            } else if let Some(control) = self
+                .layout()
+                .vertical_button(index, up)
+                .and_then(|next| buttons(self.buttons).nth(next))
+            {
+                self.focus = control;
             } else if up && self.scene_count() > 0 {
                 self.seek_return = self.focus;
                 self.focus = self.closest_scene(position);
             } else if up && self.can_seek() {
                 self.seek_return = self.focus;
                 self.focus = SEEK;
-            } else if !up && let Some(control) = buttons(self.buttons).nth(index + columns) {
-                self.focus = control;
             } else if !self.model.has(PHOTO) {
                 self.open(Menu::Queue, now);
+            } else if !self.viewport.stacked {
+                reply.photo(if up { "previous" } else { "next" });
             }
             self.schedule_hide(now);
         }
@@ -775,6 +815,7 @@ impl Overlay {
             CONNECT => self.open(Menu::Connect, now),
             PLAYLISTS => self.open(Menu::Playlists, now),
             SETTINGS => self.open(Menu::Settings, now),
+            VIDEO_QUALITY if self.model.can_adjust_video() => self.open(Menu::VideoQuality, now),
             UNDO => reply.op("undo_skip"),
             STOP_MUSIC => reply.photo("stop_music"),
             PHOTO_LAYOUT => reply.action(json!({"op": "photo", "action": "layout", "layout": if self.model.has(PHOTO_FILL) { "fit" } else { "fill" }})),
@@ -794,7 +835,10 @@ impl Overlay {
     }
 
     fn can_seek(&self) -> bool {
-        !self.model.has(PHOTO) && !self.model.has(LIVE) && self.duration > 0.0
+        !self.model.has(PHOTO)
+            && !self.model.has(LIVE)
+            && self.duration.is_finite()
+            && self.duration > 0.0
     }
 
     fn shown_position(&self, position: f64) -> f64 {
@@ -820,6 +864,8 @@ impl Overlay {
     }
 
     fn open(&mut self, menu: Menu, now: u64) {
+        self.pressed = NONE;
+        self.scrub = None;
         self.menu = menu;
         self.list_start = 0;
         self.move_list(self.model.selected(menu));
@@ -827,6 +873,7 @@ impl Overlay {
     }
 
     fn close(&mut self, now: u64) {
+        self.pressed = NONE;
         self.menu = Menu::None;
         self.schedule_hide(now);
     }
@@ -834,6 +881,9 @@ impl Overlay {
     fn back_modal(&mut self, now: u64) {
         if matches!(self.menu, Menu::Language | Menu::Theme | Menu::Dim) {
             self.open(Menu::Settings, now);
+        } else if let Some(row) = VIDEO_MENUS.iter().position(|&menu| menu == self.menu) {
+            self.open(Menu::VideoQuality, now);
+            self.move_list(row as i32);
         } else {
             self.close(now);
         }
@@ -890,6 +940,24 @@ impl Overlay {
                 self.back_modal(now);
                 return;
             }
+            Menu::VideoQuality => {
+                self.open(VIDEO_MENUS[row], now);
+                return;
+            }
+            Menu::Resolution => {
+                reply.action(if row < 2 {
+                    json!({"op": "settings", "patch": {"max_height": 0, "prefer_fps": row == 1}})
+                } else {
+                    json!({"op": "settings", "patch": {"prefer_fps": false}, "_height_row": row})
+                });
+                self.back_modal(now);
+                return;
+            }
+            Menu::DynamicRange => {
+                reply.action(json!({"op": "settings", "patch": {"prefer_sdr": row == 1}}));
+                self.back_modal(now);
+                return;
+            }
             _ => {}
         }
         self.close(now);
@@ -899,6 +967,8 @@ impl Overlay {
         self.controls = visible;
         if visible {
             self.dismissed = false;
+        } else {
+            self.cancel_scrub();
         }
         self.schedule_hide(now);
     }
@@ -978,7 +1048,8 @@ impl Overlay {
         }
     }
 
-    fn hit(&self, x: f32, y: f32) -> i32 {
+    fn hit(&self, screen_x: f32, screen_y: f32) -> i32 {
+        let (x, y) = self.viewport.to_design(screen_x, screen_y);
         let layout = self.layout();
         let width = self.viewport.width;
         let row = self.viewport.row;
@@ -1035,23 +1106,28 @@ impl Overlay {
                 return SCENE_CELL + index as i32;
             }
         }
-        if self.controls_visible() && (CONTROL_LEFT..=width - CONTROL_LEFT).contains(&x) {
-            if self.can_seek() && y >= layout.panel_y() + 64.0 && y < layout.row_top() {
-                return SEEK;
-            }
+        if self.controls_visible() {
             if let Some(index) = layout.button_at(x, y) {
                 return buttons(self.buttons).nth(index).unwrap_or(BACKGROUND);
+            }
+            if self.can_seek() && self.viewport.in_seek_strip(screen_x, screen_y) {
+                return SEEK;
             }
         }
         BACKGROUND
     }
 
     fn time_at(&self, x: f32) -> f64 {
-        let fraction = osd::progress_fraction(
-            f64::from(x - CONTROL_LEFT),
-            f64::from(self.layout().track_width()),
-        ) as f32;
-        self.duration * f64::from(fraction)
+        self.duration * self.viewport.seek_fraction(x)
+    }
+
+    fn cancel_scrub(&mut self) -> bool {
+        if self.pressed != SEEK {
+            return false;
+        }
+        self.pressed = NONE;
+        self.scrub = None;
+        true
     }
 
     pub fn touch(
@@ -1075,12 +1151,11 @@ impl Overlay {
             reply.consume(true);
             return;
         }
-        let (x, y) = self.viewport.to_design(x, y);
         match event {
             0 => {
                 self.pressed = self.hit(x, y);
                 self.dragged = false;
-                self.last_list_y = y;
+                self.last_list_y = y / self.viewport.scale;
                 if self.pressed == SEEK {
                     self.scrub = Some(self.time_at(x));
                 }
@@ -1090,19 +1165,22 @@ impl Overlay {
             2 => {
                 if self.pressed == SEEK {
                     self.scrub = Some(self.time_at(x));
-                } else if self.menu.is_list() && (y - self.last_list_y).abs() >= self.viewport.row {
-                    self.move_list(
-                        self.list_focus as i32
-                            + ((self.last_list_y - y) / self.viewport.row) as i32,
-                    );
-                    self.dragged = true;
-                    self.last_list_y = y;
+                } else if self.menu.is_list() && self.pressed != NONE {
+                    let y = y / self.viewport.scale;
+                    if (y - self.last_list_y).abs() >= self.viewport.row {
+                        self.move_list(
+                            self.list_focus as i32
+                                + ((self.last_list_y - y) / self.viewport.row) as i32,
+                        );
+                        self.dragged = true;
+                        self.last_list_y = y;
+                    }
                 }
                 reply.consume(true);
             }
             1 => {
                 let target = std::mem::replace(&mut self.pressed, NONE);
-                let tap = !self.dragged && target == self.hit(x, y);
+                let tap = target != NONE && !self.dragged && target == self.hit(x, y);
                 if target == SEEK && self.scrub.take().is_some() {
                     self.seek(self.time_at(x), elapsed, reply);
                 } else if tap && self.valid_scene(target) {
@@ -1197,6 +1275,357 @@ mod tests {
         overlay.touch(1, 480.0, top + 20.0, 0.0, 102, 102, &mut reply);
         assert_eq!(reply.action, Some(json!({"op":"play","_row":28})));
         assert!(overlay.menu == Menu::None);
+    }
+
+    fn media_model(flags: i32) -> Model {
+        let mut model = Model::default();
+        model.0[0] = flags;
+        model
+    }
+
+    fn youtube_model() -> Model {
+        let mut model = media_model(PLAYING | YOUTUBE_VIDEO);
+        model.0[3 + Menu::Resolution as usize * 2] = 4;
+        model
+    }
+
+    fn remote(overlay: &mut Overlay, key: &str) -> Option<Value> {
+        let mut reply = Reply::default();
+        overlay.navigate(key, 25.0, 110, 110, &mut reply);
+        overlay.reconcile_focus();
+        assert_eq!(reply.flags & 1, 1);
+        reply.action
+    }
+
+    #[test]
+    fn osd_previous_wraps_but_media_previous_keys_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = crate::queue::Queue::open(dir.path()).unwrap();
+        let first = queue
+            .apply(json!({"op":"add","url":"https://youtu.be/ABCDEFGHIJK","play":true}))
+            .unwrap()["plan"]["current"]["key"]
+            .clone();
+        let second = queue
+            .apply(json!({"op":"add","url":"https://youtu.be/LMNOPQRSTUV","play":false}))
+            .unwrap()["plan"]["next"]["key"]
+            .clone();
+        queue
+            .apply(json!({"op":"tick","key":first,"position":25.0,"playing":true}))
+            .unwrap();
+
+        let mut overlay = Overlay::new(true);
+        overlay.update(media_model(PLAYING), 0, NONE, 25.0, 100.0, 100, 100);
+        for key in ["previous", "previous_track"] {
+            queue.apply(remote(&mut overlay, key).unwrap()).unwrap();
+            let status = queue.status();
+            assert_eq!(status["current"], first);
+            assert_eq!(status["position"], 25.0);
+        }
+
+        overlay.set_controls(true, 110);
+        overlay.reconcile_focus();
+        overlay.focus = PREVIOUS;
+        let switched = queue.apply(remote(&mut overlay, "ok").unwrap()).unwrap();
+        assert_eq!(switched["plan"]["current"]["key"], second);
+        assert_eq!(queue.status()["queue"][0]["resume"], 25.0);
+    }
+
+    fn open_video_quality(overlay: &mut Overlay) {
+        overlay.update(youtube_model(), 0, NONE, 25.0, 100.0, 100, 100);
+        for key in ["ok", "left", "left", "left", "left", "ok"] {
+            assert!(remote(overlay, key).is_none());
+        }
+        assert!(overlay.menu == Menu::VideoQuality);
+    }
+
+    #[test]
+    fn video_quality_remote_actions_change_one_policy_and_return_to_their_parent_row() {
+        let mut overlay = Overlay::new(true);
+        open_video_quality(&mut overlay);
+
+        let mut reply = Reply::default();
+        overlay.key_down(23, false, true, "ok", 25.0, 120, 120, &mut reply);
+        assert!(overlay.menu == Menu::Resolution);
+        overlay.key_down(23, true, true, "ok", 25.0, 125, 125, &mut reply);
+        assert!(reply.action.is_none());
+        overlay.key_up(23, &mut reply);
+
+        assert!(remote(&mut overlay, "down").is_none());
+        assert_eq!(
+            remote(&mut overlay, "ok"),
+            Some(json!({"op":"settings","patch":{"max_height":0,"prefer_fps":true}}))
+        );
+        assert!(overlay.menu == Menu::VideoQuality);
+        assert_eq!(overlay.list_focus, 0);
+
+        assert!(remote(&mut overlay, "ok").is_none());
+        assert_eq!(
+            remote(&mut overlay, "ok"),
+            Some(json!({"op":"settings","patch":{"max_height":0,"prefer_fps":false}}))
+        );
+        assert!(remote(&mut overlay, "down").is_none());
+        assert!(remote(&mut overlay, "ok").is_none());
+        assert!(overlay.menu == Menu::DynamicRange);
+        assert!(remote(&mut overlay, "down").is_none());
+        assert_eq!(
+            remote(&mut overlay, "ok"),
+            Some(json!({"op":"settings","patch":{"prefer_sdr":true}}))
+        );
+        assert_eq!(overlay.list_focus, 1);
+        assert!(remote(&mut overlay, "ok").is_none());
+        assert!(remote(&mut overlay, "back").is_none());
+        assert!(overlay.menu == Menu::VideoQuality);
+        assert_eq!(overlay.list_focus, 1);
+        assert!(remote(&mut overlay, "back").is_none());
+        assert!(overlay.menu == Menu::None);
+        assert_eq!(overlay.focus, VIDEO_QUALITY);
+    }
+
+    #[test]
+    fn a_resolution_touch_cannot_apply_a_replaced_tier_at_the_same_position() {
+        let mut overlay = Overlay::new(false);
+        open_video_quality(&mut overlay);
+        assert!(remote(&mut overlay, "ok").is_none());
+
+        let y = overlay.layout().list_top() + 2.0 * (overlay.viewport.row + 4.0) + 10.0;
+        let mut reply = Reply::default();
+        overlay.touch(0, 480.0, y, 25.0, 120, 120, &mut reply);
+        overlay.update(
+            youtube_model(),
+            QUALITY_ROWS_CHANGED,
+            2,
+            25.0,
+            100.0,
+            125,
+            125,
+        );
+        overlay.touch(1, 480.0, y, 25.0, 130, 130, &mut reply);
+        assert!(reply.action.is_none());
+
+        overlay.touch(0, 480.0, y, 25.0, 140, 140, &mut reply);
+        overlay.touch(1, 480.0, y, 25.0, 145, 145, &mut reply);
+        assert_eq!(
+            reply.action,
+            Some(json!({"op":"settings","patch":{"prefer_fps":false},"_height_row":2}))
+        );
+        assert!(overlay.menu == Menu::VideoQuality);
+    }
+
+    #[test]
+    fn leaving_the_youtube_video_closes_its_policy_menu_before_a_remote_select() {
+        for (flags, reset) in [
+            (PLAYING | YOUTUBE_VIDEO, ITEM_CHANGED),
+            (PLAYING, 0),
+            (PLAYING | LIVE | YOUTUBE_VIDEO, 0),
+            (PLAYING | AUDIO | YOUTUBE_VIDEO, 0),
+            (PHOTO | PHOTO_PAUSED | YOUTUBE_VIDEO, 0),
+        ] {
+            let mut overlay = Overlay::new(true);
+            open_video_quality(&mut overlay);
+            assert!(remote(&mut overlay, "ok").is_none());
+            assert!(remote(&mut overlay, "down").is_none());
+
+            overlay.update(media_model(flags), reset, NONE, 25.0, 100.0, 120, 120);
+            overlay.reconcile_focus();
+            assert!(overlay.menu == Menu::None);
+            assert_eq!(overlay.buttons & (1 << VIDEO_QUALITY) != 0, reset != 0);
+            let action = remote(&mut overlay, "ok");
+            assert!(action.is_none_or(|action| action["op"] != "settings"));
+        }
+    }
+
+    #[test]
+    fn switching_modes_reprojects_the_transport_without_a_resize() {
+        let mut overlay = Overlay::new(true);
+        for (flags, scene, height, first_button_y) in [
+            (PLAYING, Scene::Controls, 104.0, 454.0),
+            (AUDIO | PLAYING, Scene::AudioControls, 144.0, 448.0),
+            (PLAYING, Scene::Controls, 104.0, 454.0),
+            (PHOTO | PHOTO_PAUSED, Scene::Photos, 144.0, 448.0),
+            (PLAYING, Scene::Controls, 104.0, 454.0),
+        ] {
+            overlay.update(media_model(flags), 0, NONE, 25.0, 100.0, 100, 100);
+            overlay.set_controls(true, 100);
+            overlay.reconcile_focus();
+            assert!(overlay.scene() == scene);
+            let layout = overlay.layout();
+            let projected = layout.projection();
+            assert_eq!((projected[30], projected[10]), (height, first_button_y));
+            let x = layout.row_x(0) + layout.button_width() / 2.0;
+            let first = if scene == Scene::Photos {
+                PREVIOUS
+            } else {
+                PLAYLISTS
+            };
+            assert_eq!(
+                overlay.hit(x, first_button_y + layout.view.row / 2.0),
+                first
+            );
+        }
+    }
+
+    #[test]
+    fn dpad_opens_video_playlists_and_touch_selects_a_visible_row() {
+        let mut overlay = Overlay::new(true);
+        let mut model = media_model(PLAYING);
+        model.0[3 + Menu::Playlists as usize * 2] = 2;
+        model.0[4 + Menu::Playlists as usize * 2] = 1;
+        overlay.update(model, 0, NONE, 25.0, 100.0, 100, 100);
+        let mut reply = Reply::default();
+        for (i, (code, key)) in [
+            (23, "ok"),
+            (21, "left"),
+            (21, "left"),
+            (21, "left"),
+            (23, "ok"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let time = 110 + i as u64;
+            overlay.key_down(code, false, true, key, 25.0, time, time, &mut reply);
+            overlay.reconcile_focus();
+            overlay.key_up(code, &mut reply);
+        }
+        assert!(overlay.menu == Menu::Playlists);
+        assert!(reply.action.is_none());
+        let y = overlay.layout().list_top() + 20.0;
+        overlay.touch(0, 480.0, y, 25.0, 120, 120, &mut reply);
+        overlay.touch(1, 480.0, y, 25.0, 121, 121, &mut reply);
+        assert_eq!(reply.action, Some(json!({"op":"playlist_play","_row":0})));
+    }
+
+    #[test]
+    fn touching_an_audio_scene_seeks_only_while_the_strip_is_visible() {
+        let mut overlay = Overlay::new(false);
+        overlay.resize(1080, 2400, 3.0);
+        overlay.update(media_model(AUDIO | PLAYING), 0, NONE, 25.0, 100.0, 100, 100);
+        overlay.scenes = vec![0.0, 40.0];
+        overlay.reconcile_focus();
+        let layout = overlay.layout();
+        let x = layout.view.origin
+            + (layout.scene_x() + 1.5 * layout.scene_width() + 8.0) * layout.view.scale;
+        let y = (layout.scene_y() + layout.image_height() / 2.0) * layout.view.scale;
+        let mut reply = Reply::default();
+        overlay.touch(0, x, y, 25.0, 110, 110, &mut reply);
+        overlay.touch(1, x, y, 25.0, 111, 111, &mut reply);
+        assert_eq!(reply.action, Some(json!({"op":"seek","position":40.0})));
+
+        overlay.update(media_model(PLAYING), 0, NONE, 25.0, 100.0, 120, 120);
+        let mut reply = Reply::default();
+        overlay.touch(0, x, y, 25.0, 130, 130, &mut reply);
+        overlay.touch(1, x, y, 25.0, 131, 131, &mut reply);
+        assert!(reply.action.is_none());
+    }
+
+    #[test]
+    fn vertical_keys_follow_the_screen_from_controls_to_scenes_to_progress_and_back() {
+        let mut overlay = Overlay::new(true);
+        overlay.update(media_model(AUDIO | PLAYING), 0, NONE, 25.0, 100.0, 100, 100);
+        overlay.set_controls(true, 100);
+        overlay.scenes = vec![0.0, 20.0, 40.0];
+        overlay.reconcile_focus();
+        let mut reply = Reply::default();
+        for (key, focus) in [
+            ("up", SCENE_CELL + 1),
+            ("up", SEEK),
+            ("down", SCENE_CELL + 1),
+            ("left", SCENE_CELL),
+            ("down", PLAY),
+        ] {
+            overlay.navigate(key, 25.0, 110, 110, &mut reply);
+            assert_eq!(overlay.focus, focus);
+            assert!(reply.action.is_none());
+        }
+    }
+
+    #[test]
+    fn top_seek_uses_the_physical_width_and_a_density_scaled_touch_strip() {
+        for (w, h, density) in [
+            (1080, 2400, 3.0),
+            (1920, 960, 3.0),
+            (2560, 1600, 2.0),
+            (2560, 1080, 1.0),
+        ] {
+            let mut overlay = Overlay::new(false);
+            overlay.resize(w, h, density);
+            overlay.update(media_model(PLAYING), 0, NONE, 25.0, 100.0, 100, 100);
+            overlay.set_controls(true, 100);
+            overlay.reconcile_focus();
+
+            let w = w as f32;
+            let y = density * 48.0 + overlay.viewport.rail_height_px() - 1.0;
+            let mut reply = Reply::default();
+            overlay.touch(0, 0.0, y, 25.0, 110, 110, &mut reply);
+            assert_eq!(overlay.scrub, Some(0.0));
+            overlay.touch(2, -20.0, y + 100.0, 25.0, 115, 115, &mut reply);
+            assert_eq!(overlay.scrub, Some(0.0));
+            overlay.touch(2, (w - 1.0) / 2.0, y + 100.0, 25.0, 120, 120, &mut reply);
+            assert_eq!(overlay.scrub, Some(50.0));
+            overlay.touch(2, w + 20.0, y + 100.0, 25.0, 130, 130, &mut reply);
+            assert_eq!(overlay.scrub, Some(100.0));
+            overlay.touch(1, w - 1.0, y + 100.0, 25.0, 140, 140, &mut reply);
+            assert_eq!(reply.action, Some(json!({"op":"seek","position":99.0})));
+
+            let mut reply = Reply::default();
+            overlay.touch(0, w / 2.0, y + 2.0, 25.0, 150, 150, &mut reply);
+            assert!(overlay.scrub.is_none());
+            overlay.touch(3, w / 2.0, y + 2.0, 25.0, 160, 160, &mut reply);
+            assert!(reply.action.is_none());
+        }
+    }
+
+    #[test]
+    fn top_touch_only_seeks_when_the_rail_is_available() {
+        for (flags, duration, visible, menu) in [
+            (PLAYING, 100.0, false, Menu::None),
+            (IDLE, 100.0, true, Menu::None),
+            (PLAYING | LIVE, 100.0, true, Menu::None),
+            (PLAYING | PHOTO, 100.0, true, Menu::None),
+            (PLAYING, 0.0, true, Menu::None),
+            (PLAYING, 100.0, true, Menu::Queue),
+            (PLAYING, 100.0, true, Menu::Connect),
+        ] {
+            let mut overlay = Overlay::new(false);
+            overlay.update(media_model(flags), 0, NONE, 25.0, duration, 100, 100);
+            overlay.set_controls(visible, 100);
+            if menu != Menu::None {
+                overlay.open(menu, 100);
+            }
+            overlay.reconcile_focus();
+            let mut reply = Reply::default();
+            overlay.touch(0, 630.0, 20.0, 25.0, 110, 110, &mut reply);
+            assert!(overlay.scrub.is_none());
+            overlay.touch(1, 630.0, 20.0, 25.0, 120, 120, &mut reply);
+            assert!(reply.action.is_none());
+            if !visible {
+                assert!(overlay.controls_visible());
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_gesture_does_not_leak_into_a_menu_or_a_live_stream() {
+        for open_menu in [false, true] {
+            let mut overlay = Overlay::new(false);
+            overlay.update(media_model(PLAYING), 0, NONE, 25.0, 100.0, 100, 100);
+            overlay.set_controls(true, 100);
+            let mut reply = Reply::default();
+            overlay.touch(0, 400.0, 20.0, 25.0, 110, 110, &mut reply);
+            assert!(overlay.scrub.is_some());
+            if open_menu {
+                overlay.navigate("playlists", 25.0, 120, 120, &mut reply);
+            } else {
+                overlay.update(media_model(PLAYING | LIVE), 0, NONE, 25.0, 100.0, 120, 120);
+            }
+            overlay.touch(2, 700.0, 30.0, 25.0, 130, 130, &mut reply);
+            assert!(overlay.scrub.is_none());
+            overlay.touch(1, 800.0, 40.0, 25.0, 140, 140, &mut reply);
+            assert!(reply.action.is_none());
+            if open_menu {
+                assert!(overlay.menu == Menu::Playlists);
+            }
+        }
     }
 
     #[test]

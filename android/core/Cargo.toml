@@ -1,6 +1,6 @@
 [package]
 name = "lineup-tv"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 publish = false
 license = "EUPL-1.2"

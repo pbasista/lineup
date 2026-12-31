@@ -21,7 +21,9 @@ const JPEG_QUALITY: u8 = 88;
 
 pub(super) fn jpeg(frame: &image::RgbImage, preview: bool) -> Result<Vec<u8>> {
     let quality = if preview { 78 } else { JPEG_QUALITY };
-    if let Some(bytes) = TURBO_JPEG.with(|encoder| encoder.as_ref()?.encode(frame, quality, preview)) {
+    if let Some(bytes) =
+        TURBO_JPEG.with(|encoder| encoder.as_ref()?.encode(frame, quality, preview))
+    {
         return Ok(bytes);
     }
     let mut bytes = Vec::new();

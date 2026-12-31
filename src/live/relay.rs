@@ -23,17 +23,25 @@ use url::Url;
 
 pub(crate) type Relay = DropGuard;
 const MAX_MANIFEST: usize = 512 * 1024;
+// YouTube's audio rendition can carry an hour of DVR history, even when
+// the corresponding video playlist only contains the last 30 seconds.
+const MAX_YOUTUBE_MANIFEST: usize = 4 * 1024 * 1024;
+const LIVE_WINDOW: usize = 8;
 const MAX_REFERENCES: usize = 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_GRACE: Duration = Duration::from_secs(3);
 const HLS_MIME: &str = "application/vnd.apple.mpegurl";
 
+type ResourcePolicy = fn(&Url) -> bool;
+
 struct Session {
     root: Url,
     handle: String,
     authority: String,
     client: reqwest::Client,
+    headers: HeaderMap,
+    public_hls: Option<ResourcePolicy>,
     cancel: CancellationToken,
     // Give the first reader the same open stream used for type detection.
     initial: Mutex<Option<Response<Body>>>,
@@ -49,6 +57,56 @@ fn handle(url: &Url) -> String {
         .filter(|s| s.len() <= 8 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
         .unwrap_or("ts");
     format!("{:032x}.{extension}", rand::random::<u128>())
+}
+
+// Keep sequence numbers stable for FFmpeg, but do not parse, retain or hand
+// out hundreds of obsolete signed URLs on every refresh. Only trim simple
+// segment lists: never cut away a required key, map or byte-range context.
+fn live_window(manifest: &str) -> Result<std::borrow::Cow<'_, str>> {
+    let count = manifest
+        .lines()
+        .filter(|l| l.starts_with("#EXTINF:"))
+        .count();
+    if count <= LIVE_WINDOW {
+        return Ok(manifest.into());
+    }
+    let skip = count - LIVE_WINDOW;
+    let mut output = String::new();
+    let mut dropped = 0;
+    for line in manifest.lines() {
+        if let Some(number) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            let first = number
+                .parse::<u64>()?
+                .checked_add(skip as u64)
+                .context("Invalid sequence")?;
+            output.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first}\n"));
+            continue;
+        }
+        if dropped < skip {
+            if line.starts_with("#EXTINF:") || line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") {
+                continue;
+            }
+            if !line.starts_with('#') && !line.is_empty() {
+                dropped += 1;
+                continue;
+            }
+            if !line.is_empty()
+                && line != "#EXTM3U"
+                && !line.starts_with("#EXT-X-VERSION:")
+                && !line.starts_with("#EXT-X-TARGETDURATION:")
+                && !line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:")
+            {
+                return Ok(manifest.into());
+            }
+        }
+        output.push_str(line);
+        output.push('\n');
+    }
+    ensure!(
+        dropped == skip && output.contains("#EXT-X-MEDIA-SEQUENCE:"),
+        "Invalid live window"
+    );
+    Ok(output.into())
 }
 
 fn hls_path(url: &Url) -> bool {
@@ -71,17 +129,33 @@ pub(super) async fn start(
         .read_timeout(READ_TIMEOUT)
         .build()
         .context("Could not initialize live streaming")?;
+    start_relay(root, client, HeaderMap::new(), detect_type, None).await
+}
+
+pub(super) async fn start_relay(
+    root: Url,
+    client: reqwest::Client,
+    headers: HeaderMap,
+    detect_type: bool,
+    public_hls: Option<ResourcePolicy>,
+) -> Result<(String, Relay, bool)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let authority = listener.local_addr()?.to_string();
-    let handle = handle(&root);
+    let handle = if public_hls.is_some() {
+        format!("{:032x}.m3u8", rand::random::<u128>())
+    } else {
+        handle(&root)
+    };
     let endpoint = format!("http://{authority}/{handle}");
     let cancel = CancellationToken::new();
-    let mut hls = hls_path(&root);
+    let mut hls = public_hls.is_some() || hls_path(&root);
     let session = Arc::new(Session {
         root,
         handle,
         authority,
         client,
+        headers,
+        public_hls,
         cancel: cancel.clone(),
         initial: Mutex::default(),
         links: Mutex::default(),
@@ -139,15 +213,19 @@ impl Session {
             "Invalid HLS reference"
         );
         let mut url = base.join(uri)?;
-        ensure!(
-            url.origin() == self.root.origin() && url.fragment().is_none(),
-            "External HLS reference"
-        );
-        // Absolute same-origin links still need the root camera credentials.
-        url.set_username(self.root.username())
-            .map_err(|_| anyhow::anyhow!("Invalid username"))?;
-        url.set_password(self.root.password())
-            .map_err(|_| anyhow::anyhow!("Invalid password"))?;
+        if let Some(allowed) = self.public_hls {
+            ensure!(allowed(&url), "External HLS reference");
+        } else {
+            ensure!(
+                url.origin() == self.root.origin() && url.fragment().is_none(),
+                "External HLS reference"
+            );
+            // Absolute same-origin links still need the root camera credentials.
+            url.set_username(self.root.username())
+                .map_err(|_| anyhow::anyhow!("Invalid username"))?;
+            url.set_password(self.root.password())
+                .map_err(|_| anyhow::anyhow!("Invalid password"))?;
+        }
         let mut links = self.links.lock().unwrap();
         // Preserve the URL of a child playlist across parent refreshes.
         let id = if let Some(i) = links.iter().rposition(|(_, u)| *u == url) {
@@ -194,6 +272,7 @@ impl Session {
         let mut request = self
             .client
             .get(url.clone())
+            .headers(self.headers.clone())
             .header(header::CACHE_CONTROL, "no-cache");
         // mpv probes ordinary streams with bytes=0-. Many IP cameras reject
         // that; only forward explicit byte ranges for HLS subresources.
@@ -232,26 +311,26 @@ impl Session {
             }
             first = prefix.freeze();
         }
-        if mime.contains("mpegurl") || hls_path(&url) || first.starts_with(MAGIC) {
+        let public_root = self.public_hls.is_some() && url == self.root;
+        if public_root || mime.contains("mpegurl") || hls_path(&url) || first.starts_with(MAGIC) {
             // A read timeout alone does not bound a playlist dripped out over
             // many small chunks. Footage below still streams without a deadline.
+            let limit = if public_root {
+                MAX_YOUTUBE_MANIFEST
+            } else {
+                MAX_MANIFEST
+            };
             let manifest = timeout(READ_TIMEOUT, async {
-                ensure!(first.len() <= MAX_MANIFEST, "Oversized playlist");
+                ensure!(first.len() <= limit, "Oversized playlist");
                 let Some(second) = upstream.chunk().await? else {
                     return Ok(first);
                 };
-                ensure!(
-                    second.len() <= MAX_MANIFEST - first.len(),
-                    "Oversized playlist"
-                );
+                ensure!(second.len() <= limit - first.len(), "Oversized playlist");
                 let mut manifest = BytesMut::with_capacity(first.len() + second.len());
                 manifest.extend_from_slice(&first);
                 manifest.extend_from_slice(&second);
                 while let Some(bytes) = upstream.chunk().await? {
-                    ensure!(
-                        bytes.len() <= MAX_MANIFEST - manifest.len(),
-                        "Oversized playlist"
-                    );
+                    ensure!(bytes.len() <= limit - manifest.len(), "Oversized playlist");
                     manifest.extend_from_slice(&bytes);
                 }
                 Ok::<_, anyhow::Error>(manifest.freeze())
@@ -263,9 +342,28 @@ impl Session {
                 manifest.starts_with("#EXTM3U") && manifest.contains("#EXT-X-"),
                 "Expected a live HLS stream"
             );
+            if public_root {
+                ensure!(
+                    manifest
+                        .lines()
+                        .map(str::trim)
+                        .any(|line| line.starts_with("#EXT-X-TARGETDURATION:"))
+                        && !manifest.lines().map(str::trim).any(|line| {
+                            line == "#EXT-X-ENDLIST"
+                                || line == "#EXT-X-PLAYLIST-TYPE:VOD"
+                                || line.starts_with("#EXT-X-STREAM-INF:")
+                        }),
+                    "Expected an ongoing HLS media playlist"
+                );
+            }
+            let window = if public_root {
+                live_window(manifest)?
+            } else {
+                manifest.into()
+            };
             return Ok(response
                 .header(header::CONTENT_TYPE, HLS_MIME)
-                .body(Body::from(self.rewrite(&url, manifest)?))?);
+                .body(Body::from(self.rewrite(upstream.url(), &window)?))?);
         }
         for h in [
             header::CONTENT_TYPE,
@@ -353,18 +451,80 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn youtube_live_dvr_keeps_the_edge_and_sequence_across_refreshes() {
+        for first in [41581, 41582] {
+            let mut list = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-DISCONTINUITY-SEQUENCE:7\n#EXT-X-PROGRAM-DATE-TIME:2026-12-30T20:44:02Z\n"
+            );
+            for i in first..first + 721 {
+                list.push_str(&format!("#EXTINF:5,\n{i}.aac\n"));
+            }
+            let window = live_window(&list).unwrap();
+            assert!(window.contains(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", first + 713)));
+            assert!(!window.contains("PROGRAM-DATE-TIME"));
+            assert!(!window.contains(&format!("{}.aac", first + 712)));
+            assert!(window.ends_with(&format!("{}.aac\n", first + 720)));
+            let keyed = list.replace(
+                "#EXTM3U",
+                "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"secret\"",
+            );
+            assert_eq!(live_window(&keyed).unwrap(), keyed);
+        }
+    }
+
+    #[test]
+    fn youtube_live_relay_rewrites_cross_host_resources_and_rejects_external_uris() {
+        let session = Session {
+            root: Url::parse("https://manifest.googlevideo.com/api/manifest/hls_playlist/sig/root")
+                .unwrap(),
+            handle: String::new(),
+            authority: "127.0.0.1:1234".into(),
+            client: reqwest::Client::new(),
+            headers: HeaderMap::new(),
+            public_hls: Some(|url| {
+                url.scheme() == "https"
+                    && url.host_str() == Some("r1.googlevideo.com")
+                    && url.path() == "/videoplayback"
+            }),
+            cancel: CancellationToken::new(),
+            initial: Mutex::default(),
+            links: Mutex::default(),
+        };
+        let resource = "https://r1.googlevideo.com/videoplayback?sig=private";
+        let rewritten = session
+            .rewrite(&session.root, &format!("#EXTM3U\n#EXTINF:4,\n{resource}\n"))
+            .unwrap();
+        let endpoint = rewritten.lines().last().unwrap();
+        let handle = endpoint.strip_prefix("http://127.0.0.1:1234/").unwrap();
+        assert_eq!(session.lookup(handle).unwrap().as_str(), resource);
+        assert!(!rewritten.contains("private"));
+        for uri in [
+            "http://r1.googlevideo.com/videoplayback",
+            "https://r1.googlevideo.com.attacker.test/videoplayback",
+            "http://127.0.0.1/private",
+            "file:///etc/passwd",
+        ] {
+            let playlist = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{uri}\"\n{resource}\n");
+            assert!(session.rewrite(&session.root, &playlist).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn extensionless_hls_type_probe_keeps_the_first_response() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root = Url::parse(&format!("http://{}/live", listener.local_addr().unwrap())).unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
-        let routes = Router::new().route("/live", get({
-            let hits = hits.clone();
-            move || async move {
-                hits.fetch_add(1, Ordering::Relaxed);
-                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nclip.ts\n"
-            }
-        }));
+        let routes = Router::new().route(
+            "/live",
+            get({
+                let hits = hits.clone();
+                move || async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nclip.ts\n"
+                }
+            }),
+        );
         let upstream = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let (endpoint, _lease, hls) = start(root, Ipv4Addr::LOCALHOST.into(), true).await.unwrap();
         assert!(hls);
@@ -377,7 +537,13 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(playlist.lines().last().unwrap().starts_with("http://127.0.0.1:"));
+        assert!(
+            playlist
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("http://127.0.0.1:")
+        );
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         upstream.abort();
     }
@@ -401,7 +567,9 @@ mod tests {
             }))
             .route("/private",get(|| async {"#EXTM3U\n#EXT-X-TARGETDURATION:5\nhttp://169.254.169.254/file.ts\n"}));
         let upstream = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let (endpoint, lease, _) = start(root, Ipv4Addr::LOCALHOST.into(), false).await.unwrap();
+        let (endpoint, lease, _) = start(root, Ipv4Addr::LOCALHOST.into(), false)
+            .await
+            .unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let playlist = http
             .get(&endpoint)

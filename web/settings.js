@@ -172,7 +172,7 @@ class LanguagePreferences extends Component {
   }
 }
 
-function CacheSettings({ settings, cache, player, update, run }) {
+function CacheSettings({ settings, cache, player, update, run, youtubeLive }) {
   const percent = settings.cache_percent ?? 20;
   const gib = settings.cache_gib ?? 0;
   const mode = gib ? 'fixed' : percent ? 'auto' : 'off';
@@ -203,8 +203,10 @@ function CacheSettings({ settings, cache, player, update, run }) {
     <${Details} rows=${[
       [t('Used'), bytes(cache.used)], [t('Effective limit'), bytes(cache.limit)], [t('Disk free'), bytes(cache.free)], [t('Entries'), cache.entries],
       [t('Hits'), cache.hits], [t('Misses'), cache.misses], [t('Location'), cache.location ?? cache.path],
-      [t('Current playback'), player.cache_status, (status) => status ? html`<${PlaybackCache} ...${{ cache, player }} />` : t('Not reported')],
-      [t('Cache bypass'), reason && message(reason)],
+      ...(youtubeLive ? [] : [
+        [t('Current playback'), player.cache_status, (status) => status ? html`<${PlaybackCache} ...${{ cache, player }} />` : t('Not reported')],
+        [t('Cache bypass'), reason && message(reason)],
+      ]),
     ]} />
     <form class="settings-form" onSubmit=${apply}>
       <${SelectField} label=${t('Cache policy')} value=${selected} options=${[['auto', t('Free space %')], ['fixed', t('Fixed GiB')], ['off', t('Off')]]} update=${(value) => { setDesired(value); setAmount(null); }} />
@@ -217,7 +219,7 @@ function CacheSettings({ settings, cache, player, update, run }) {
   </section>`;
 }
 
-export default function Settings({ snapshot, run, notify, showDiagnostics, theme, setTheme, active, connected, photoSetupRequest }) {
+export default function Settings({ snapshot, run, notify, showDiagnostics, theme, setTheme, active, connected, photoSetupRequest, youtubeLive }) {
   const { settings = {}, device = {}, cache = {}, player = {}, remote, immich, tv } = snapshot;
   const android = device.android === true;
   const openedPhotoSettings = useRef(0);
@@ -248,7 +250,7 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
   const keys = new Map(remoteLabels);
   for (const key of Object.keys(map)) if (!keys.has(key)) keys.set(key, key);
   if (remote && !keys.has(remote)) keys.set(remote, remote);
-  const defaultMapping = map[remoteKey] ?? '';
+  const defaultMapping = map[remoteKey] === 'previous_track' ? 'previous' : map[remoteKey] ?? '';
   const selectedMapping = remoteTarget ?? defaultMapping;
   const resolutions = [...new Set([...heights, settings.max_height || 0])].sort((a, b) => a - b);
   let audioOutput;
@@ -325,7 +327,7 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
       <${LanguagePreferences} audio items=${settings.audio_preferences ?? []} update=${update} />
       <${LanguagePreferences} items=${settings.subtitle_preferences ?? []} enabled=${settings.subtitles_enabled ?? false} update=${update} />
     </section>
-    <${CacheSettings} ...${{ settings, cache, player, update, run }} />
+    <${CacheSettings} ...${{ settings, cache, player, update, run, youtubeLive }} />
     </div>
     <div class="settings-stack">
     ${active && html`<${ImmichSettings} key=${immich?.epoch} ...${{ immich, connected, notify }} />`}
@@ -350,7 +352,7 @@ export default function Settings({ snapshot, run, notify, showDiagnostics, theme
         if (await update({ remote_map })) setRemoteTarget(null);
       }}>
         <${SelectField} label=${t('Remote key')} value=${remoteKey} options=${[...keys]} update=${(key) => { setRemoteKey(key); setRemoteTarget(null); }} />
-        <${SelectField} label=${t('Action')} value=${selectedMapping} options=${[['', t('Use original action')], ...remoteActions, ['previous_track', t('Previous clip (skip restart)')]]} update=${setRemoteTarget} />
+        <${SelectField} label=${t('Action')} value=${selectedMapping} options=${[['', t('Use original action')], ...remoteActions]} update=${setRemoteTarget} />
         <button type="submit" disabled=${!connected || selectedMapping === defaultMapping}><${Icon} name="check" />${t('Apply mapping')}</button>
       </form>
       <p class="muted">${android ? androidRemoteHint() : cecSetupHint(device.cec)}</p>

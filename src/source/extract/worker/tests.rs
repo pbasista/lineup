@@ -339,8 +339,11 @@ async fn pressure_does_not_interrupt_a_checked_out_worker() {
     fixture.warm(&primer).await;
     {
         let _slot = crate::source::extract::PLAYBACK.acquire().await.unwrap();
-        let (mut worker, identity, generation) =
-            primer.checkout(&fixture.tool, false).await.unwrap().unwrap();
+        let (mut worker, identity, generation) = primer
+            .checkout(&fixture.tool, false)
+            .await
+            .unwrap()
+            .unwrap();
         primer.observe_memory(Some(MEMORY_RELEASE - 1));
         let mut committed = false;
         let response = worker

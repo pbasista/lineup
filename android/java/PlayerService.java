@@ -50,7 +50,7 @@ public final class PlayerService extends Service implements Engine.Host {
     private static final long SCREEN_OFF_GRACE_MS = 1_000;
     private static final long SESSION_ACTIONS = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
             | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP | PlaybackState.ACTION_SKIP_TO_NEXT
-            | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO;
+            | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
     private static final byte[] NO_IMAGE = new byte[0];
     private static final Pattern FIXTURE_NAME = Pattern.compile("[A-Za-z0-9_-]+\\.(webm|mp4)");
     private static final Pattern YOUTUBE_ID = Pattern.compile("[A-Za-z0-9_-]{11}");
@@ -109,7 +109,7 @@ public final class PlayerService extends Service implements Engine.Host {
     private int sessionState = -1;
     private String sessionKey = "", sessionTitle;
     private long sessionDuration, sessionPosition, sessionUpdatedAt;
-    private boolean sessionPlaying, sessionActive, keepScreenOn;
+    private boolean sessionPlaying, sessionActive, sessionLive, keepScreenOn;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -123,7 +123,9 @@ public final class PlayerService extends Service implements Engine.Host {
             @Override public void onStop() { action("stop"); }
             @Override public void onSkipToNext() { action("next"); }
             @Override public void onSkipToPrevious() { action("previous"); }
-            @Override public void onSeekTo(long ms) { event(object("op", "seek", "position", ms / 1000.0)); }
+            @Override public void onSeekTo(long ms) {
+                if (!sessionLive) event(object("op", "seek", "position", ms / 1000.0));
+            }
         });
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, PlayerActivity.class), PendingIntent.FLAG_IMMUTABLE);
         PendingIntent exit = PendingIntent.getService(this, 1, new Intent(this, PlayerService.class).setAction("exit"), PendingIntent.FLAG_IMMUTABLE);
@@ -145,7 +147,9 @@ public final class PlayerService extends Service implements Engine.Host {
         // Tunneled playback can bypass the compositor used by adb screencap.
         engine = new Engine(this, root, this, !screenshotBuild);
         requests = new PlayerRequests(bridge);
-        still = new LiveStill(root);
+        still = new LiveStill(root, () -> {
+            if (running && overlay != null) overlay.stillChanged();
+        });
         photos = new PhotoPresentation(this, root, screenshotsDir == null, this::event);
         television = PlayerActivity.isTelevision(this);
         if (television) {
@@ -170,12 +174,13 @@ public final class PlayerService extends Service implements Engine.Host {
     void attach(Overlay view, PlayerActivity activity) {
         this.activity = activity;
         overlay = view;
+        view.liveStill(still);
         if (url != null) view.address(url, qr, device);
         view.clientCount(clientCount);
         if (model != null) view.model(model);
         photos.setForeground(activity.playbackVisible());
         videoOutputChanged();
-        view.update(engine.status(), plan, playRequested);
+        updateOverlay(view, engine.status());
         if (notice != null) view.message(notice);
     }
 
@@ -334,11 +339,35 @@ public final class PlayerService extends Service implements Engine.Host {
             message(command.optString("error", "Playback failed"));
         }
         switch (op) {
-            case "pause": case "stop": case "next": case "previous": case "mode": case "ended":
+            case "next": case "previous":
+                checkpointStep(command);
+                break;
+            case "pause": case "stop": case "mode": case "ended":
                 if (current() != null) report(engine.status());
                 break;
         }
         bridge.submit(command);
+    }
+
+    void checkpointStep(JSONObject command) {
+        String op = command.optString("op");
+        if (!"next".equals(op) && !"previous".equals(op)) return;
+        // Keep the sample with its command instead of relying on a separate tick.
+        try { command.put("_step_checkpoint", engine.stepCheckpoint()); }
+        catch (JSONException impossible) { throw new AssertionError(impossible); }
+    }
+
+    @Override public void tracksChanged() {
+        // Media3 applies track overrides asynchronously. Report its actual choice after
+        // the callback, not the old selection at command time or the next paused tick.
+        if (running) scheduleTick(SystemClock.uptimeMillis());
+    }
+
+    private void scheduleTick(long at) {
+        if (nextTick != 0 && nextTick <= at) return;
+        if (nextTick != 0) ui.removeCallbacks(clock);
+        nextTick = at;
+        ui.postAtTime(clock, at);
     }
 
     private void tick() {
@@ -353,16 +382,22 @@ public final class PlayerService extends Service implements Engine.Host {
         boolean playing = status.optBoolean("playing");
         boolean loading = status.optBoolean("loading");
         String key = status.optString("key");
+        JSONObject item = current();
+        boolean youtubeLive = status.optBoolean("youtube_live",
+                item != null && key.equals(item.optString("key")) && item.optBoolean("youtube_live"));
         if (photos.active()) {
             JSONObject photo = photos.status();
             updateSession(photo, "slide:" + photo.optLong("token"), photo.optBoolean("playing"),
-                    photo.optBoolean("loading"), discontinuity);
-        } else updateSession(status, key, playing, loading, discontinuity);
-        if (overlay != null) overlay.update(status, plan, playRequested);
+                    photo.optBoolean("loading"), discontinuity, false);
+        } else {
+            updateSession(status, key, playing, loading, discontinuity, youtubeLive);
+            if (youtubeLive && sessionDuration != 0) updateMetadata(item, true);
+        }
+        if (overlay != null) updateOverlay(overlay, status);
         JSONObject settings = plan.optJSONObject("settings");
-        boolean showScenes = !photos.active() && current() != null && "audio".equals(plan.optString("mode"))
+        boolean showScenes = !photos.active() && !youtubeLive && item != null && "audio".equals(plan.optString("mode"))
                 && settings != null && !"artwork".equals(settings.optString("scenes"));
-        scenes.update(overlay, showScenes ? current().optString("id") : null, status.optDouble("position", 0));
+        scenes.update(overlay, showScenes ? item.optString("id") : null, status.optDouble("position", 0));
 
         if (key.isEmpty() && !photos.active()) {
             if (nextTick != 0) ui.removeCallbacks(clock);
@@ -371,32 +406,39 @@ public final class PlayerService extends Service implements Engine.Host {
             long at = SystemClock.uptimeMillis()
                     + (prompt || standby == Standby.NONE && playRequested || playing || loading
                     || photos.active() && sessionPlaying ? ACTIVE_TICK_MS : PAUSED_TICK_MS);
-            if (nextTick == 0 || at < nextTick) {
-                if (nextTick != 0) ui.removeCallbacks(clock);
-                nextTick = at;
-                ui.postAtTime(clock, at);
-            }
+            scheduleTick(at);
         }
         if (key.isEmpty()) scheduleWarm();
     }
 
-    private void updateSession(JSONObject status, String key, boolean playing, boolean loading, boolean discontinuity) {
+    private void updateOverlay(Overlay view, JSONObject status) {
+        String code = status.optString("quality_notice");
+        boolean pending = activity.playbackVisible() && engine.qualityNoticePending(code);
+        if (view.update(status, plan, playRequested, engine.videoOptions(), pending)) {
+            engine.qualityNoticeShown(code);
+        }
+    }
+
+    private void updateSession(JSONObject status, String key, boolean playing, boolean loading, boolean discontinuity,
+                               boolean youtubeLive) {
         int state = loading ? PlaybackState.STATE_BUFFERING : playing ? PlaybackState.STATE_PLAYING
                 : key.isEmpty() ? PlaybackState.STATE_STOPPED : PlaybackState.STATE_PAUSED;
-        long position = (long) (status.optDouble("position", 0) * 1000);
+        long position = youtubeLive ? PlaybackState.PLAYBACK_POSITION_UNKNOWN
+                : (long) (status.optDouble("position", 0) * 1000);
         long now = SystemClock.elapsedRealtime();
         // Controllers extrapolate from the timestamp and speed. Only reset their clock
         // on a discontinuity or state change, not on every web telemetry tick.
         long expected = sessionPosition + (sessionPlaying ? now - sessionUpdatedAt : 0);
-        if (state != sessionState || !key.equals(sessionKey) || discontinuity
-                || Math.abs(position - expected) > (playing ? SESSION_DRIFT_MS : 0)) {
+        if (state != sessionState || !key.equals(sessionKey) || discontinuity || youtubeLive != sessionLive
+                || !youtubeLive && Math.abs(position - expected) > (playing ? SESSION_DRIFT_MS : 0)) {
             sessionState = state;
             sessionKey = key;
             sessionPlaying = playing;
+            sessionLive = youtubeLive;
             sessionPosition = position;
             sessionUpdatedAt = now;
             media.setPlaybackState(new PlaybackState.Builder().setState(state, position, playing ? 1f : 0f, now)
-                    .setActions(SESSION_ACTIONS).build());
+                    .setActions(SESSION_ACTIONS | (youtubeLive ? 0 : PlaybackState.ACTION_SEEK_TO)).build());
         }
         boolean active = state != PlaybackState.STATE_STOPPED;
         if (sessionActive != active) {
@@ -411,9 +453,9 @@ public final class PlayerService extends Service implements Engine.Host {
         }
     }
 
-    private void updateMetadata(JSONObject item) {
+    private void updateMetadata(JSONObject item, boolean youtubeLive) {
         String title = item == null ? null : item.optString("title");
-        long duration = item == null ? 0 : (long) (1000 * item.optDouble("duration", 0));
+        long duration = item == null || youtubeLive ? 0 : (long) (1000 * item.optDouble("duration", 0));
         if (Objects.equals(sessionTitle, title) && sessionDuration == duration) return;
         sessionTitle = title;
         sessionDuration = duration;
@@ -503,7 +545,9 @@ public final class PlayerService extends Service implements Engine.Host {
         // while backgrounded even when playback is still wanted.
         boolean activatePlayback = playbackActivity && "video".equals((incoming == null ? plan : incoming).optString("mode"))
                 && PlayerActivity.canActivateFromBackground(this, activity) && !engine.status().optBoolean("playing");
-        boolean refresh = transport != null || effects.has("photo") || effects.has("presentation");
+        String op = transport == null ? "" : transport.optString("op");
+        boolean interaction = transport != null && !transport.optBoolean("automatic");
+        boolean refresh = (interaction && !"subtitles".equals(op)) || effects.has("photo") || effects.has("presentation");
         boolean restart = false;
         boolean modeChanged = false;
         JSONObject video = photo == null ? null : photo.optJSONObject("video");
@@ -543,12 +587,11 @@ public final class PlayerService extends Service implements Engine.Host {
                         + " audio=" + "audio".equals(plan.optString("mode")));
             }
             if (initial || previous != null || item != null) {
-                updateMetadata(item);
+                updateMetadata(item, item != null && item.optBoolean("youtube_live"));
                 engine.plan(plan);
                 refresh = true;
             } else refresh = true;
         }
-        String op = transport == null ? "" : transport.optString("op");
         if (transport != null) {
             switch (op) {
                 case "stop":
@@ -558,7 +601,7 @@ public final class PlayerService extends Service implements Engine.Host {
                     plan.remove("current");
                     plan.remove("next");
                     try { plan.put("play", false); } catch (JSONException impossible) { throw new AssertionError(impossible); }
-                    updateMetadata(null);
+                    updateMetadata(null, false);
                     playRequested = false;
                     break;
                 case "pause": playRequested = false; break;
@@ -584,7 +627,7 @@ public final class PlayerService extends Service implements Engine.Host {
         // slide also emits a photo effect and must not cancel the current preview.
         if (photo != null && !releaseClip) photos.apply(photo);
         if (refresh) refresh(engine.status(), true, restart || ("seek".equals(op) && current() != null));
-        if (overlay != null && (playbackActivity || transport != null || modeChanged)) overlay.interact();
+        if (overlay != null && (playbackActivity || interaction || modeChanged)) overlay.interact();
         if (playbackActivity && (photos.active() || playRequested && "video".equals(plan.optString("mode")))) {
             PlayerActivity.onExplicitVideoPlayback(this, activity, activatePlayback
                     || photos.active() && PlayerActivity.canActivateFromBackground(this, activity));
@@ -693,8 +736,11 @@ public final class PlayerService extends Service implements Engine.Host {
                 // A cache hit needs no extractor and can lead straight into decoder startup.
                 leaveResolverIdle(true);
             }
-            scenes.remember(id, result.optJSONObject("storyboard"));
+            boolean live = source.optBoolean("live");
+            if (!result.optBoolean("live")) scenes.remember(id, result.optJSONObject("storyboard"));
             done.accept(source);
+            if (!source.has("error") && selected != null && selected.optString("key").equals(item.optString("key"))
+                    && (live || selected.optBoolean("youtube_live"))) scheduleTick(SystemClock.uptimeMillis());
             if (!result.has("error")) event(object("op", "metadata", "id", id,
                     "title", result.optString("title"), "duration", result.optDouble("duration", 0),
                     "channel", result.opt("channel"), "thumbnail", result.opt("thumbnail"),
@@ -727,7 +773,9 @@ public final class PlayerService extends Service implements Engine.Host {
     }
 
     void preload(JSONObject item, String mode, Resolver.VideoRange range) {
-        if (screenshotsDir == null) resolver().preload(item, mode, range);
+        if (screenshotsDir == null && item != null && !item.optBoolean("youtube_live")) {
+            resolver().preload(item, mode, range);
+        }
     }
 
     private boolean canWarm() {

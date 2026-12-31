@@ -271,14 +271,17 @@ final class PlaybackCache {
         });
     }
 
+    static Result live(String slot, JSONObject media, boolean youtube, SponsorRanges.Policy sponsorPolicy) {
+        MediaSource source = LiveMedia.source(slot, media, youtube);
+        if (source == null) return new Result("source_unavailable", "No playable live media source was found");
+        return new Result(source, null, null, new JSONArray(), media, false, media.optDouble("fps", 0),
+                new SponsorRanges(null, sponsorPolicy), false, false);
+    }
+
     private Result build(String key, String id, boolean audioOnly, boolean requireSdr,
                          long defaultMs, boolean alignQueued, Display preparedDisplay,
                          boolean tunnelAllowed, boolean preferFps, int maxHeight,
                          SponsorRanges.Policy sponsorPolicy, JSONObject media) {
-        if (media.optBoolean("live")) {
-            return new Result(LiveMedia.source(key, media), null, null, new JSONArray(), media,
-                    false, 0, new SponsorRanges(null, sponsorPolicy), false, false);
-        }
         boolean immich = media.optBoolean("immich");
         if (immich) id = "";
         Track video = immich ? internalVideo(media.optString("video"))
@@ -297,11 +300,20 @@ final class PlaybackCache {
                 && video != null && video.remote() && secondary != null && (!cacheOnly || secondary.complete())
                 ? PreparedHdr.find(app, preparedDisplay, tunnelAllowed, id, Engine.ms(media.optDouble("duration", 0)))
                 : null;
-        if (prepared != null && preferFps) {
-            double selectedFps = media.optDouble("fps", 30.0);
+        if (prepared != null && (maxHeight > 0 || preferFps)) {
             // Do not discard the only playable track when the resolved video is not cached.
-            double minimumFps = cacheOnly && !video.complete() ? 0.0 : selectedFps > 0.0 ? selectedFps : 30.0;
-            if (!prepared.matchesPolicy(maxHeight, minimumFps)) prepared = null;
+            boolean hasResolvedVideo = !cacheOnly || video.complete();
+            int minimumHeight = 0;
+            double minimumFps = 0.0;
+            if (hasResolvedVideo) {
+                if (maxHeight > 0) {
+                    minimumHeight = media.optInt("height");
+                } else {
+                    double selectedFps = media.optDouble("fps", 30.0);
+                    minimumFps = selectedFps > 0.0 ? selectedFps : 30.0;
+                }
+            }
+            if (!prepared.matchesPolicy(maxHeight, minimumHeight, minimumFps)) prepared = null;
         }
         if (prepared != null) {
             primary = new Track(prepared.uri, null);
@@ -544,8 +556,7 @@ final class PlaybackCache {
         }
     }
 
-    private static DefaultHttpDataSource.Factory http(JSONObject headers, JSONObject trackHeaders,
-                                                       boolean networkAudio) {
+    static Map<String, String> requestHeaders(JSONObject headers, JSONObject trackHeaders) {
         HashMap<String, String> properties = new HashMap<>();
         for (String name : HTTP_HEADERS) {
             String value = header(trackHeaders, name);
@@ -553,9 +564,14 @@ final class PlaybackCache {
             if (value != null) properties.put(name, value);
         }
         properties.putIfAbsent("User-Agent", "LineUp");
+        return properties;
+    }
+
+    private static DefaultHttpDataSource.Factory http(JSONObject headers, JSONObject trackHeaders,
+                                                       boolean networkAudio) {
         // Media3 already resumes VOD loads promptly after their first read failure. Limit
         // how long a blocked audio read can delay that retry; leave video's budget alone.
-        return new DefaultHttpDataSource.Factory().setDefaultRequestProperties(properties)
+        return new DefaultHttpDataSource.Factory().setDefaultRequestProperties(requestHeaders(headers, trackHeaders))
                 .setConnectTimeoutMs(8_000).setReadTimeoutMs(networkAudio ? 5_000 : 12_000);
     }
 
@@ -796,7 +812,7 @@ final class PlaybackCache {
         final MediaSource source;
         private final Track primary, secondary;
         final JSONArray subtitles, audioTracks;
-        final String audioTrack, defaultAudioId, audioLanguage, audioLabel;
+        final String audioTrack, defaultAudioId, audioLanguage, audioLabel, qualityNotice;
         final long durationMs;
         final double fps;
         final SponsorRanges sponsor;
@@ -823,6 +839,8 @@ final class PlaybackCache {
             this.nonzeroDefaultPossible = nonzeroDefaultPossible;
             this.cached = cached;
             this.prepared = prepared;
+            // A prepared local video replaces the stream selected by the resolver.
+            qualityNotice = prepared ? "" : qualityNoticeCode(media.optString("qualityNotice"));
             fallbackError = media.optJSONObject("_fallbackError");
             code = error = "";
         }
@@ -831,7 +849,7 @@ final class PlaybackCache {
             source = null;
             primary = secondary = null;
             subtitles = audioTracks = null;
-            audioTrack = defaultAudioId = audioLanguage = audioLabel = "";
+            audioTrack = defaultAudioId = audioLanguage = audioLabel = qualityNotice = "";
             durationMs = 0;
             fps = 0;
             sponsor = null;
@@ -839,6 +857,13 @@ final class PlaybackCache {
             fallbackError = null;
             this.code = code;
             this.error = error;
+        }
+
+        private static String qualityNoticeCode(String code) {
+            switch (code) {
+                case "timeout": case "unavailable": case "limited": case "rejected": return code;
+                default: return "";
+            }
         }
 
         boolean cacheable() { return primary != null && (prepared ? secondary : primary).cacheKey != null; }

@@ -59,7 +59,6 @@ final class Capabilities {
                 "display", display != null, "mode", resolution, "audio", audio,
                 "reduced_motion", !android.animation.ValueAnimator.areAnimatorsEnabled(),
                 "hdr", hdr, "codecs", codecs, "tunneled", tunnel,
-                "recommended", height == 0 ? "audio" : "video", "max_height", height, "fps", fps,
-                "recommendation", height == 0 ? "Audio only" : "Video up to " + height + "p" + fps);
+                "recommended", height == 0 ? "audio" : "video", "max_height", height, "fps", fps);
     }
 }

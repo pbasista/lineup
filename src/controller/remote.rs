@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 use crate::{
     i18n::Language,
-    library::{Library, live, number, text},
+    library::{Library, live_playback, text, youtube},
     osd::{self, CONTROL_TIMEOUT_MS, Control, Direction},
 };
 
@@ -44,12 +44,49 @@ struct TransportButtons {
     audio: bool,
     tracks: (bool, bool),
     power: bool,
+    quality: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Quality {
+    Resolution,
+    FrameRate,
+    Height(u64),
+}
+
+impl Quality {
+    fn choices(heights: &BTreeSet<u64>) -> impl DoubleEndedIterator<Item = Self> {
+        [Self::Resolution, Self::FrameRate]
+            .into_iter()
+            .chain(heights.iter().rev().copied().map(Self::Height))
+    }
+
+    fn active(settings: &Value) -> Option<Self> {
+        let height = settings["max_height"].as_u64().unwrap_or_default();
+        match (height, settings["prefer_fps"] == true) {
+            (0, false) => Some(Self::Resolution),
+            (0, true) => Some(Self::FrameRate),
+            (height, false) => Some(Self::Height(height)),
+            // A web-configured limit and FPS priority can coexist. Neither
+            // automatic row in this picker represents that combination.
+            (_, true) => None,
+        }
+    }
+
+    fn action(self) -> Value {
+        let height = match self {
+            Self::Height(height) => height,
+            _ => 0,
+        };
+        json!({"op":"settings","patch":{"max_height":height,"prefer_fps": self == Self::FrameRate}})
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Focus {
     Transport(usize),
     Track(Kind),
+    VideoQuality(Option<Quality>),
     Qr,
     Pairing,
     PhotoMusic,
@@ -76,6 +113,7 @@ impl Focus {
             Self::Transport(index) => (-1, None, CONTROLS[index]),
             Self::Track(Kind::Audio) => (-1, None, "audio_track"),
             Self::Track(Kind::Subtitle) => (-1, None, "subtitle_track"),
+            Self::VideoQuality(_) => (-1, None, "video_quality"),
             Self::Qr => (-1, None, "qr"),
             Self::Pairing => (-1, None, "pairing"),
             Self::PhotoMusic => (-1, None, "music"),
@@ -158,6 +196,7 @@ impl Focus {
         match control {
             Control::AudioTrack => Self::Track(Kind::Audio),
             Control::SubtitleTrack => Self::Track(Kind::Subtitle),
+            Control::VideoQuality => Self::VideoQuality(None),
             Control::Qr => Self::Qr,
             Control::Language => Self::Language,
             Control::Power => Self::TV_POWER,
@@ -173,7 +212,7 @@ impl Focus {
         scenes: Option<usize>,
         buttons: TransportButtons,
     ) -> Self {
-        // None means live: no seek buttons or scene column.
+        // None means live: no seek buttons or scene row.
         let live = scenes.is_none();
         let scenes = scenes.unwrap_or(0);
         let direction = Direction::from_key(key);
@@ -181,13 +220,20 @@ impl Focus {
             (
                 focus @ (Self::Transport(_)
                 | Self::Track(_)
+                | Self::VideoQuality(None)
                 | Self::Qr
                 | Self::Language
                 | Self::TvPower(_)),
                 _,
             ) if direction.is_some_and(Direction::horizontal) => {
-                let row = osd::linux_controls(live, buttons.audio, buttons.tracks, buttons.power)
-                    .map(Self::from_control);
+                let row = osd::linux_controls(
+                    live,
+                    buttons.audio,
+                    buttons.tracks,
+                    buttons.power,
+                    buttons.quality,
+                )
+                .map(Self::from_control);
                 let focus = if matches!(focus, Self::TvPower(_)) {
                     Self::TV_POWER
                 } else {
@@ -198,21 +244,67 @@ impl Focus {
             }
             (Self::Qr, "ok") => Self::Pairing,
             (Self::Pairing, "ok" | "back" | "menu") => Self::Qr,
-            (Self::Transport(_) | Self::Track(_) | Self::Language | Self::TvPower(_), "up")
-                if scenes > 0 =>
-            {
-                Self::Scene(scenes - 1)
-            }
             (
-                Self::Transport(_) | Self::Track(_) | Self::Qr | Self::Language | Self::TvPower(_),
+                Self::Transport(_)
+                | Self::Track(_)
+                | Self::VideoQuality(None)
+                | Self::Language
+                | Self::TvPower(_),
+                "up",
+            ) if scenes > 0 => Self::Scene(scenes - 1),
+            (
+                Self::Transport(_)
+                | Self::Track(_)
+                | Self::VideoQuality(None)
+                | Self::Qr
+                | Self::Language
+                | Self::TvPower(_),
                 "up" | "down",
             ) if queue > 0 => Self::Queue(current),
             (Self::Queue(i), "up" | "down") => Self::Queue(vertical(i, queue, key == "down")),
-            (Self::Scene(i), "up" | "down") => Self::Scene(vertical(i, scenes, key == "down")),
-            (Self::Queue(_) | Self::Scene(_), "left") => Self::default(),
-            (Self::Scene(_), "right") if queue > 0 => Self::Queue(current),
+            (Self::Scene(i), "left" | "right") => {
+                Self::Scene(osd::step_index(i, scenes, key == "right"))
+            }
+            (Self::Scene(_), "up") if queue > 0 => Self::Queue(current),
+            (Self::Queue(_), "left") | (Self::Scene(_), "down") => Self::default(),
             (focus, _) => focus,
         }
+    }
+
+    fn quality_action(
+        &mut self,
+        op: &str,
+        settings: &Value,
+        heights: &BTreeSet<u64>,
+    ) -> Option<Option<Value>> {
+        let Self::VideoQuality(row) = self else {
+            return None;
+        };
+        match (*row, op) {
+            (None, "ok") => {
+                let active = Quality::active(settings).unwrap_or(Quality::FrameRate);
+                *row = Some(
+                    Quality::choices(heights)
+                        .find(|&choice| choice == active)
+                        .unwrap_or(Quality::Resolution),
+                );
+            }
+            (Some(current), "up" | "down") => {
+                *row = osd::step_row(Quality::choices(heights), current, op == "down");
+            }
+            (Some(_), "left" | "back" | "menu") => *row = None,
+            (Some(_), "right") => {}
+            (Some(current), "ok") => {
+                if Quality::choices(heights).any(|choice| choice == current) {
+                    return Some(Some(current.action()));
+                }
+                // A replacement may offer a different ladder. Never apply
+                // the height that used to occupy this row on a repeated OK.
+                *row = Some(Quality::Resolution);
+            }
+            _ => return None,
+        }
+        Some(None)
     }
 
     fn photo_step(self, right: bool, music: bool, power: bool) -> Self {
@@ -358,33 +450,6 @@ impl ChannelPreview {
             });
         }
     }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) enum Previous {
-    Restart(f64),
-    Track(String),
-}
-
-pub(super) fn previous_target(
-    lib: &Library,
-    order: &Order,
-    position: f64,
-    skip_restart: bool,
-    osd: bool,
-) -> Option<Previous> {
-    let current = || lib.index().map(|index| &lib.queue[index]);
-    if !skip_restart && let Some(item) = current() {
-        let start = number(item, "start");
-        if position > start + 3. {
-            return Some(Previous::Restart(start));
-        }
-    }
-    if let Some(key) = order.previous(lib, osd) {
-        return Some(Previous::Track(key));
-    }
-    let item = current().filter(|item| !live(item))?;
-    Some(Previous::Restart(number(item, "start")))
 }
 
 impl Controller {
@@ -560,6 +625,54 @@ impl Controller {
         (audio, (tracks.0, !audio && tracks.1))
     }
 
+    fn quality_available(&self) -> bool {
+        !self.quality_heights.is_empty()
+            && !self.slides.active()
+            && self
+                .current()
+                .is_some_and(|item| youtube(item) && !live_playback(item))
+            && match self.phase {
+                Phase::Loaded => {
+                    matches!(self.player_media, PlayerMedia::Active { video: true, .. })
+                }
+                Phase::Resolving | Phase::WaitingTools | Phase::WaitingAudio => {
+                    // Hold an open drawer in place until the replacement arrives.
+                    matches!(self.focus, Focus::VideoQuality(_))
+                }
+                _ => false,
+            }
+    }
+
+    pub(super) fn clamp_quality_focus(&mut self) {
+        if let Focus::VideoQuality(Some(row)) = &mut self.focus
+            && !Quality::choices(&self.quality_heights).any(|choice| choice == *row)
+        {
+            *row = Quality::Resolution;
+        }
+    }
+
+    pub(super) fn quality_view(&self, focus: &Focus, tv: &mut Value) {
+        if !self.quality_available() {
+            return;
+        }
+        tv["quality_available"] = json!(true);
+        if let Focus::VideoQuality(Some(row)) = focus {
+            let index =
+                |choice| Quality::choices(&self.quality_heights).position(|row| row == choice);
+            let selected = Quality::active(&self.lib.settings).and_then(index);
+            tv["quality_heights"] = Value::Array(
+                self.quality_heights
+                    .iter()
+                    .rev()
+                    .copied()
+                    .map(Value::from)
+                    .collect(),
+            );
+            tv["quality_focus"] = json!(index(*row).or(selected).unwrap_or(0));
+            tv["quality_selected"] = json!(selected);
+        }
+    }
+
     pub(super) fn prefetch_highlight(&mut self, now: Instant) {
         let Some(at) = self.focus_prefetch_at else {
             return;
@@ -691,7 +804,7 @@ impl Controller {
             self.focus = Focus::Playlists(self.lib.active_playlist.clone());
             return None;
         }
-        let live = self.current().is_some_and(live);
+        let live = self.current().is_some_and(live_playback);
         if live {
             self.focus.clamp_live();
             if seeks(op) {
@@ -700,6 +813,20 @@ impl Controller {
         }
         let tracks = self.track_controls();
         let (audio, visible_tracks) = self.remote_controls(live, tracks);
+        let quality = !audio && !live && self.quality_available();
+        if matches!(self.focus, Focus::VideoQuality(_)) {
+            if !quality {
+                self.focus = Focus::MODE;
+                if op == "ok" {
+                    return None;
+                }
+            } else if let Some(action) =
+                self.focus
+                    .quality_action(op, &self.lib.settings, &self.quality_heights)
+            {
+                return action;
+            }
+        }
         self.focus.clamp_tracks(visible_tracks);
         if !audio && matches!(self.focus, Focus::Qr | Focus::Pairing) {
             self.focus = Focus::default();
@@ -709,7 +836,7 @@ impl Controller {
             || (self.focus == Focus::Pairing && matches!(op, "ok" | "menu" | "back"))
         {
             let end = (!live).then(|| {
-                // Enter the column on the screen, not at the end of a cached video.
+                // Enter the visible row, not the end of a cached video.
                 if matches!(self.focus, Focus::Scene(_)) {
                     self.player.scene_count()
                 } else {
@@ -725,6 +852,7 @@ impl Controller {
                     audio,
                     tracks: visible_tracks,
                     power,
+                    quality,
                 },
             );
             if self.focus == Focus::Pairing {
@@ -740,6 +868,7 @@ impl Controller {
                             self.focus,
                             Focus::Transport(_)
                                 | Focus::Track(_)
+                                | Focus::VideoQuality(_)
                                 | Focus::Language
                                 | Focus::TvPower(_)
                         ))
@@ -755,7 +884,8 @@ impl Controller {
                 }
                 Focus::Transport(i) => CONTROLS[i],
                 Focus::Track(kind) => return self.remote_track(kind),
-                Focus::Qr
+                Focus::VideoQuality(_)
+                | Focus::Qr
                 | Focus::Pairing
                 | Focus::PhotoMusic
                 | Focus::Playlists(_)
@@ -818,7 +948,7 @@ mod tests {
         TransportButtons {
             audio,
             tracks,
-            power: false,
+            ..TransportButtons::default()
         }
     }
 
@@ -834,68 +964,6 @@ mod tests {
         assert_eq!(cec_action("channel_up", &settings), "mute");
         assert_eq!(cec_action("channel_down", &settings), "next");
         assert_eq!(cec_action("next", &settings), "channel_up");
-    }
-
-    #[test]
-    fn previous_track_still_selects_the_prior_entry_past_the_restart_threshold() {
-        let lib = Library {
-            queue: vec![json!({"key":"first"}), json!({"key":"second","start":20})].into(),
-            current: Some("second".into()),
-            ..Library::default()
-        };
-        let order = Order::default();
-        let empty = json!({});
-        let mapped = json!({"channel_down":"previous_track"});
-        for (key, map, expected) in [
-            ("channel_down", &mapped, Previous::Track("first".into())),
-            ("previous", &empty, Previous::Restart(20.)),
-        ] {
-            let command = osd::playback_command(cec_action(key, map), false);
-            assert_eq!(command["op"], "previous");
-            assert_eq!(
-                previous_target(&lib, &order, 24., command["skip_restart"] == true, false),
-                Some(expected)
-            );
-        }
-        assert_eq!(
-            previous_target(&lib, &order, 23., false, false),
-            Some(Previous::Track("first".into()))
-        );
-    }
-
-    #[test]
-    fn osd_previous_wraps_without_overriding_the_restart_threshold() {
-        let mut lib = Library {
-            queue: vec![
-                json!({"key":"first","start":10}),
-                json!({"key":"last-playable"}),
-                json!({"key":"private","status":"private"}),
-            ]
-            .into(),
-            current: Some("first".into()),
-            ..Library::default()
-        };
-        let order = Order::default();
-        assert_eq!(
-            previous_target(&lib, &order, 13., false, true),
-            Some(Previous::Track("last-playable".into()))
-        );
-        assert_eq!(
-            previous_target(&lib, &order, 14., false, true),
-            Some(Previous::Restart(10.))
-        );
-        assert_eq!(
-            previous_target(&lib, &order, 13., false, false),
-            Some(Previous::Restart(10.))
-        );
-        lib.queue.truncate(1);
-        assert_eq!(
-            previous_target(&lib, &order, 13., false, true),
-            Some(Previous::Restart(10.))
-        );
-        lib.queue.clear();
-        lib.current = None;
-        assert_eq!(previous_target(&lib, &order, 0., false, true), None);
     }
 
     #[test]
@@ -1048,10 +1116,10 @@ mod tests {
             ("left", (-1, None, "previous")),
             ("left", (-1, None, "playlists")),
             ("up", (-1, Some(1), "toggle")),
-            ("up", (-1, Some(0), "toggle")),
-            ("up", (-1, Some(1), "toggle")),
-            ("down", (-1, Some(0), "toggle")),
-            ("right", (4, None, "toggle")),
+            ("left", (-1, Some(0), "toggle")),
+            ("left", (-1, Some(1), "toggle")),
+            ("right", (-1, Some(0), "toggle")),
+            ("up", (4, None, "toggle")),
             ("down", (5, None, "toggle")),
             ("down", (0, None, "toggle")),
             ("up", (5, None, "toggle")),
@@ -1118,6 +1186,47 @@ mod tests {
                 Focus::Qr
             );
         }
+    }
+
+    #[test]
+    fn quality_uses_main_video_row_and_keeps_cursor_on_the_selected_height() {
+        let video = TransportButtons {
+            quality: true,
+            ..TransportButtons::default()
+        };
+        let mut focus = Focus::MODE.navigate("right", 0, 0, Some(0), video);
+        for (scenes, audio, expected) in
+            [(None, false, Focus::Language), (Some(0), true, Focus::Qr)]
+        {
+            let buttons = TransportButtons { audio, ..video };
+            assert_eq!(
+                Focus::MODE.navigate("right", 0, 0, scenes, buttons),
+                expected
+            );
+        }
+        let settings = json!({"prefer_fps": true, "max_height": 0});
+        let mut heights = BTreeSet::from([720, 1080]);
+        assert_eq!(focus.quality_action("ok", &settings, &heights), Some(None));
+        assert_eq!(focus, Focus::VideoQuality(Some(Quality::FrameRate)));
+        focus.quality_action("down", &settings, &heights);
+        focus.quality_action("down", &settings, &heights);
+        heights.insert(480);
+        assert_eq!(
+            focus
+                .quality_action("ok", &settings, &heights)
+                .flatten()
+                .unwrap()["patch"],
+            json!({"max_height":720, "prefer_fps":false})
+        );
+        assert_eq!(focus, Focus::VideoQuality(Some(Quality::Height(720))));
+        heights.remove(&720);
+        assert_eq!(focus.quality_action("ok", &settings, &heights), Some(None));
+        assert_eq!(focus, Focus::VideoQuality(Some(Quality::Resolution)));
+        focus.quality_action("back", &settings, &heights);
+        assert_eq!(
+            focus.navigate("right", 0, 0, Some(0), video),
+            Focus::Language
+        );
     }
 
     #[test]
@@ -1292,7 +1401,7 @@ mod tests {
         );
         assert_eq!(
             focus.slideshow_action("previous_track", true, true, true),
-            Some(json!({"op":"previous","skip_restart":true}))
+            Some(json!({"op":"previous"}))
         );
 
         let mut focus = Focus::default();
@@ -1307,24 +1416,24 @@ mod tests {
     fn long_scene_history_scrolls_to_both_ends_and_back_to_transport() {
         let mut focus = Focus::default();
         let controls = transport(true, (false, false));
-        for index in (0..24).rev() {
-            focus = focus.navigate("up", 1, 2, Some(24), controls);
-            assert_eq!(focus, Focus::Scene(index));
-        }
         focus = focus.navigate("up", 1, 2, Some(24), controls);
+        for index in (0..24).rev() {
+            assert_eq!(focus, Focus::Scene(index));
+            focus = focus.navigate("left", 1, 2, Some(24), controls);
+        }
         assert_eq!(focus, Focus::Scene(23));
         for index in 0..24 {
-            focus = focus.navigate("down", 1, 2, Some(24), controls);
+            focus = focus.navigate("right", 1, 2, Some(24), controls);
             assert_eq!(focus, Focus::Scene(index));
         }
         assert_eq!(
-            focus.navigate("left", 1, 2, Some(24), controls),
+            focus.navigate("down", 1, 2, Some(24), controls),
             Focus::default()
         );
     }
 
     #[test]
-    fn vertical_arrows_stay_on_a_single_row_and_skip_empty_columns() {
+    fn arrows_wrap_a_single_item_and_skip_empty_lists() {
         let controls = TransportButtons::default();
         assert_eq!(Focus::default().view().2, "toggle");
         for key in ["up", "down"] {
@@ -1336,6 +1445,8 @@ mod tests {
                 Focus::Queue(0).navigate(key, 0, 1, Some(1), controls),
                 Focus::Queue(0)
             );
+        }
+        for key in ["left", "right"] {
             assert_eq!(
                 Focus::Scene(0).navigate(key, 0, 1, Some(1), controls),
                 Focus::Scene(0)

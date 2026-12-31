@@ -55,28 +55,37 @@ fn is_local(item: &Value) -> bool {
 }
 
 fn prepared_video_matches_policy(
-    width: i32,
     height: i32,
     fps: f64,
     max_height: i32,
+    minimum_height: i32,
     minimum_fps: f64,
 ) -> bool {
-    (!(1..3840).contains(&max_height) || height <= max_height && width <= 2 * max_height)
-        && crate::youtube_policy::nominal_fps(fps)
-            >= crate::youtube_policy::nominal_fps(minimum_fps)
+    if max_height > 0 {
+        height >= minimum_height && height <= max_height
+    } else {
+        crate::youtube_policy::nominal_fps(fps) >= crate::youtube_policy::nominal_fps(minimum_fps)
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lineup_tv_PreparedHdr_nativeMatchesPolicy(
     _: JNIEnv,
     _: JClass,
-    width: jint,
     height: jint,
     fps: jni::sys::jfloat,
     max_height: jint,
+    minimum_height: jint,
     minimum_fps: jni::sys::jdouble,
 ) -> jboolean {
-    prepared_video_matches_policy(width, height, f64::from(fps), max_height, minimum_fps).into()
+    prepared_video_matches_policy(
+        height,
+        f64::from(fps),
+        max_height,
+        minimum_height,
+        minimum_fps,
+    )
+    .into()
 }
 
 fn source_settings_match(left: &Value, right: &Value) -> bool {
@@ -342,11 +351,18 @@ mod tests {
 
     #[test]
     fn frame_rate_priority_does_not_let_prepared_hdr_override_faster_video_or_the_cap() {
-        assert!(!prepared_video_matches_policy(3840, 2160, 30.0, 0, 59.94));
-        assert!(prepared_video_matches_policy(3840, 2160, 59.94, 0, 60.0));
-        assert!(!prepared_video_matches_policy(3840, 2160, 60.0, 1080, 60.0));
+        assert!(!prepared_video_matches_policy(2160, 30.0, 0, 0, 59.94));
+        assert!(prepared_video_matches_policy(2160, 59.94, 0, 0, 60.0));
+        assert!(!prepared_video_matches_policy(2160, 60.0, 1080, 0, 60.0));
         // With no playable online/cache source, keep the slower local track.
-        assert!(prepared_video_matches_policy(3840, 2160, 30.0, 0, 0.0));
+        assert!(prepared_video_matches_policy(2160, 30.0, 0, 0, 0.0));
+    }
+
+    #[test]
+    fn explicit_cap_prioritizes_prepared_height_over_frame_rate() {
+        assert!(!prepared_video_matches_policy(1080, 60.0, 2160, 1440, 0.0));
+        assert!(prepared_video_matches_policy(1440, 30.0, 2160, 1440, 60.0));
+        assert!(prepared_video_matches_policy(1080, 30.0, 2160, 0, 0.0));
     }
 
     #[test]
@@ -377,6 +393,29 @@ mod tests {
             flags,
             REPLACE | PRESERVE_POSITION | CURRENT_SDR | REPLACE_NEXT | NEXT_SDR,
         );
+    }
+
+    #[test]
+    fn promoting_the_last_copy_of_the_same_video_does_not_keep_or_repeat_it() {
+        let first = json!({"key":"first","id":"abcdefghijk","resume":12});
+        let last = json!({"key":"last","id":"abcdefghijk","resume":24});
+        let plan = json!({"current":last,"repeat":"off"});
+        let flags = plan_policy(
+            &plan,
+            Entry {
+                item: &first,
+                mode: "video",
+                sdr: false,
+                failed: false,
+            },
+            Entry {
+                item: &last,
+                mode: "video",
+                sdr: false,
+                failed: false,
+            },
+        );
+        assert_eq!(flags, REPLACE | PROMOTE);
     }
 
     #[test]

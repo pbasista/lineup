@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{StatusCode, header};
@@ -7,6 +7,10 @@ use url::Url;
 
 use super::{Link, extract::Terminal, item, network, subtitles, youtube::policy};
 use policy::{AudioIdentity, Codec, TextStyle};
+
+// A configured resolution is a cap with an exact tier preferred when present.
+// Keep this bit outside the decoder evidence score used by the cache.
+const EXACT_HEIGHT: u8 = 1 << 7;
 
 fn integer(value: &Value) -> u64 {
     value.as_u64().unwrap_or_default()
@@ -243,8 +247,9 @@ impl VideoLimit {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct VideoRank {
-    // Zero for the default ordering, so frame rate doesn't affect its tie breaks.
-    pub(crate) frame_rate: u32,
+    // Compare the selected video goal before soft audio preferences and
+    // decoder evidence. Zero leaves the default ordering unchanged.
+    pub(crate) preference: u32,
     priority: u8,
     height: u64,
     width: u64,
@@ -290,6 +295,7 @@ pub(crate) struct VideoPolicy {
     display_refresh: Option<f64>,
     fallback_limit: Option<VideoLimit>,
     prefer_fps: bool,
+    target_height: u64,
 }
 
 impl VideoPolicy {
@@ -300,6 +306,14 @@ impl VideoPolicy {
     }
 
     pub(crate) fn new(settings: &Value, device: &Value) -> Option<Self> {
+        Self::with_height(settings, device, integer(&settings["max_height"]))
+    }
+
+    pub(crate) fn uncapped(settings: &Value, device: &Value) -> Option<Self> {
+        Self::with_height(settings, device, 0)
+    }
+
+    fn with_height(settings: &Value, device: &Value, target_height: u64) -> Option<Self> {
         if !Self::requested(settings, device) {
             return None;
         }
@@ -312,8 +326,7 @@ impl VideoPolicy {
             height: 720,
             fps: 30.0,
         });
-        let ceiling =
-            cap(integer(&settings["max_height"])).min(cap(integer(&device["display_height"])));
+        let ceiling = cap(target_height).min(cap(integer(&device["display_height"])));
         let height = ceiling.min(cap(integer(&device["max_height"])));
         let estimate = VideoLimit {
             height: if height == u64::MAX { 480 } else { height },
@@ -394,6 +407,7 @@ impl VideoPolicy {
             display_refresh: device["display_refresh"].as_f64().filter(|n| *n > 0.0),
             fallback_limit,
             prefer_fps: settings["prefer_fps"] == true,
+            target_height,
         };
         // Keep height and frame rate from the same trial. For example, 1080p30
         // and 720p60 are separate limits; neither demonstrates 1080p60.
@@ -466,7 +480,8 @@ impl VideoPolicy {
             Evidence::VerifiedHardware | Evidence::VerifiedSoftware
         ) && height >= 720
             && fps > 30.001;
-        Some(2 * evidence as u8 + u8::from(smooth))
+        let exact = !self.prefer_fps && height != 0 && height == self.target_height;
+        Some((2 * evidence as u8 + u8::from(smooth)) | if exact { EXACT_HEIGHT } else { 0 })
     }
 
     pub(crate) fn scene_codec(raw_codec: &str) -> bool {
@@ -490,14 +505,14 @@ impl VideoPolicy {
         priority: u8,
         prefer_fps: bool,
     ) -> VideoRank {
-        let frame_rate = if prefer_fps {
+        let preference = if prefer_fps {
             nominal_frame_rate(fps)
         } else {
-            0
+            u32::from(priority & EXACT_HEIGHT != 0)
         };
         VideoRank {
-            frame_rate,
-            priority,
+            preference,
+            priority: priority & !EXACT_HEIGHT,
             height,
             width,
             fps: if prefer_fps { 0 } else { (fps * 1000.0) as u32 },
@@ -522,6 +537,12 @@ impl VideoPolicy {
             self.track_priority(track)?,
             self.prefer_fps,
         ))
+    }
+
+    pub(crate) fn exact_height(&self, track: &Value) -> bool {
+        !self.prefer_fps
+            && self.target_height > 0
+            && integer(&track["height"]) == self.target_height
     }
 
     fn choice(&self, format: &Format) -> Option<(VideoRank, bool, u64)> {
@@ -551,6 +572,38 @@ fn formats(info: &Value) -> &[Value] {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+pub(super) fn video_heights(
+    info: &Value,
+    settings: &Value,
+    policy: &VideoPolicy,
+    heights: &mut BTreeSet<u64>,
+) {
+    let formats = formats(info);
+    let requested = requested_audio(settings);
+    let audio: Vec<_> = separate_audio(formats)
+        .filter(|format| requested.is_none_or(|id| identity(format).id() == id))
+        .collect();
+    for video in formats
+        .iter()
+        .filter(|format| format["vcodec"] != "none")
+        .filter_map(Format::new)
+    {
+        if video.height <= 8640
+            && !heights.contains(&video.height)
+            && policy
+                .priority(video.vcodec, video.height, video.width(), video.fps)
+                .is_some()
+            && match video.kind {
+                Kind::Combined => requested.is_none(),
+                Kind::Video => audio.iter().any(|audio| compatible_headers(&video, audio)),
+                Kind::Audio => false,
+            }
+        {
+            heights.insert(video.height);
+        }
+    }
 }
 
 fn separate_audio(formats: &[Value]) -> impl Iterator<Item = Format<'_>> {
@@ -639,6 +692,85 @@ impl std::fmt::Display for AudioTrackUnavailable {
 
 impl std::error::Error for AudioTrackUnavailable {}
 
+pub(super) fn select_live(
+    link: &Link,
+    info: &Value,
+    policy: Option<&VideoPolicy>,
+) -> Result<Value> {
+    ensure!(super::public_live(info), Terminal::RESTRICTED);
+    let mut video = None;
+    let mut audio = None;
+    for format in formats(info) {
+        let Some(url) = policy::live_hls_url(format).and_then(network::live_playlist_url) else {
+            continue;
+        };
+        let Some(id) = format["format_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 96)
+        else {
+            continue;
+        };
+        let vcodec = format["vcodec"].as_str().unwrap_or_default();
+        let height = integer(&format["height"]);
+        let acodec = match format["acodec"].as_str() {
+            Some(codec) if policy::audio_codec(codec) == Some("aac") => codec,
+            None if vcodec == "none" && matches!(id, "233" | "234") => "aac",
+            _ => continue,
+        };
+        let kind = match vcodec {
+            "none" => Kind::Audio,
+            v if h264_codec(v)
+                && sdr_profile(v)
+                && height > 0
+                && matches!(format["dynamic_range"].as_str(), None | Some("SDR")) =>
+            {
+                Kind::Combined
+            }
+            _ => continue,
+        };
+        let bitrate = positive(&format["abr"]).max(positive(&format["tbr"]));
+        let format = Format {
+            info: format,
+            url,
+            kind,
+            vcodec,
+            acodec,
+            height,
+            fps: positive(&format["fps"]),
+            bitrate,
+        };
+        if format.kind == Kind::Combined
+            && let Some(rank) = policy.and_then(|policy| policy.choice(&format))
+            && video.as_ref().is_none_or(|(best, _)| rank > *best)
+        {
+            video = Some((rank, format));
+        } else {
+            // Prefer a real audio-only rendition; use the smallest muxed
+            // rendition when YouTube does not provide one.
+            let rank = if format.kind == Kind::Audio {
+                (true, 0, bitrate as u64)
+            } else {
+                (false, u64::MAX - height, u64::MAX - bitrate as u64)
+            };
+            if audio.as_ref().is_none_or(|(best, _)| rank > *best) {
+                audio = Some((rank, format));
+            }
+        }
+    }
+    let audio_only = video.is_none();
+    let selected = video
+        .map(|(_, f)| f)
+        .or_else(|| audio.map(|(_, f)| f))
+        .ok_or(Terminal::LIVE_UNAVAILABLE)?;
+    let mut track = selected.track(false);
+    track["protocol"] = "hls".into();
+    track["audio_codec"] = selected.acodec.into();
+    Ok(json!({
+        "live": true, "live_kind": "hls", "live_audio_only": audio_only, "duration": 0,
+        "item": item(&link.id, info, 0.), "video": track,
+    }))
+}
+
 pub(super) fn select(
     link: &Link,
     info: &Value,
@@ -646,10 +778,7 @@ pub(super) fn select(
     display: bool,
     policy: Option<&VideoPolicy>,
 ) -> Result<Value> {
-    let live = matches!(
-        info["live_status"].as_str(),
-        Some("is_live" | "is_upcoming" | "post_live")
-    );
+    ensure!(policy::on_demand(info), Terminal::LIVE_UNAVAILABLE);
     let formats = formats(info);
     let requested = requested_audio(settings);
     let preferences = audio_preferences(settings);
@@ -684,7 +813,7 @@ pub(super) fn select(
     let wants_video = policy.is_some();
     if let Some(policy) = policy {
         let mut best = None;
-        let rank = |audio, quality: (VideoRank, bool, u64)| (quality.0.frame_rate, audio, quality);
+        let rank = |audio, quality: (VideoRank, bool, u64)| (quality.0.preference, audio, quality);
         for format in formats
             .iter()
             .filter(|f| f["vcodec"] != "none")
@@ -739,17 +868,12 @@ pub(super) fn select(
         }
     }
     if video.is_none() && audio.is_none() {
-        if live {
-            bail!(
-                "YouTube has not provided a compatible direct stream for this live or upcoming item"
-            );
-        }
         if wants_video {
             bail!("No compatible YouTube video or audio stream is available");
         }
         bail!("No compatible YouTube audio-only stream is available");
     }
-    let scene_mode = display && video.is_none() && !live && settings["scenes"] != "artwork";
+    let scene_mode = display && video.is_none() && settings["scenes"] != "artwork";
     let mut boards = Vec::new();
     let mut preview = None;
     if scene_mode {
@@ -782,7 +906,7 @@ pub(super) fn select(
         None
     };
     let audio = audio.map(|(f, _, _)| {
-        let mut track = f.track(!live);
+        let mut track = f.track(true);
         let identity = identity(f);
         let label = identity.label();
         if label != "Audio" {
@@ -801,7 +925,7 @@ pub(super) fn select(
         track
     });
     let mut media = json!({"item": item(&link.id, info, link.start),
-        "video": video.as_ref().map(|f| f.track(!live)),
+        "video": video.as_ref().map(|f| f.track(true)),
         "audio": audio,
         "storyboards": boards, "preview_url": preview.as_ref().map(|f| f.url.as_str()),
         "preview_headers": preview.map(|f| headers(&f.info["http_headers"])),
@@ -919,6 +1043,107 @@ mod tests {
     }
 
     #[test]
+    fn youtube_live_selects_capped_muxed_video_or_safe_audio() {
+        let (link, _, device) = example();
+        let format = |id, height, video, audio| {
+            json!({"format_id":id,"height":height,"width":height * 16 / 9,"fps":30,
+                "vcodec":video,"acodec":audio,"protocol":"m3u8_native",
+                "url":format!("https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/{id}/file/index.m3u8")})
+        };
+        let mut drm = format("drm", 480, "avc1.4d401f", "mp4a.40.2");
+        drm["has_drm"] = true.into();
+        let mut from_start = format("dvr", 480, "avc1.4d401f", "mp4a.40.2");
+        from_start["is_from_start"] = true.into();
+        let info = json!({"availability":"public","live_status":"is_live","formats":[
+            drm, from_start,
+            format("95", 720, "avc1.4d401f", "mp4a.40.2"),
+            format("94", 480, "avc1.4d401f", "none"),
+            format("93", 360, "avc1.4d401f", "mp4a.40.2"),
+            format("91", 144, "avc1.4d401f", "mp4a.40.2"),
+            {"format_id":"234", "vcodec":"none", "protocol":"m3u8_native",
+                "url":"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/file/index.m3u8"},
+        ]});
+        let policy = VideoPolicy::new(&json!({"max_height":480}), &device).unwrap();
+        let video = select_live(&link, &info, Some(&policy)).unwrap();
+        assert_eq!(video["video"]["format"], "93");
+        assert_eq!(video["video"]["cacheable"], false);
+        assert_eq!(video["live_audio_only"], false);
+        let audio = select_live(&link, &info, None).unwrap();
+        assert_eq!(audio["video"]["format"], "234");
+        assert_eq!(audio["live_audio_only"], true);
+
+        let mut no_audio = info.clone();
+        no_audio["formats"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            select_live(&link, &no_audio, None).unwrap()["video"]["format"],
+            "91"
+        );
+        for (field, value) in [("has_drm", json!(true)), ("age_limit", json!(18))] {
+            let mut denied = info.clone();
+            denied[field] = value;
+            assert!(select_live(&link, &denied, None).is_err());
+        }
+        for (status, availability) in [
+            ("is_live", "needs_auth"),
+            ("is_live", ""),
+            ("is_upcoming", "public"),
+            ("post_live", "public"),
+        ] {
+            let mut denied = info.clone();
+            denied["live_status"] = status.into();
+            denied["availability"] = availability.into();
+            assert!(select_live(&link, &denied, None).is_err());
+        }
+    }
+
+    #[test]
+    fn video_quality_lists_only_playable_sdr_heights_and_prefers_an_explicit_tier() {
+        let (link, mut info, _) = example();
+        let formats = info["formats"].as_array_mut().unwrap();
+        let mut tall = formats[4].clone();
+        tall["format_id"] = json!("tall");
+        tall["height"] = json!(1080);
+        formats.push(tall.clone());
+        tall["format_id"] = json!("hdr");
+        tall["height"] = json!(960);
+        tall["dynamic_range"] = json!("HDR10");
+        formats.push(tall.clone());
+        tall["format_id"] = json!("unpaired");
+        tall["height"] = json!(864);
+        tall["dynamic_range"] = json!("SDR");
+        tall["http_headers"]["User-Agent"] = json!("Incompatible");
+        formats.push(tall);
+        let device = json!({
+            "display":true, "display_height":1080, "recommended":"video", "tested":true,
+            "codecs":[
+                {"name":"h264","status":"verified","hardware":true,"height":720,"fps":30},
+                {"name":"vp9","status":"verified","hardware":false,"height":1080,"fps":30}
+            ]
+        });
+        let capped = json!({"max_height":720});
+        let policy = VideoPolicy::uncapped(&capped, &device).unwrap();
+        let mut heights = BTreeSet::new();
+        video_heights(&info, &capped, &policy, &mut heights);
+        assert_eq!(heights, BTreeSet::from([144, 360, 480, 720, 1080]));
+
+        let audio_id = tracks(&info, &link.id)["audio"][0]["id"].clone();
+        heights.clear();
+        video_heights(
+            &info,
+            &json!({"audio_track":audio_id}),
+            &policy,
+            &mut heights,
+        );
+        assert_eq!(heights, BTreeSet::from([144, 480, 720, 1080]));
+
+        let auto = select(&link, &info, &Value::Null, &device).unwrap();
+        assert_eq!(auto["video"]["height"], 720);
+        let selected = select(&link, &info, &json!({"max_height":1080}), &device).unwrap();
+        assert_eq!(selected["video"]["format"], "tall");
+        assert_eq!(selected["audio"]["format"], "140");
+    }
+
+    #[test]
     fn selects_rate_limited_separate_video_and_exact_size_with_safe_headers() {
         let (link, info, device) = example();
         let output = select(&link, &info, &json!({"mode":"auto"}), &device).unwrap();
@@ -939,8 +1164,8 @@ mod tests {
             &device,
         )
         .unwrap();
-        assert_eq!(capped["video"]["format"], "18");
-        assert!(capped["audio"].is_null());
+        assert_eq!(capped["video"]["height"], 480);
+        assert_eq!(capped["audio"]["format"], "140");
     }
 
     #[test]

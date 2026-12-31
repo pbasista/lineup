@@ -130,14 +130,22 @@ fn decoder_blocker(proc: &Path, exe: &Path, self_pid: u32) -> Option<String> {
         if let Some(comm) = linux::text(path.join("comm")).filter(|comm| player_name(comm, exe)) {
             let zombie = linux::text(path.join("stat"))
                 .and_then(|stat| {
-                    stat.rsplit_once(") ").map(|(_, rest)| rest.starts_with("Z "))
+                    stat.rsplit_once(") ")
+                        .map(|(_, rest)| rest.starts_with("Z "))
                 })
                 .unwrap_or(false);
             if !zombie {
-                return Some(format!("player or controller {} is running", comm.escape_debug()));
+                return Some(format!(
+                    "player or controller {} is running",
+                    comm.escape_debug()
+                ));
             }
         }
-        for fd in fs::read_dir(path.join("fd")).into_iter().flatten().flatten() {
+        for fd in fs::read_dir(path.join("fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             if expired() {
                 return timed_out();
             }
@@ -247,7 +255,10 @@ fn rendering(report: &mut String) {
             report,
             "  DRM {}: connected, {}; {node:?}: {}",
             name.escape_debug(),
-            enabled.as_deref().unwrap_or("enable state unknown").escape_debug(),
+            enabled
+                .as_deref()
+                .unwrap_or("enable state unknown")
+                .escape_debug(),
             node_access(&node),
         )
         .unwrap();
@@ -314,7 +325,9 @@ fn hdmi_audio(report: &mut String, devices: &[Value]) {
 }
 
 fn field<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
-    row[key].as_str().filter(|s| !matches!(*s, "" | "no" | "null"))
+    row[key]
+        .as_str()
+        .filter(|s| !matches!(*s, "" | "no" | "null"))
 }
 
 fn last_observed<'a>(history: &'a [Value], backend: &str) -> Option<&'a Value> {
@@ -334,7 +347,8 @@ fn history(report: &mut String) {
     if video.is_none() && audio.is_none() {
         return;
     }
-    report.push_str("Previous Playback Tests (historical; not checked against the current setup):\n");
+    report
+        .push_str("Previous Playback Tests (historical; not checked against the current setup):\n");
     if let Some(row) = video {
         writeln!(
             report,
@@ -407,7 +421,11 @@ mod tests {
         }
         assert_eq!(
             connected_drm(drm.path()),
-            vec![(2, "card2-HDMI-A-1".into(), drm.path().join("card2-HDMI-A-1"))]
+            vec![(
+                2,
+                "card2-HDMI-A-1".into(),
+                drm.path().join("card2-HDMI-A-1")
+            )]
         );
         Ok(())
     }

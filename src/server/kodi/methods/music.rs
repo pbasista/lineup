@@ -1,14 +1,14 @@
 use serde_json::{Map, Value, json};
 
-use super::{
-    Params, RpcError, RpcResult, View,
-    files::{Sort, Target, clean_label},
-    view,
-};
 use super::super::backend::{
     KodiMusicSelection, WebState,
     catalog::{Playlist, playlists},
     linux_only, music, number, text,
+};
+use super::{
+    Params, RpcError, RpcResult, View,
+    files::{Sort, Target, clean_label},
+    view,
 };
 
 // Fixed FNV-1a, not Rust's version-dependent default hash. Keys cannot contain

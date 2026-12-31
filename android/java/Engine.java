@@ -33,6 +33,7 @@ import androidx.media3.common.text.Cue;
 import androidx.media3.common.text.CueGroup;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.HttpDataSource.HttpDataSourceException;
+import androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException;
 import androidx.media3.exoplayer.DecoderCounters;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.ExoPlaybackException;
@@ -44,6 +45,7 @@ import androidx.media3.exoplayer.source.LoadEventInfo;
 import androidx.media3.exoplayer.source.MediaLoadData;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.function.Consumer;
@@ -57,6 +59,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         View.OnAttachStateChangeListener, SurfaceHolder.Callback {
     interface Host {
         void event(JSONObject event);
+        void tracksChanged();
         void videoOutputChanged();
         boolean deferVideoFocusLoss();
         Runnable resolve(JSONObject item, String mode, Resolver.VideoRange range, boolean next, Consumer<JSONObject> onResult);
@@ -114,7 +117,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
     private TrackLookup trackLookup;
     private CaptionReload captionReload;
     private PlaybackRenderers.TunnelRestart handledTunnelRestart;
-    private boolean wanted, audioOnly, tunnelAllowed, released, preloadEnabled, correctWhitePoint;
+    private boolean wanted, audioOnly, tunnelAllowed, released, preloadEnabled, correctWhitePoint, repeatOne;
     private boolean surfaceReady, surfaceReset, surfaceRetried, surfaceFrameWatch, preparePending;
     private boolean standbyPaused;
     private long surfaceGeneration, surfaceCreatedMs, surfaceLostMs, acceptFrameFromMs;
@@ -125,6 +128,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
     private float osdRefresh;
     private long serial;
     private DecoderCounters videoCounters;
+    private VideoFrameMetadataListener liveFrames;
     private long queued, rendered, dropped, skipped, underruns, stalls, transitions;
 
     Engine(Context context, FrameLayout root, Host host, boolean tunnelAllowed) {
@@ -231,7 +235,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         if (!preparePending || !recoveringLostTunnel()) clearSurfaceRecovery();
         Entry entry = current;
         int state = player.getPlaybackState();
-        if (legacyTv && tunnelAllowed && !audioOnly && isInstalled(entry) && !entry.finished
+        if (legacyTv && allowTunnel() && isInstalled(entry) && !entry.live() && !entry.finished
                 && (tunneled() || entry.wasTunneled || state == Player.STATE_BUFFERING)
                 && state != Player.STATE_IDLE && state != Player.STATE_ENDED) {
             surfaceRecovery = entry;
@@ -240,8 +244,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                     + " positionMs=" + position() + " wanted=" + wanted + " track=" + audioOutput.trackId());
             main.postDelayed(surfaceLossTimeout, SURFACE_BLIP_MS);
         }
-        // Never let audio advance the legacy video cursor while its display target is absent.
-        if (legacyTv && !audioOnly) player.setPlayWhenReady(false);
+        if (waitingForVideoSurface()) applyPlayWhenReady();
         player.clearVideoSurfaceView(surface);
     }
 
@@ -283,7 +286,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 + " reason=" + reason + " positionMs=" + position()
                 + " wanted=" + wanted + " oldTrack=" + audioOutput.trackId());
         player.setPlayWhenReady(false);
-        if (legacyTv && tunnelAllowed && !audioOnly) {
+        if (legacyTv && allowTunnel()) {
             long epoch = expectedFrameEpoch = ++nextFrameEpoch;
             player.createMessage((type, payload) -> renderers.expectTunnelFrame(epoch)).send();
         }
@@ -298,7 +301,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         clearSurfaceRecovery();
         current.frameSurface = 0;
         restartPositionMs = targetMs == C.TIME_END_OF_SOURCE ? position() : targetMs;
-        if (legacyTv && tunnelAllowed && !audioOnly) surfaceRecovery = current;
+        if (legacyTv && allowTunnel()) surfaceRecovery = current;
         clearCaptions();
         stopForSurfaceReset(reason);
         if (targetMs != C.TIME_END_OF_SOURCE) player.seekTo(index, targetMs);
@@ -309,8 +312,12 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
     private void maybeRestartTunnel(boolean automaticTransition) {
         PlaybackRenderers.TunnelRestart restart = renderers.tunnelRestart();
         if (restart == null || restart == handledTunnelRestart || released || !isInstalled(current)
-                || current.finished || current.failed || !tunnelAllowed || audioOnly
+                || current.finished || current.failed || !allowTunnel()
                 || player.getPlaybackState() == Player.STATE_IDLE) return;
+        if (current.live()) {
+            if (restart.slot.equals(current.sourceId)) fallbackFromTunnel(current, "incompatible-tunnel-format");
+            return;
+        }
         // The renderer reads ahead. Finish playing the old item, then start the successor
         // using a new A/V pair. If the successor was removed, recover the still-current item.
         if (next != null && restart.slot.equals(next.sourceId) && !restart.slot.equals(current.sourceId)) return;
@@ -339,8 +346,11 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         if (watch) {
             // An exact VP9 seek can fill the tunnel with a GOP of preroll before its first
             // presentable frame. The old MediaCodec API has no tunneled decode-only flag.
-            long cursor = restartPositionMs == C.TIME_UNSET ? position() : restartPositionMs;
-            long prerollMs = surfaceUsesVp9() ? Math.min(cursor, VP9_SEEK_PREROLL_MS) : 0;
+            long prerollMs = 0;
+            if (!current.live() && surfaceUsesVp9()) {
+                long cursor = restartPositionMs == C.TIME_UNSET ? position() : restartPositionMs;
+                prerollMs = Math.min(cursor, VP9_SEEK_PREROLL_MS);
+            }
             main.postDelayed(surfaceFrameTimeout, SURFACE_FRAME_TIMEOUT_MS + prerollMs);
         } else {
             main.removeCallbacks(surfaceFrameTimeout);
@@ -350,6 +360,10 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
     private void checkSurfaceFrame() {
         surfaceFrameWatch = false;
         if (!waitingForTunnelFrame()) return;
+        if (current.live()) {
+            fallbackFromTunnel(current, "no-frame");
+            return;
+        }
         long cursor = restartPositionMs == C.TIME_UNSET ? position() : restartPositionMs;
         if (videoCounters != null) videoCounters.ensureUpdated();
         Log.w(TAG, "surface-no-frame slot=" + surfaceRecovery.sourceId + " surface=" + surfaceGeneration
@@ -438,34 +452,51 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 previousNext != null && previousNext.range.isSdr(), previousNext != null && previousNext.failed);
         boolean replace = (decision & REPLACE) != 0;
         if (replace) {
-            long resume = (decision & PRESERVE_POSITION) != 0
-                    ? (current.pendingSeek >= 0 ? current.pendingSeek : position()) : ms(item.optDouble("resume", 0));
+            boolean preservePosition = (decision & PRESERVE_POSITION) != 0;
+            long resume = preservePosition && !previous.live()
+                    ? (isInstalled(previous) ? Math.max(0, player.getCurrentPosition()) : previous.startMs)
+                    : ms(item.optDouble("resume", 0));
+            // An unconsumed seek is not an ordinary resume: in particular, a seek to zero
+            // must still bypass opening sponsor skips after another source replacement.
+            long pendingSeek = preservePosition && !previous.live() ? previous.pendingSeek : -1;
             Entry candidate = (decision & PROMOTE) != 0 ? next : new Entry(item, mode,
                     (decision & PROBE_HDR) != 0 ? Resolver.VideoRange.PROBE_HDR
                     : (decision & CURRENT_SDR) != 0 ? Resolver.VideoRange.SDR : Resolver.VideoRange.AUTO);
             cancelCaptionReload();
             if (lookupFor(candidate) == null) clearTrackLookup();
+            if (previous == null || !previous.key.equals(candidate.key)) {
+                subtitleTrackId = subtitleLanguage = "";
+            }
+            if (previous != null && previous.key.equals(candidate.key) && previous.youtubeLive()
+                    && candidate.resolvedYoutubeLive == null) {
+                candidate.youtubeLive = true;
+            }
             current = candidate;
-            current.startMs = resume;
+            current.startMs = current.live() ? 0 : resume;
+            current.pendingSeek = current.live() ? -1 : pendingSeek;
+            if (preservePosition) current.videoOptions = previous.videoOptions;
             if (next == candidate) next = null;
             clearCaptions();
             embeddedAudioId = "";
         }
         boolean selectedAudioOnly = "audio".equals(mode);
-        if (audioOnly != selectedAudioOnly || replace) {
+        if (audioOnly != selectedAudioOnly) {
             audioOnly = selectedAudioOnly;
-            configureTracks();
+            if (!replace) configureTracks();
         }
         surface.setVisibility(audioOnly ? View.INVISIBLE : View.VISIBLE);
-        player.setRepeatMode((decision & REPEAT_ONE) != 0 ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
+        repeatOne = (decision & REPEAT_ONE) != 0;
+        updateRepeat();
         if ((decision & REPLACE_NEXT) != 0) {
             next = new Entry(plan.optJSONObject("next"), mode,
                     (decision & NEXT_SDR) != 0 ? Resolver.VideoRange.SDR : Resolver.VideoRange.AUTO);
         } else if ((decision & KEEP_NEXT) == 0) next = null;
         if (!active(previous)) cancelResolve(previous);
         if (!active(previousNext)) cancelResolve(previousNext);
+        if (current.youtubeLive()) cancelResolve(next);
 
-        boolean restartForColor = correctionChanged && !audioOnly && isInstalled(current) && !current.finished;
+        boolean restartForColor = correctionChanged && !audioOnly && isInstalled(current)
+                && !current.finished && !current.live();
         if (restartForColor) {
             Format video = selectedVideo(player.getCurrentTracks(), current.videoInput);
             restartForColor = video == null || PlaybackRenderers.hasDuplicatedWhitePoint(video);
@@ -476,6 +507,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
             if (preparedIndex >= 0) {
                 // A manual next can promote the same queued MediaSource too. Seeking
                 // is required here, but the source and ExoPlayer stay prepared.
+                configureTracks();
                 markStart(current);
                 seekPlayer(current, preparedIndex, startPosition(current));
                 updateTail();
@@ -483,6 +515,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 install(current);
             } else {
                 clearPlaylist();
+                configureTracks(Tracks.EMPTY);
                 resolve(current);
             }
         } else {
@@ -520,7 +553,9 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 }
                 break;
             case "subtitles":
-                chooseSubtitle(command.optString("id"), command.optString("language"));
+                if (!command.has("key") || current != null && current.key.equals(command.optString("key"))) {
+                    chooseSubtitle(command.optString("id"), command.optString("language"));
+                }
                 break;
             case "audio_track":
                 String audioId = command.optString("id");
@@ -543,7 +578,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
     }
 
     private void discoverTracks(Entry entry) {
-        if (!entry.youtube()) {
+        if (!entry.youtube() || entry.youtubeLive()) {
             publishTrackCatalog(entry, false, "");
             return;
         }
@@ -595,7 +630,8 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         Tracks tracks = isInstalled(entry) ? player.getCurrentTracks() : Tracks.EMPTY;
         host.event(json("op", "track_catalog", "key", entry.key,
                 "audio", audioOptions(entry, tracks), "subtitles", subtitleOptions(entry, tracks),
-                "audio_id", selectedAudioId(entry, tracks), "subtitle_id", selectedTrackId(tracks, C.TRACK_TYPE_TEXT),
+                "audio_id", selectedAudioId(entry, tracks),
+                "subtitle_id", selectedTrackId(entry.media, tracks, C.TRACK_TYPE_TEXT),
                 "default_audio_id", entry.media == null ? "" : entry.media.defaultAudioId,
                 "loading", loading, "error", error));
     }
@@ -603,15 +639,20 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
     private void chooseSubtitle(String id, String language) {
         if (captionReload != null && captionReload.id.equals(id)) return;
         cancelCaptionReload();
-        Entry entry = current;
-        TrackLookup lookup = lookupFor(entry);
-        if (!id.isEmpty() && !audioOnly && lookup != null && isInstalled(entry)
-                && hasTrackId(lookup.subtitles, id) && !hasTrackId(entry.media.subtitles, id)
-                && trackOverride(player.getCurrentTracks(), C.TRACK_TYPE_TEXT, id) == null) {
-            reloadCaption(entry, id);
-            return;
+        if (!maybeReloadCaption(current, id)) selectSubtitle(id, language);
+    }
+
+    private boolean maybeReloadCaption(Entry entry, String id) {
+        if (id.isEmpty() || audioOnly || captionReload != null || !isInstalled(entry) || entry.youtubeLive()) {
+            return false;
         }
-        selectSubtitle(id, language);
+        TrackLookup lookup = lookupFor(entry);
+        if (lookup == null || !hasTrackId(lookup.subtitles, id) || hasTrackId(entry.media.subtitles, id)
+                || trackOverride(entry.media, player.getCurrentTracks(), C.TRACK_TYPE_TEXT, id) != null) {
+            return false;
+        }
+        reloadCaption(entry, id);
+        return true;
     }
 
     private void selectSubtitle(String id, String language) {
@@ -629,7 +670,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         captionReload = load;
         Runnable cancel = host.resolve(entry.item, entry.mode, entry.range, false, resolved -> {
             if (captionReload != load || current != entry) return;
-            if (resolved == null || resolved.has("error")) {
+            if (resolved == null || resolved.has("error") || resolved.optBoolean("live")) {
                 captionReload = null;
                 publishTrackCatalog(entry, false, "Subtitle track is unavailable");
                 return;
@@ -647,7 +688,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 entry.frameSurface = 0;
                 entry.ready = false;
                 entry.videoInput = null;
-                if (legacyTv && tunnelAllowed) surfaceRecovery = entry;
+                if (legacyTv && allowTunnel()) surfaceRecovery = entry;
                 restartPositionMs = cursor;
                 stopForSurfaceReset("subtitle-track");
                 entry.media = result;
@@ -655,7 +696,6 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 entry.cached = result.cached;
                 subtitleTrackId = id;
                 subtitleLanguage = "";
-                configureTracks(Tracks.EMPTY);
                 installSources(entry, cursor);
             });
         });
@@ -668,17 +708,23 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         if (reload != null && reload.cancel != null) reload.cancel.run();
     }
 
+    private boolean allowTunnel() {
+        // RTSP does not start reliably on legacy tunnels. HLS can use HW AV sync.
+        return tunnelAllowed && !audioOnly && (current == null || !current.liveRtsp && !current.tunnelRejected);
+    }
+
     private void configureTracks() {
         configureTracks(isInstalled(current) ? player.getCurrentTracks() : Tracks.EMPTY);
     }
 
     private void configureTracks(Tracks tracks) {
-        TrackSelectionOverride text = trackOverride(tracks, C.TRACK_TYPE_TEXT, subtitleTrackId);
-        TrackSelectionOverride audio = trackOverride(tracks, C.TRACK_TYPE_AUDIO, embeddedAudioId);
+        TrackSelectionOverride text = trackOverride(current == null ? null : current.media,
+                tracks, C.TRACK_TYPE_TEXT, subtitleTrackId);
+        TrackSelectionOverride audio = trackOverride(null, tracks, C.TRACK_TYPE_AUDIO, embeddedAudioId);
         DefaultTrackSelector.Parameters.Builder parameters = selector.buildUponParameters()
                 .clearViewportSizeConstraints()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, audioOnly)
-                .setTunnelingEnabled(tunnelAllowed && !audioOnly)
+                .setTunnelingEnabled(allowTunnel())
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, audioOnly || text == null && subtitleLanguage.isEmpty())
                 .setIgnoredTextSelectionFlags(C.SELECTION_FLAG_FORCED | C.SELECTION_FLAG_DEFAULT)
                 .setPreferredTextLanguage(subtitleLanguage.isEmpty() ? null : subtitleLanguage)
@@ -689,12 +735,13 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         selector.setParameters(parameters);
     }
 
-    private static TrackSelectionOverride trackOverride(Tracks tracks, int type, String id) {
+    private static TrackSelectionOverride trackOverride(PlaybackCache.Result media, Tracks tracks, int type,
+                                                        String id) {
         if (id.isEmpty()) return null;
         for (Tracks.Group group : tracks.getGroups()) {
             if (group.getType() != type) continue;
             for (int i = 0; i < group.length; i++) {
-                if (group.isTrackSupported(i) && id.equals(trackId(group, i))) {
+                if (group.isTrackSupported(i) && id.equals(trackId(media, group, i))) {
                     return new TrackSelectionOverride(group.getMediaTrackGroup(), i);
                 }
             }
@@ -702,7 +749,22 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         return null;
     }
 
-    private static String trackId(Tracks.Group group, int index) {
+    private static String trackId(PlaybackCache.Result media, Tracks.Group group, int index) {
+        String external = group.getType() == C.TRACK_TYPE_TEXT
+                ? externalSubtitleId(media, group.getTrackFormat(index).id) : null;
+        return external != null ? external : embeddedTrackId(group, index);
+    }
+
+    private static String externalSubtitleId(PlaybackCache.Result media, String formatId) {
+        if (media == null) return null;
+        JSONArray catalog = media.subtitles;
+        int index = SubtitleTrackIds.catalogIndex(formatId, media.splitAudio(), catalog.length());
+        if (index < 0) return null;
+        String id = catalog.optJSONObject(index).optString("id");
+        return SubtitleTrackIds.hasCatalogId(formatId, id) ? id : null;
+    }
+
+    private static String embeddedTrackId(Tracks.Group group, int index) {
         String id = group.getTrackFormat(index).id;
         return group.getType() == C.TRACK_TYPE_TEXT && id != null && !id.isEmpty() ? id
                 : "media3:" + group.getMediaTrackGroup().id + ":" + index;
@@ -752,8 +814,14 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 && surfaceRecovery == current && surfaceRecovery.wasTunneled;
     }
 
+    private boolean liveNeedsSurface(Entry entry) {
+        // RTSP keeps filling queues when paused; a tunnel must release its audio endpoint
+        // before binding a replacement video surface. Resume at the live edge in both cases.
+        return waitingForVideoSurface() && (entry.liveRtsp || allowTunnel());
+    }
+
     private void preparePlayer() {
-        if (isInstalled(current) && current.live() && !playbackAllowed()) {
+        if (isInstalled(current) && current.live() && (!playbackAllowed() || liveNeedsSurface(current))) {
             current.liveSuspended = true;
             preparePending = false;
             return;
@@ -762,7 +830,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         // Restart would flush that unstarted pair; seek while idle, then prepare it once.
         preparePending = waitingForVideoSurface() || recoveringLostTunnel() && !playbackAllowed();
         if (preparePending) return;
-        if (legacyTv && tunnelAllowed && !audioOnly && surfaceRecovery == null && isInstalled(current)
+        if (legacyTv && allowTunnel() && surfaceRecovery == null && isInstalled(current)
                 && current.frameSurface != surfaceGeneration && player.getPlaybackState() == Player.STATE_IDLE) {
             // A cold codec start also needs a fresh frame. Never arm this on seamless queue
             // transitions, which can keep displaying frames without a new first-frame callback.
@@ -776,19 +844,30 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         boolean play = allowed && !waitingForVideoSurface();
         Entry entry = current;
         if (isInstalled(entry) && entry.live()) {
-            if (!allowed) {
+            if (!allowed || liveNeedsSurface(entry)) {
                 player.setPlayWhenReady(false);
                 entry.liveSuspended = true;
                 preparePending = false;
                 clearSurfaceRecovery();
-                if (player.getPlaybackState() != Player.STATE_IDLE) player.stop();
+                if (player.getPlaybackState() != Player.STATE_IDLE) {
+                    entry.liveReloadOnPlay = entry.youtubeLive();
+                    player.stop();
+                }
                 return;
             }
             if (play && entry.liveSuspended) {
                 entry.liveSuspended = false;
+                if (entry.liveReloadOnPlay) {
+                    // A long pause can outlive the signature as well as the old HLS window.
+                    entry.liveReloadOnPlay = entry.liveRefreshed = false;
+                    discardSource(entry);
+                    clearPlaylist();
+                    resolve(entry);
+                    return;
+                }
                 entry.frameSurface = 0;
                 acceptFrameFromMs = SystemClock.elapsedRealtime();
-                player.seekToDefaultPosition();
+                if (!entry.youtubeLive()) player.seekToDefaultPosition();
                 preparePlayer();
             }
         }
@@ -810,14 +889,23 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         cancelResolve(current);
         cancelResolve(next);
         current = next = null;
+        subtitleTrackId = subtitleLanguage = "";
         player.setPlayWhenReady(false);
         clearPlaylist();
+        configureTracks(Tracks.EMPTY);
         surface.setVisibility(View.INVISIBLE);
         clearCaptions();
     }
 
+    private void clearLiveFrames() {
+        if (liveFrames == null) return;
+        player.clearVideoFrameMetadataListener(liveFrames);
+        liveFrames = null;
+    }
+
     private void clearPlaylist() {
         clearSurfaceRecovery();
+        clearLiveFrames();
         preparePending = false;
         main.removeCallbacks(sponsorBoundary);
         if (player.getMediaItemCount() > 0) {
@@ -849,11 +937,36 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 fail(entry, Resolver.failureCode(resolved), resolved.optString("error"));
                 return;
             }
-            if (resolved.optBoolean("segmentsPending")) {
+            boolean live = resolved.optBoolean("live");
+            if (entry.youtube()) {
+                JSONObject fallback = resolved.optJSONObject("_fallbackError");
+                if (entry.youtubeLive() && fallback != null) {
+                    fail(entry, Resolver.failureCode(fallback), fallback.optString("error"));
+                    return;
+                }
+                entry.resolvedYoutubeLive = live;
+                entry.youtubeLive = live;
+                if (live) {
+                    entry.startMs = 0;
+                    entry.pendingSeek = -1;
+                    if (entry != current) {
+                        // Remember what this is, but drop the speculative signed URL. Resolve
+                        // again if the user later selects this entry.
+                        entry.resolving = false;
+                        updateTail();
+                        return;
+                    }
+                    clearTrackLookup();
+                    cancelResolve(next);
+                }
+                if (entry == current) updateRepeat();
+            }
+            if (!live && resolved.optBoolean("segmentsPending")) {
                 resolveSponsor(entry, attempt, resolved.optDouble("duration", 0));
             }
-            entry.liveRtsp = entry.live() && "rtsp".equals(resolved.optString("live_kind"));
-            prepareSource(entry, waitingNext, resolved, result -> {
+            entry.learnVideoOptions(resolved.optJSONArray("video_options"));
+            entry.liveRtsp = live && !entry.youtube() && "rtsp".equals(resolved.optString("live_kind"));
+            prepareSource(entry, entry != current, resolved, result -> {
                 if (entry.resolveGeneration != attempt || !active(entry)) return;
                 entry.resolving = false;
                 entry.cancelResolve = null;
@@ -874,6 +987,10 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
 
     private void prepareSource(Entry entry, boolean waitingNext, JSONObject resolved,
                                Consumer<PlaybackCache.Result> callback) {
+        if (resolved.optBoolean("live")) {
+            callback.accept(PlaybackCache.live(entry.sourceId, resolved, entry.youtube(), sponsorPolicy));
+            return;
+        }
         long queuedStart = waitingNext && !entry.live() ? ms(entry.item.optDouble("resume", 0)) : 0;
         boolean video = "video".equals(entry.mode);
         Display preparedDisplay = video && !entry.range.isSdr() && !entry.preparedRejected
@@ -935,6 +1052,19 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
     }
 
     private void installSources(Entry entry, long positionMs) {
+        // Set the incoming policy before preparing the new source, but never reselect
+        // the outgoing item with that policy. RTSP is not part of the seamless queue.
+        if (!isInstalled(entry) && selector.getParameters().tunnelingEnabled != allowTunnel()) clearPlaylist();
+        clearLiveFrames();
+        if (entry.liveRtsp && !audioOnly) {
+            // Many cameras omit the frame rate in SDP. Sample video PTS, not
+            // packet arrival times or the display refresh rate.
+            liveFrames = (pts, release, format, mediaFormat) -> {
+                if (format.frameRate <= 0) entry.sampleLiveFrame(pts);
+            };
+            player.setVideoFrameMetadataListener(liveFrames);
+        }
+        configureTracks(Tracks.EMPTY);
         updateBoundaryPause();
         // Supply both sources before preparing when older prefetch work is reusable.
         if (!entry.live() && next != null && !next.live() && next.media != null && !next.failed) {
@@ -948,13 +1078,16 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         applyPlayWhenReady();
         preparePlayer();
         updateTail();
+        // Catalog discovery can finish before the first source for this clip is installed.
+        maybeReloadCaption(entry, subtitleTrackId);
     }
 
     private long startPosition(Entry entry) {
         if (entry.live()) return C.TIME_UNSET;
         long duration = entry.duration();
-        if (entry.pendingSeek >= 0 && duration > 0 && !nearEnd(entry.pendingSeek, duration, entry)) {
-            long manual = entry.pendingSeek;
+        long manual = entry.pendingSeek;
+        // Zero cannot be an end seek, even before the duration is known.
+        if (manual == 0 || manual > 0 && duration > 0 && !nearEnd(manual, duration, entry)) {
             entry.pendingSeek = -1;
             entry.sponsorPlay.manualSeek(manual);
             return manual;
@@ -969,6 +1102,10 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         }
     }
 
+    private void updateRepeat() {
+        player.setRepeatMode(repeatOne && !current.youtubeLive() ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
+    }
+
     private void updateTail() {
         int index = indexOf(current);
         if (index < 0 || !isInstalled(current)) return;
@@ -976,7 +1113,8 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         // Removing the predecessor preserves the current period and the decoder.
         if (index > 0) player.removeMediaItems(0, index);
         if (player.getMediaItemCount() > 1) {
-            if (next != null && !next.failed && next.sourceId.equals(player.getMediaItemAt(1).mediaId)) return;
+            if (!current.live() && next != null && !next.live() && !next.failed
+                    && next.sourceId.equals(player.getMediaItemAt(1).mediaId)) return;
             player.removeMediaItems(1, player.getMediaItemCount());
         }
         if (!current.live() && next != null && !next.live() && !next.failed && !current.finished) {
@@ -995,6 +1133,10 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
     }
 
     private void updateBoundaryPause() {
+        if (current == null || current.live()) {
+            player.setPauseAtEndOfMediaItems(false);
+            return;
+        }
         if (next != null && next.media != null && next.media.canAlignDefault()) {
             Format video = tunneled() && current.ready ? selected(player.getCurrentTracks(), C.TRACK_TYPE_VIDEO) : null;
             // Do not withdraw a published automatic default during transient track masking.
@@ -1002,7 +1144,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
             if (video != null && MimeTypes.VIDEO_VP9.equals(video.sampleMimeType)) setResumeAlignment(next, true);
         }
         boolean pause = false;
-        if (legacyTv && tunnelAllowed && !audioOnly && current != null && !current.finished) {
+        if (legacyTv && allowTunnel() && !current.finished) {
             Entry target = player.getRepeatMode() == Player.REPEAT_MODE_ONE ? current : next;
             if (current.pausedAtEnd) {
                 pause = true;
@@ -1093,7 +1235,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         entry.stallStarted = 0;
         entry.seeking = true;
         PlaybackRenderers.TunnelRestart restart = renderers.tunnelRestart();
-        if (restart != null && restart != handledTunnelRestart && tunnelAllowed && !audioOnly) {
+        if (restart != null && restart != handledTunnelRestart && allowTunnel()) {
             // A seek can abandon a successor whose incompatible format has already scheduled
             // the decoder's release. Do not leave that gate in place on the new seek target.
             restartEndpoints("incompatible-tunnel-format", index, target);
@@ -1153,6 +1295,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         current = successor;
         next = null;
         embeddedAudioId = "";
+        subtitleTrackId = subtitleLanguage = "";
         clearCaptions();
         markStart(successor);
         configureTracks();
@@ -1223,8 +1366,11 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
 
     @Override public void onEvents(Player ignored, Player.Events events) {
         if (released || !isInstalled(current) || current.failed) return;
-        if (events.contains(Player.EVENT_TRACKS_CHANGED)
-                && (!subtitleTrackId.isEmpty() || !embeddedAudioId.isEmpty())) configureTracks();
+        if (events.contains(Player.EVENT_TRACKS_CHANGED)) {
+            Tracks tracks = player.getCurrentTracks();
+            if (!subtitleTrackId.isEmpty() || !embeddedAudioId.isEmpty()) configureTracks(tracks);
+            if (!tracks.isEmpty()) host.tracksChanged();
+        }
         if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_TRACKS_CHANGED)) updateBoundaryPause();
         if (events.containsAny(Player.EVENT_TRACKS_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED,
                 Player.EVENT_MEDIA_ITEM_TRANSITION)) {
@@ -1325,12 +1471,23 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         Entry failed = failedEntry(error);
         HttpDataSourceException request = PlaybackCache.httpFailure(error);
         int status = PlaybackCache.httpStatus(request);
+        if (failed.youtubeLive() && !failed.liveRefreshed && (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
+                || request instanceof InvalidResponseCodeException
+                && MediaHttpPolicy.renewLive(status, ((InvalidResponseCodeException) request).headerFields.keySet()))) {
+            // Recover at the edge once, by ID. Never pass a signed HLS/chunk URL to VOD rejection handling.
+            failed.liveRefreshed = true;
+            discardSource(failed);
+            clearPlaylist();
+            resolve(failed);
+            return;
+        }
         ExoPlaybackException exo = error instanceof ExoPlaybackException ? (ExoPlaybackException) error : null;
         boolean renderer = exo != null && exo.type == ExoPlaybackException.TYPE_RENDERER;
         int fallbackAction = nativeFallback(error.getCause() instanceof PreparedMediaPeriod.UnexpectedHdr,
                 !failed.live() && PlaybackCache.httpAction(request) == MediaHttpPolicy.Action.RENEW,
                 failed.rejectedUri != null,
-                failed == current && tunnelAllowed && (current.wasTunneled || tunneled()),
+                failed == current && allowTunnel()
+                        && (failed.wasTunneled || tunneled() || failed.live() && !failed.ready),
                 renderer, exo != null && exo.type == ExoPlaybackException.TYPE_SOURCE,
                 renderer && exo.rendererFormat != null && MimeTypes.isVideo(exo.rendererFormat.sampleMimeType),
                 request != null, failed.media != null && failed.media.prepared);
@@ -1364,12 +1521,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
             return;
         }
         if (fallbackAction == DISABLE_TUNNEL) {
-            Log.i(TAG, "tunnel fallback slot=" + current.sourceId + " code=" + error.getErrorCodeName());
-            clearSurfaceRecovery();
-            tunnelAllowed = false;
-            configureTracks();
-            updateBoundaryPause();
-            preparePlayer();
+            fallbackFromTunnel(failed, error.getErrorCodeName());
             return;
         }
         if (fallbackAction == DROP_PREPARED && retryWithoutPrepared(failed)) return;
@@ -1383,6 +1535,24 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         } else {
             fail(failed, "playback_failed", "Playback failed (" + error.getErrorCodeName() + ")");
         }
+    }
+
+    private void fallbackFromTunnel(Entry entry, String reason) {
+        Log.i(TAG, "tunnel fallback slot=" + entry.sourceId + " reason=" + reason);
+        if (entry.live()) {
+            // Reopen the HLS source at its current default position, not at a stale
+            // DVR timestamp. A live codec failure need not disable tunneling for VOD.
+            entry.tunnelRejected = true;
+            acceptFrameFromMs = SystemClock.elapsedRealtime();
+            clearPlaylist();
+            install(entry);
+            return;
+        }
+        clearSurfaceRecovery();
+        tunnelAllowed = false;
+        configureTracks();
+        updateBoundaryPause();
+        preparePlayer();
     }
 
     private boolean retryWithoutPrepared(Entry entry) {
@@ -1607,11 +1777,18 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
 
     JSONObject status() {
         Entry entry = current;
-        if (entry != null && entry.liveRtsp && !entry.finished && !entry.failed && isInstalled(entry)
-                && (player.getTotalBufferedDuration() > RTSP_MAX_BUFFER_MS
-                || loadControl.getAllocator().getTotalBytesAllocated() >= RTSP_MAX_BUFFER_BYTES)) {
-            // Media3's RTSP period keeps feeding samples independently of LoadControl.
-            fail(entry, "live_buffer_overflow", "The live stream exceeded the device playback buffer.");
+        if (entry != null && entry.liveRtsp && !entry.liveSuspended && !entry.finished && !entry.failed
+                && isInstalled(entry)) {
+            long bufferedMs = player.getTotalBufferedDuration();
+            int allocatedBytes = loadControl.getAllocator().getTotalBytesAllocated();
+            if (bufferedMs > RTSP_MAX_BUFFER_MS || allocatedBytes >= RTSP_MAX_BUFFER_BYTES) {
+                // Media3's RTSP period keeps feeding samples independently of LoadControl.
+                Log.w(TAG, "rtsp-buffer-overflow slot=" + entry.sourceId + " positionMs=" + position()
+                        + " bufferedMs=" + bufferedMs + " allocatedBytes=" + allocatedBytes
+                        + " state=" + player.getPlaybackState() + " track=" + audioOutput.trackId()
+                        + " framePresented=" + (entry.frameSurface == surfaceGeneration && surfaceReady));
+                fail(entry, "live_buffer_overflow", "The live stream exceeded the device playback buffer.");
+            }
         }
         long now = SystemClock.elapsedRealtime();
         if (entry != null && !entry.failed && entry.media != null && entry.media.cacheable()
@@ -1638,9 +1815,12 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         String selectedAudio = selectedAudioId(entry, tracks);
         double fps = 0;
         String quality = "";
+        String qualityNotice = installed && !audioOnly && !entry.live() && entry.youtube()
+                && !entry.failed && !entry.finished ? media.qualityNotice : "";
         if (video != null) {
             fps = positiveRate(video.frameRate);
             if (fps == 0) fps = positiveRate(entry.media.fps);
+            if (fps == 0 && entry.liveRtsp) fps = entry.liveFps;
             if (video.height > 0) {
                 quality = video.height + "p" + (fps > 0 ? Long.toString(Math.round(fps)) : "");
             }
@@ -1650,13 +1830,14 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         if (duration > 0) position = Math.min(position, duration);
         JSONArray languages = subtitleOptions(entry, tracks);
         return json("key", entry == null ? "" : entry.key,
+                "youtube_live", entry == null ? null : entry.resolvedYoutubeLive,
                 "position", position / 1_000d, "duration", duration / 1_000d,
                 "playing", !standby && installed && player.isPlaying() && !waitingForFrame,
                 "standby", standby,
                 "loading", !standby && entry != null && !entry.failed && !entry.finished && (entry.resolving
                         || installed && (player.getPlaybackState() == Player.STATE_BUFFERING
                         || wanted && waitingForVideoSurface() || waitingForFrame)),
-                "quality", quality, "video", codec(video), "audio", codec(audio),
+                "quality", quality, "quality_notice", qualityNotice, "video", codec(video), "audio", codec(audio),
                 "video_width", video == null ? 0 : Math.max(0, video.width),
                 "video_height", video == null ? 0 : Math.max(0, video.height), "video_fps", fps,
                 "osd_width", osdWidth, "osd_height", osdHeight, "osd_refresh_hz", osdRefresh,
@@ -1669,9 +1850,20 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 "audio_label", media == null ? "" : media.audioLabel,
                 "audio_language", media == null ? "" : media.audioLanguage,
                 "subtitles", languages, "subtitle", selectedLanguage(text, languages),
-                "subtitle_id", selectedTrackId(tracks, C.TRACK_TYPE_TEXT),
+                "subtitle_id", selectedTrackId(media, tracks, C.TRACK_TYPE_TEXT),
                 "segments", media == null ? NO_TRACKS : media.sponsor.markers(duration),
                 "undo_skip", entry != null && !entry.finished && !entry.failed && entry.sponsorPlay.canUndo());
+    }
+
+    boolean qualityNoticePending(String code) {
+        return !code.isEmpty() && current != null && !code.equals(current.announcedQualityNotice);
+    }
+
+    void qualityNoticeShown(String code) { current.announcedQualityNotice = code; }
+
+    // OSD-only inventory. Do not serialize it on every controller tick.
+    JSONArray videoOptions() {
+        return current == null ? NO_TRACKS : current.videoOptions;
     }
 
     private JSONArray audioOptions(Entry entry, Tracks tracks) {
@@ -1683,7 +1875,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
 
     private static String selectedAudioId(Entry entry, Tracks tracks) {
         return entry != null && entry.media != null && entry.youtube()
-                ? entry.media.audioTrack : selectedTrackId(tracks, C.TRACK_TYPE_AUDIO);
+                ? entry.media.audioTrack : selectedTrackId(null, tracks, C.TRACK_TYPE_AUDIO);
     }
 
     private static JSONArray embeddedAudioOptions(Tracks tracks) {
@@ -1695,7 +1887,7 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
                 if (result == null) result = new JSONArray();
                 Format audio = group.getTrackFormat(i);
                 String language = audio.language == null ? "" : audio.language;
-                result.put(json("id", trackId(group, i), "language", language, "label",
+                result.put(json("id", embeddedTrackId(group, i), "language", language, "label",
                         audio.label != null ? audio.label : !language.isEmpty() ? language : codec(audio)));
             }
         }
@@ -1704,15 +1896,18 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
 
     private JSONArray subtitleOptions(Entry entry, Tracks tracks) {
         TrackLookup lookup = lookupFor(entry);
-        JSONArray known = lookup != null && lookup.subtitles.length() > 0 ? lookup.subtitles
-                : entry != null && entry.media != null ? entry.media.subtitles : NO_TRACKS;
+        PlaybackCache.Result media = entry == null ? null : entry.media;
+        JSONArray installed = media == null ? NO_TRACKS : media.subtitles;
+        JSONArray known = lookup != null && lookup.subtitles.length() > 0 ? lookup.subtitles : installed;
         JSONArray result = known;
         for (Tracks.Group group : tracks.getGroups()) {
             if (group.getType() != C.TRACK_TYPE_TEXT) continue;
             for (int i = 0; i < group.length; i++) {
                 if (!group.isTrackSupported(i)) continue;
                 Format text = group.getTrackFormat(i);
-                String id = trackId(group, i);
+                String external = externalSubtitleId(media, text.id);
+                if (external != null && known == installed) continue;
+                String id = external != null ? external : embeddedTrackId(group, i);
                 if (hasTrackId(result, id)) continue;
                 if (result == known) {
                     result = new JSONArray();
@@ -1732,11 +1927,11 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         return false;
     }
 
-    private static String selectedTrackId(Tracks tracks, int type) {
+    private static String selectedTrackId(PlaybackCache.Result media, Tracks tracks, int type) {
         for (Tracks.Group group : tracks.getGroups()) {
             if (group.getType() != type || !group.isSelected()) continue;
             for (int i = 0; i < group.length; i++) {
-                if (group.isTrackSelected(i)) return trackId(group, i);
+                if (group.isTrackSelected(i)) return trackId(media, group, i);
             }
         }
         return "";
@@ -1793,15 +1988,22 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         return format.sampleMimeType == null ? "" : format.sampleMimeType;
     }
 
+    JSONObject stepCheckpoint() {
+        if (current == null || current.youtubeLive()) return null;
+        long ms = current.pendingSeek >= 0 ? current.pendingSeek : position();
+        return json("key", current.key, "position", ms / 1000.0);
+    }
+
     private long position() {
+        if (current == null || current.youtubeLive()) return 0;
         if (isInstalled(current)) return Math.max(0, player.getCurrentPosition());
-        if (current == null) return 0;
         return current.pendingSeek >= 0 ? current.pendingSeek : current.startMs;
     }
 
     private long duration() {
+        if (current == null || current.youtubeLive()) return 0;
         long duration = isInstalled(current) ? player.getDuration() : C.TIME_UNSET;
-        return duration >= 0 ? duration : current == null ? 0 : current.duration();
+        return duration >= 0 ? duration : current.duration();
     }
 
     private boolean isInstalled(Entry entry) {
@@ -1883,15 +2085,22 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
         final Resolver.VideoRange range;
         final SponsorRanges.Play sponsorPlay = new SponsorRanges.Play();
         String sourceId = Long.toString(++serial);
+        String announcedQualityNotice = "";
         PlaybackCache.Result media;
         Format videoInput;
+        private long liveStartUs, lastLiveUs;
+        private int liveFramesSeen;
+        private volatile double liveFps;
         long startMs, pendingSeek = -1, seekTarget, nextCacheCheck, started, stallStarted, loggedMetrics, frameSurface;
         Uri rejectedUri;
         Runnable cancelResolve, cancelSponsor;
         JSONArray lateSegments;
+        JSONArray videoOptions = NO_TRACKS;
         int resolveGeneration;
         boolean resolving, cached, finished, failed, wasTunneled, ready, seeking, pausedAtEnd, liveSuspended;
-        boolean alignmentRequested, preparedRejected, sponsorPending, liveRtsp;
+        boolean alignmentRequested, preparedRejected, sponsorPending, liveRtsp, youtubeLive;
+        boolean liveReloadOnPlay, liveRefreshed, tunnelRejected;
+        Boolean resolvedYoutubeLive;
 
         Entry(JSONObject item, String mode, Resolver.VideoRange range) {
             this.item = item;
@@ -1900,10 +2109,47 @@ final class Engine implements Player.Listener, AnalyticsListener, DisplayManager
             this.range = range;
             planItem = item.toString();
             flags = nativeEntryFlags(planItem);
+            youtubeLive = youtube() && item.optBoolean("youtube_live");
+        }
+
+        // A capped or SDR-only reload can use a smaller extractor response.
+        // Retain earlier choices for this clip without another network request.
+        void learnVideoOptions(JSONArray offers) {
+            if (offers == null || offers.length() == 0) return;
+            for (int i = 0; i < videoOptions.length(); i++) {
+                JSONObject previous = videoOptions.optJSONObject(i);
+                boolean found = false;
+                for (int j = 0; j < offers.length(); j++) {
+                    JSONObject option = offers.optJSONObject(j);
+                    if (option.optInt("height") == previous.optInt("height")
+                            && option.optDouble("fps") == previous.optDouble("fps")
+                            && option.optBoolean("hdr") == previous.optBoolean("hdr")) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) offers.put(previous);
+            }
+            videoOptions = offers;
+        }
+
+        // Called on the playback looper. Only publish a complete sample to the UI.
+        void sampleLiveFrame(long pts) {
+            if (liveFramesSeen == 0 || pts <= lastLiveUs || pts - lastLiveUs > 1_000_000) {
+                liveStartUs = pts;
+                liveFramesSeen = 0;
+            } else if (pts - liveStartUs >= 2_000_000) {
+                liveFps = Math.round(liveFramesSeen * 10_000_000d / (pts - liveStartUs)) / 10d;
+                liveStartUs = pts;
+                liveFramesSeen = 0;
+            }
+            lastLiveUs = pts;
+            liveFramesSeen++;
         }
 
         boolean local() { return (flags & LOCAL) != 0; }
-        boolean live() { return (flags & LIVE) != 0; }
+        boolean live() { return youtubeLive || (flags & LIVE) != 0; }
+        boolean youtubeLive() { return youtubeLive; }
         boolean youtube() { return (flags & YOUTUBE) != 0; }
 
         long duration() {

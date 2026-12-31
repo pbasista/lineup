@@ -33,6 +33,9 @@ lineup_media3() {
         else
             jar_path=$(lineup_fetch "$url" "sha256:$archive" 8388608) || exit
         fi
+        if [[ $path == media3/media3-exoplayer-rtsp/* ]]; then
+            media3_rtsp_index=${#media3_jars[@]}
+        fi
         media3_jars+=("$jar_path")
         media3_classpath+=:$jar_path
     done <<'MEDIA3'
@@ -52,4 +55,41 @@ google collection/collection/1.2.0/collection-1.2.0.jar 16d77e8c443fa55fe9a6074d
 maven guava/33.3.1-android/guava-33.3.1-android.jar 2c3e41d1b380f2044d257947a3aa82dabf3ae4b978622745254aa18b6cf89ab0
 maven failureaccess/1.0.2/failureaccess-1.0.2.jar 8a8f81cf9b359e3f6dfa691a1e776985c061ef2f223c9b2c80753e1b458e8064
 MEDIA3
+}
+
+lineup_build_rtsp_overlay() (
+    local target=$1 original=$2 sources annotations tmp
+    local overlay=$lineup_android_scripts/../../android/rtsp
+    local package=androidx/media3/exoplayer/rtsp
+    local members=(
+        "$package"/{MediaDescription,RtpPacket,RtpPacketReorderingQueue,RtpPayloadFormat,RtspMediaTrack}.java
+        "$package/reader/"{DefaultRtpPayloadReaderFactory,RtpAacReader}.java
+    )
+    sources=$(lineup_fetch \
+        https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer-rtsp/1.6.1/media3-exoplayer-rtsp-1.6.1-sources.jar \
+        sha256:4ad88ba4d0177e790cfcfce5ca9fe6c79f991171dcc5d8a604f4b690678551a4 1048576) || exit
+    annotations=$(lineup_fetch \
+        https://repo.maven.apache.org/maven2/com/google/errorprone/error_prone_annotations/2.28.0/error_prone_annotations-2.28.0.jar \
+        sha256:f3fc8a3a0a4020706a373b00e7f57c2512dd26d1f83d28c7d38768f8682b231e 1048576) || exit
+    tmp=$(mktemp -d "${target%/*}/.rtsp.XXXXXXXX") || exit
+    trap 'rm -rf -- "$tmp"' EXIT
+    (
+        cd -- "$tmp" || exit
+        jar xf "$sources" "${members[@]}" || exit
+        patch --batch --forward --fuzz=0 -p1 < "$overlay/media3-1.6.1.patch" || exit
+        mkdir classes || exit
+        javac --release 8 -proc:none -cp "$media3_classpath:$annotations" -d classes \
+            "${members[@]}" "$overlay"/*.java || exit
+        cp -- "$original" media3-rtsp.jar || exit
+        jar uf media3-rtsp.jar -C classes androidx
+    ) || exit
+    mv -fT -- "$tmp/media3-rtsp.jar" "$target"
+)
+
+# Only the TV app needs the camera compatibility overlay; keep the disposable probe upstream.
+lineup_rtsp_overlay() {
+    local target=$1 original=${media3_jars[media3_rtsp_index]}
+    lineup_build_rtsp_overlay "$target" "$original" || return
+    media3_jars[media3_rtsp_index]=$target
+    media3_classpath=$platform:$(IFS=:; printf '%s' "${media3_jars[*]}")
 }

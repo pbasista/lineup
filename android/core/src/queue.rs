@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     library_model::{
-        Library, available, key, live, number,
+        Library, available, key, live, live_playback, number,
         operations::{find_item, shuffle_items},
         order::{Advance, RepeatOne, next_step},
         resume, set_resume, text, youtube_thumbnail,
@@ -29,6 +29,7 @@ use history::{Capture, History};
 
 const LIBRARY_FILE: &str = "queue.json";
 const POSITION_FILE: &str = "position.json";
+const TRACK_LIMIT: usize = 160;
 
 pub struct Queue {
     dir: PathBuf,
@@ -40,6 +41,7 @@ pub struct Queue {
     play: bool,
     position: f64,
     duration: f64,
+    youtube_live: bool,
     player: PlayerStatus,
     error: String,
     counted_play: bool,
@@ -47,6 +49,7 @@ pub struct Queue {
     tracks: Value,
     audio_choice: Option<String>,
     subtitle_choice: String,
+    subtitle_restore: SubtitleRestore,
     segments: Value,
     undo_skip: bool,
     import: Option<Import>,
@@ -56,6 +59,14 @@ pub struct Queue {
     saved_position: Cell<Option<(u64, f64)>>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SubtitleRestore {
+    #[default]
+    Waiting,
+    Discovering,
+    Done,
+}
+
 #[derive(Default, Serialize)]
 struct PlayerStatus {
     playing: bool,
@@ -63,6 +74,8 @@ struct PlayerStatus {
     #[serde(skip)]
     standby: bool,
     quality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality_notice: Option<&'static str>,
     video: String,
     audio: String,
     hdr: bool,
@@ -158,15 +171,19 @@ impl Queue {
         let saved = read_saved::<Position>(dir, POSITION_FILE)?.filter(|pos| {
             pos.revision == library.revision && pos.seconds.is_finite() && pos.seconds >= 0.
         });
-        let (position, duration) = if let Some(index) = library.index() {
+        let (position, duration, youtube_live) = if let Some(index) = library.index() {
             let item = &mut library.queue[index];
             if let Some(pos) = &saved {
                 set_resume(item, pos.seconds);
             }
-            (resume(item), number(item, "duration"))
+            (
+                resume(item),
+                playback_duration(item),
+                item["youtube_live"] == true,
+            )
         } else {
             library.current = None;
-            (0., 0.)
+            (0., 0., false)
         };
         let last_volume = library.settings["volume"]
             .as_u64()
@@ -180,6 +197,7 @@ impl Queue {
             play: false,
             position,
             duration,
+            youtube_live,
             player: PlayerStatus::default(),
             error: String::new(),
             counted_play: false,
@@ -187,6 +205,7 @@ impl Queue {
             tracks: Value::Null,
             audio_choice: None,
             subtitle_choice: String::new(),
+            subtitle_restore: SubtitleRestore::default(),
             segments: Value::Array(Vec::new()),
             undo_skip: false,
             import: None,
@@ -303,7 +322,7 @@ impl Queue {
         } else if self.player.cached {
             player.insert("cache_status".into(), json!("full"));
         } else if let Some(map) = self.extras.get("cache_coverage")
-            && let Some(item) = self.current_item().filter(|item| !live(item))
+            && let Some(item) = self.current_item().filter(|item| !live_playback(item))
             && let Some(coverage) = map.get(text(item, "id"))
         {
             player.insert("cache_status".into(), coverage.clone());
@@ -400,6 +419,15 @@ impl Queue {
 
     pub fn apply(&mut self, command: Value) -> Result<Value> {
         let op = required(&command, "op")?;
+        if matches!(op, "next" | "previous")
+            && self.armed
+            && !self.youtube_live
+            && let Some(checkpoint) = command.get("_step_checkpoint")
+            && checkpoint["key"].as_str() == self.library.current.as_deref()
+            && let Some(position) = seconds(&checkpoint["position"])
+        {
+            self.position = position;
+        }
         let mut effects = Effects::default();
         let capture = Capture::new(self, &command);
         match op {
@@ -411,7 +439,7 @@ impl Queue {
                     effects.plan = true;
                 }
             }
-            "tick" => effects.dirty = self.tick(&command),
+            "tick" => self.tick(&command, &mut effects),
             "transition" => self.transition(required(&command, "key")?, &mut effects),
             "ended" => self.ended(required(&command, "key")?, &mut effects),
             "failure" => self.failure(&command, &mut effects)?,
@@ -464,6 +492,7 @@ impl Queue {
                     language.len() <= 128 && !language.chars().any(char::is_control),
                     "Invalid subtitle language"
                 );
+                self.subtitle_restore = SubtitleRestore::Done;
                 effects.transport = Some(json!({"op":op,"language":language}));
             }
             _ => self.edit(&command, &mut effects)?,
@@ -544,33 +573,37 @@ impl Queue {
         let index = self.armed.then(|| self.library.index()).flatten();
         let current = index.map(|i| self.plan_item(&self.library.queue[i], self.position, true));
         let next = index.and_then(|i| {
-            let (next, advance) = self.next_index(Some(i), true, false)?;
-            if next == i || advance.reshuffles() {
-                return None;
-            }
+            let (next, advance) = self.prepared_next(i)?;
             let clip = &self.library.queue[next];
-            let position = advance.restart_position(&self.library, clip, true)
+            let position = advance
+                .restart_position(&self.library, clip, true)
                 .unwrap_or_else(|| resume(clip));
             Some(self.plan_item(clip, position, false))
         });
         let mut plan = json!({
             "current":current,"next":next,"play":self.play,"restart":restart,
-            "mode":self.mode(),"prefer_sdr":self.prefer_sdr(),"volume":self.volume(),"repeat":self.repeat(),
+            "mode":self.mode(),"prefer_sdr":self.prefer_sdr(),"volume":self.volume(),
+            "repeat":if self.youtube_live { "off" } else { self.repeat() },
             "correct_white_point":self.settings()["correct_white_point"],
             "language":self.settings()["tv_language"],"theme":self.settings()["tv_theme"],
             "categories":self.settings()["categories"],"settings":self.settings()
         });
         // Share Resume's decision without arming the player or exposing a speculative URL.
-        if !self.armed && let Some(i) = self.resume_index() {
-            plan["warm_youtube"] = commands::youtube_item(&self.library.queue[i]).into();
+        if !self.armed
+            && let Some(i) = self.resume_index()
+        {
+            let item = &self.library.queue[i];
+            plan["warm_youtube"] =
+                (commands::youtube_item(item) && item["youtube_live"] != true).into();
         }
         plan
     }
 
     pub(crate) fn apply_source_preferences(&self, item: &mut Value) {
         let settings = self.settings();
-        let prefer_fps =
-            settings["prefer_fps"] == true && self.mode() == "video" && commands::youtube_item(item);
+        let prefer_fps = settings["prefer_fps"] == true
+            && self.mode() == "video"
+            && commands::youtube_item(item);
         item["audio_preferences"] = settings["audio_preferences"].clone();
         item["max_height"] = settings["max_height"].clone();
         item["prefer_fps"] = json!(prefer_fps);
@@ -579,6 +612,9 @@ impl Queue {
     fn plan_item(&self, clip: &Value, position: f64, current: bool) -> Value {
         let mut item = clip.clone();
         item["resume"] = json!(position);
+        if clip["youtube_live"] == true {
+            item["duration"] = json!(0.);
+        }
         self.apply_source_preferences(&mut item);
         item["subtitle_preferences"] = self.settings()["subtitle_preferences"].clone();
         item["subtitles_enabled"] = self.settings()["subtitles_enabled"].clone();
@@ -588,22 +624,56 @@ impl Queue {
         item
     }
 
-    fn next_index(&self, from: Option<usize>, ended: bool, osd: bool) -> Option<(usize, Advance)> {
-        next_step(&self.library, from, ended, osd, RepeatOne::SelectedFallThrough, |items, _, _| {
-            items.iter().position(available)
-        })
+    fn prepared_next(&self, current: usize) -> Option<(usize, Advance)> {
+        if self.youtube_live {
+            return None;
+        }
+        let (next, advance) = self.next_index(Some(current), true, false)?;
+        (next != current
+            && !advance.reshuffles()
+            && self.library.queue[next]["youtube_live"] != true)
+            .then_some((next, advance))
     }
 
-    fn advance_index(&mut self, next: usize, advance: Advance, effects: &mut Effects) -> usize {
-        // Android's OSD wrap behaves like manual next, without resetting
-        // the destination's saved position or consuming another repeat pass.
-        let record = if advance == Advance::OsdWrap { Advance::Next } else { advance };
+    fn next_index(&self, from: Option<usize>, ended: bool, osd: bool) -> Option<(usize, Advance)> {
+        next_step(
+            &self.library,
+            from,
+            ended,
+            osd,
+            RepeatOne::SelectedFallThrough,
+            |items, _, _| items.iter().position(available),
+        )
+    }
+
+    fn advance_index(
+        &mut self,
+        next: usize,
+        advance: Advance,
+        ended: bool,
+        effects: &mut Effects,
+    ) -> usize {
+        // An OSD-only wrap doesn't consume another repeat pass.
+        let record = if advance == Advance::OsdWrap {
+            Advance::Next
+        } else {
+            advance
+        };
         effects.save |= record.record(&mut self.library);
         if advance.reshuffles() && self.library.queue.len() > 1 {
             shuffle_items(&mut self.library.queue, None);
             effects.dirty = true;
             effects.list_change = true;
-            self.library.queue.iter().position(available).expect("playable member")
+            let leaving = if ended {
+                None
+            } else {
+                self.library.current.as_deref()
+            };
+            self.library
+                .queue
+                .iter()
+                .position(|item| available(item) && Some(text(item, "key")) != leaving)
+                .expect("playable member")
         } else {
             next
         }
@@ -664,6 +734,8 @@ impl Queue {
         if changed || restart || self.armed != armed {
             if changed || !armed || !self.armed {
                 self.audio_choice = None;
+                self.subtitle_choice.clear();
+                self.subtitle_restore = SubtitleRestore::Waiting;
             }
             self.reset_status(index, armed);
         }
@@ -677,14 +749,14 @@ impl Queue {
     fn reset_status(&mut self, index: Option<usize>, loading: bool) {
         let clip = index.map(|i| &self.library.queue[i]);
         self.position = clip.map_or(0., resume);
-        self.duration = clip.map_or(0., |c| number(c, "duration"));
+        self.duration = clip.map_or(0., playback_duration);
+        self.youtube_live = clip.is_some_and(|item| item["youtube_live"] == true);
         self.reset_player(loading);
     }
 
     fn reset_player(&mut self, loading: bool) {
         self.counted_play = false;
         self.tracks = Value::Null;
-        self.subtitle_choice.clear();
         self.segments = Value::Array(Vec::new());
         self.undo_skip = false;
         // ExoPlayer's counters and Android's UI mode aren't tied to the current clip.
@@ -703,7 +775,7 @@ impl Queue {
     }
 
     fn transition(&mut self, key: &str, effects: &mut Effects) {
-        if !self.armed || self.library.current.as_deref() == Some(key) {
+        if !self.armed || self.youtube_live || self.library.current.as_deref() == Some(key) {
             return;
         }
         let Some(current) = self.library.index() else {
@@ -733,20 +805,26 @@ impl Queue {
         let Some(current) = self.library.index() else {
             return;
         };
+        // A keyed native end is authoritative, even for an HLS broadcast. Live
+        // playback never derives an end from duration or installs a successor.
         effects.dirty = self.complete(current);
         if let Some((next, advance)) = self.next_index(Some(current), true, false) {
             let restart = advance.restart(&self.library, true);
-            let next = self.advance_index(next, advance, effects);
+            let next = self.advance_index(next, advance, true, effects);
             self.select(Some(next), true, self.play, restart, effects);
         } else {
-            if self.library.active_playback().is_some_and(|p| p.repeats != 0) {
+            if self
+                .library
+                .active_playback()
+                .is_some_and(|p| p.repeats != 0)
+            {
                 self.library.active_playback_mut().repeats = 0;
             }
             self.select(None, false, false, false, effects);
         }
     }
 
-    fn tick(&mut self, command: &Value) -> bool {
+    fn tick(&mut self, command: &Value, effects: &mut Effects) {
         if let Some(off) = command["screen_off"].as_bool() {
             self.extras.insert(
                 "tv".into(),
@@ -761,20 +839,33 @@ impl Queue {
             };
         }
         if !self.armed || command["key"].as_str() != self.library.current.as_deref() {
-            return false;
+            return;
         }
+        self.update_youtube_live(command, effects);
         self.update_tracks(command);
-        self.update_segments(command);
-        if let Some(position) = seconds(&command["position"]) {
-            self.position = position;
-        }
-        if let Some(duration) = seconds(&command["duration"])
-            && duration > 0.
-        {
-            self.duration = duration;
+        if !self.youtube_live {
+            self.update_segments(command);
+            if let Some(position) = seconds(&command["position"]) {
+                self.position = position;
+            }
+            if let Some(duration) = seconds(&command["duration"])
+                && duration > 0.
+            {
+                self.duration = duration;
+            }
         }
         let video = self.mode() == "video";
+        let notice = text(command, "quality_notice");
+        let quality_notice = ["timeout", "unavailable", "limited", "rejected"]
+            .into_iter()
+            .find(|&code| code == notice)
+            .filter(|_| {
+                video
+                    && !self.youtube_live
+                    && self.current_item().is_some_and(commands::youtube_item)
+            });
         let player = &mut self.player;
+        player.quality_notice = quality_notice;
         if video {
             player.video_geometry = VideoGeometry {
                 video_width: positive_dimension(&command["video_width"]),
@@ -787,7 +878,7 @@ impl Queue {
         player.standby = command["standby"] == true;
         player.hdr = command["hdr"] == true;
         player.tunnel = command["tunnel"] == true;
-        player.cached = command["cached"] == true;
+        player.cached = !self.youtube_live && command["cached"] == true;
         let metrics = &mut player.metrics;
         metrics.dropped = command["dropped"].as_u64().unwrap_or(metrics.dropped);
         metrics.skipped = command["skipped"].as_u64().unwrap_or(metrics.skipped);
@@ -809,7 +900,7 @@ impl Queue {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let mut count = 0;
-        for row in rows.iter().take(160) {
+        for row in rows.iter().take(TRACK_LIMIT) {
             let language = text(row, "language");
             if language.is_empty() || !public_text(language) {
                 continue;
@@ -835,9 +926,53 @@ impl Queue {
             self.counted_play = true;
             let clip = &mut self.library.queue[index];
             clip["plays"] = json!(clip["plays"].as_u64().unwrap_or(0).saturating_add(1));
-            return true;
+            effects.dirty = true;
         }
-        false
+        self.restore_subtitle(effects);
+    }
+
+    fn update_youtube_live(&mut self, command: &Value, effects: &mut Effects) {
+        let Some(is_live) = command["youtube_live"].as_bool() else {
+            return;
+        };
+        if is_live == self.youtube_live {
+            return;
+        }
+        let Some(id) = self
+            .current_item()
+            .filter(|item| commands::youtube_item(item))
+            .map(|item| text(item, "id").to_owned())
+        else {
+            return;
+        };
+        let archived_duration =
+            seconds(&command["duration"]).filter(|&value| !is_live && value > 0.);
+        for item in self
+            .library
+            .matching_items_mut(|item| item["id"] == id && commands::youtube_item(item))
+        {
+            if is_live {
+                item["youtube_live"] = json!(true);
+                item["duration"] = json!(0.);
+                set_resume(item, 0.);
+            } else {
+                item.as_object_mut().unwrap().remove("youtube_live");
+                if let Some(duration) = archived_duration {
+                    item["duration"] = json!(duration);
+                }
+            }
+        }
+        self.youtube_live = is_live;
+        if is_live {
+            self.position = 0.;
+            self.duration = 0.;
+            self.segments = Value::Array(Vec::new());
+            self.undo_skip = false;
+        }
+        // Withdraw or restore the prepared successor, and refresh the published item now
+        // rather than waiting for play counts or another library change.
+        effects.plan = true;
+        effects.dirty = true;
     }
 
     fn failure(&mut self, command: &Value, effects: &mut Effects) -> Result<()> {
@@ -920,14 +1055,15 @@ impl Queue {
             && current.is_some_and(|i| {
                 stale(&self.library.queue[i])
                     || self
-                        .next_index(Some(i), true, false)
+                        .prepared_next(i)
                         .is_some_and(|(j, _)| stale(&self.library.queue[j]))
             });
         for clip in self.library.matching_items_mut(stale) {
             clip.as_object_mut().unwrap().extend(fields.clone());
             effects.dirty = true;
         }
-        if self.duration == 0.
+        if !self.youtube_live
+            && self.duration == 0.
             && let Some(i) = current.filter(|&i| self.library.queue[i]["id"] == id)
         {
             self.duration = number(&self.library.queue[i], "duration");
@@ -976,6 +1112,14 @@ fn positive_rate(value: &Value) -> Option<f64> {
     value.as_f64().filter(|v| v.is_finite() && *v > 0.)
 }
 
+fn playback_duration(clip: &Value) -> f64 {
+    if clip["youtube_live"] == true {
+        0.
+    } else {
+        number(clip, "duration")
+    }
+}
+
 fn public_item(clip: &Value) -> Value {
     let mut item = Map::new();
     for field in [
@@ -984,7 +1128,6 @@ fn public_item(clip: &Value) -> Value {
         "title",
         "channel",
         "thumbnail",
-        "duration",
         "start",
         "end",
         "status",
@@ -1002,6 +1145,15 @@ fn public_item(clip: &Value) -> Value {
         if let Some(value) = clip.get(field) {
             item.insert(field.into(), value.clone());
         }
+    }
+    let is_live = clip["youtube_live"] == true;
+    if commands::youtube_item(clip) {
+        item.insert("youtube_live".into(), json!(is_live));
+    }
+    if is_live {
+        item.insert("duration".into(), json!(0.));
+    } else if let Some(duration) = clip.get("duration") {
+        item.insert("duration".into(), duration.clone());
     }
     item.insert("resume".into(), json!(resume(clip)));
     Value::Object(item)
@@ -1227,7 +1379,10 @@ mod tests {
     fn unarmed_warmup_follows_resume_in_a_mixed_queue_without_starting_playback() {
         let (_dir, mut queue) = TestDir::open();
         assert!(queue.plan(false).get("warm_youtube").is_none());
-        apply(&mut queue, json!({"op":"fixture","id":"local:sample.webm","title":"Local"}));
+        apply(
+            &mut queue,
+            json!({"op":"fixture","id":"local:sample.webm","title":"Local"}),
+        );
         add(&mut queue, FIRST, false);
         assert_eq!(queue.plan(false)["warm_youtube"], false);
         let remote = queue.library.queue[1]["key"].clone();
@@ -1237,7 +1392,10 @@ mod tests {
         let idle = queue.plan(false);
         assert_eq!(idle["warm_youtube"], true);
         assert!(idle["current"].is_null() && idle["play"] == false);
-        assert_eq!(apply(&mut queue, json!({"op":"resume"}))["plan"]["current"]["key"], remote);
+        assert_eq!(
+            apply(&mut queue, json!({"op":"resume"}))["plan"]["current"]["key"],
+            remote
+        );
     }
 
     #[test]
@@ -1255,6 +1413,76 @@ mod tests {
         apply(&mut queue, json!({"op":"tick","screen_off":false}));
         assert_eq!(queue.status()["tv"]["power"], "on");
         assert_eq!(queue.status()["playback_active"], false);
+    }
+
+    #[test]
+    fn playback_quality_notices_are_keyed_and_clear_with_the_source() {
+        let (_dir, mut queue) = TestDir::open();
+        let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        for code in ["timeout", "unavailable", "limited", "rejected"] {
+            apply(
+                &mut queue,
+                json!({"op":"tick","key":first,"playing":true,"quality":"1080p60","quality_notice":code}),
+            );
+            let player = &queue.status()["player"];
+            assert_eq!(player["quality"], "1080p60");
+            assert_eq!(player["quality_notice"], code);
+        }
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"quality_notice":"internal-detail","qualityDowngrade":"full-timeout"}),
+        );
+        assert!(queue.status()["player"].get("quality_notice").is_none());
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"quality_notice":"rejected"}),
+        );
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"quality":"2160p60"}),
+        );
+        assert!(queue.status()["player"].get("quality_notice").is_none());
+
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"quality_notice":"limited"}),
+        );
+        let second = add(&mut queue, SECOND, true)["plan"]["current"]["key"].clone();
+        assert_ne!(first, second);
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"quality_notice":"limited"}),
+        );
+        assert!(queue.status()["player"].get("quality_notice").is_none());
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":second,"quality_notice":"limited"}),
+        );
+        apply(
+            &mut queue,
+            json!({"op":"settings","patch":{"max_height":1080}}),
+        );
+        assert!(queue.status()["player"].get("quality_notice").is_none());
+    }
+
+    #[test]
+    fn playback_quality_notices_exclude_audio_and_live() {
+        let (_dir, mut queue) = TestDir::open();
+        let key = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        apply(&mut queue, json!({"op":"mode","mode":"audio"}));
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":key,"quality_notice":"timeout"}),
+        );
+        assert!(queue.status()["player"].get("quality_notice").is_none());
+
+        apply(&mut queue, json!({"op":"mode","mode":"video"}));
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":key,"quality_notice":"timeout","youtube_live":true}),
+        );
+        assert_eq!(queue.status()["queue"][0]["youtube_live"], true);
+        assert!(queue.status()["player"].get("quality_notice").is_none());
     }
 
     #[test]
@@ -1531,6 +1759,49 @@ mod tests {
     }
 
     #[test]
+    fn repeat_off_plays_distinct_copies_once_and_allows_explicit_replay() {
+        let (_dir, mut queue) = TestDir::open();
+        let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        let added = add(&mut queue, "https://youtu.be/ABCDEFGHIJK?t=24", false);
+        let second = added["plan"]["next"]["key"].clone();
+        assert_ne!(first, second);
+        assert_eq!(added["plan"]["current"]["id"], added["plan"]["next"]["id"]);
+
+        let selected = apply(&mut queue, json!({"op":"playlist_play","key":first}));
+        assert_eq!(selected["plan"]["repeat"], "off");
+        assert_eq!(selected["plan"]["next"]["key"], second);
+        assert_eq!(queue.state()["queue"].as_array().unwrap().len(), 2);
+
+        let advanced = apply(&mut queue, json!({"op":"transition","key":second}));
+        assert_eq!(advanced["plan"]["current"]["key"], second);
+        assert_eq!(advanced["plan"]["current"]["resume"], 24.);
+        assert!(advanced["plan"]["next"].is_null());
+
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":second,"position":65,"playing":true}),
+        );
+        let stopped = apply(&mut queue, json!({"op":"ended","key":second}));
+        assert!(stopped["plan"]["current"].is_null());
+        assert!(stopped["plan"]["next"].is_null());
+        assert_eq!(stopped["plan"]["play"], false);
+        for event in ["ended", "transition"] {
+            let late = apply(&mut queue, json!({"op":event,"key":second}));
+            assert!(late.get("plan").is_none());
+        }
+
+        let replay = apply(
+            &mut queue,
+            json!({"op":"playlist_play","key":second,"restart":true}),
+        );
+        assert_eq!(replay["plan"]["current"]["key"], second);
+        assert_eq!(replay["plan"]["current"]["resume"], 24.);
+        assert_eq!(replay["plan"]["play"], true);
+        assert!(replay["plan"]["next"].is_null());
+        assert_eq!(queue.state()["queue"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn removing_a_paused_current_clip_promotes_its_neighbor_without_playing() {
         let (_dir, mut queue) = TestDir::open();
         add(&mut queue, FIRST, true);
@@ -1547,6 +1818,146 @@ mod tests {
         assert_eq!(removed["plan"]["play"], false);
         assert_eq!(removed["plan"]["restart"], false);
         assert_eq!(queue.state()["playlists"][0]["items"][0]["key"], *second);
+    }
+
+    #[test]
+    fn remembered_subtitle_restores_after_restart_using_the_available_id() {
+        let (dir, mut queue) = TestDir::open();
+        let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        let before = json!({"op":"tick","key":first,"video":"video/hevc","position":27,
+            "subtitles":[{"id":"sub_manual_en-gb"},{"id":"sub_manual_fr"}],"subtitle_id":"sub_manual_fr"});
+        apply(&mut queue, before.clone());
+        let chosen = apply(
+            &mut queue,
+            json!({"op":"subtitle","key":first,"id":"sub_manual_en-gb"}),
+        );
+        assert_eq!(
+            chosen["transport"],
+            json!({"op":"subtitles","key":first,"id":"sub_manual_en-gb"})
+        );
+        apply(&mut queue, before);
+        assert_eq!(queue.status()["tracks"]["subtitle_id"], "sub_manual_fr");
+        assert_eq!(
+            queue.status()["tracks"]["subtitle_selected"],
+            "sub_manual_en-gb"
+        );
+        queue.checkpoint().unwrap();
+
+        let mut queue = Queue::open(&dir.0).unwrap();
+        let play = apply(&mut queue, json!({"op":"resume"}));
+        assert_eq!(play["plan"]["current"]["resume"], 27.0);
+        let ready = json!({"op":"tick","key":first,"video":"video/hevc","position":28,
+            "subtitles":[{"id":"sub_manual_fr"},{"id":"sub_auto_en"}],"subtitle_id":""});
+        let restored = apply(&mut queue, ready.clone());
+        assert_eq!(
+            restored["transport"],
+            json!({"op":"subtitles","key":first,"id":"sub_auto_en","automatic":true})
+        );
+        assert!(restored["plan"].is_null());
+        assert_eq!(queue.status()["position"], 28.0);
+        assert_eq!(queue.status()["tracks"]["subtitle_id"], "");
+        assert_eq!(
+            queue.settings()["subtitle_preferences"],
+            json!(["sub_manual_en-gb"])
+        );
+        assert!(apply(&mut queue, ready.clone())["transport"].is_null());
+        let mut confirmed = ready;
+        confirmed["subtitle_id"] = json!("sub_auto_en");
+        assert!(apply(&mut queue, confirmed)["transport"].is_null());
+        assert_eq!(queue.status()["tracks"]["subtitle_id"], "sub_auto_en");
+    }
+
+    #[test]
+    fn subtitle_restore_on_transition_waits_for_one_lazy_catalog() {
+        let (_dir, mut queue) = TestDir::open();
+        let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        let second = add(&mut queue, SECOND, false)["plan"]["next"]["key"].clone();
+        add(&mut queue, THIRD, false);
+        let third = queue.status()["queue"][2]["key"].clone();
+        apply(
+            &mut queue,
+            json!({"op":"settings","patch":{"subtitles_enabled":true,"subtitle_preferences":["sub_manual_en"]}}),
+        );
+        let prior = json!({"op":"tick","key":first,"video":"video/hevc",
+            "subtitles":[{"id":"sub_manual_en"}],"subtitle_id":""});
+        assert_eq!(
+            apply(&mut queue, prior.clone())["transport"]["id"],
+            "sub_manual_en"
+        );
+        apply(&mut queue, json!({"op":"transition","key":second}));
+        assert!(apply(&mut queue, prior)["transport"].is_null());
+        let stale_catalog = json!({"op":"track_catalog","key":first,"loading":false,
+            "subtitles":[{"id":"sub_manual_en"}],"subtitle_id":"sub_manual_en"});
+        assert!(apply(&mut queue, stale_catalog)["transport"].is_null());
+        let loading =
+            json!({"op":"tick","key":second,"loading":true,"subtitles":[],"subtitle_id":""});
+        assert!(apply(&mut queue, loading)["transport"].is_null());
+
+        let ready = json!({"op":"tick","key":second,"video":"video/hevc","position":9,
+            "subtitles":[{"id":"sub_manual_fr"}],"subtitle_id":""});
+        let discovery = apply(&mut queue, ready.clone());
+        assert_eq!(
+            discovery["transport"],
+            json!({"op":"tracks","key":second,"automatic":true})
+        );
+        assert!(discovery["plan"].is_null());
+        assert!(apply(&mut queue, ready)["transport"].is_null());
+        let mut catalog = json!({"op":"track_catalog","key":second,"loading":true,
+            "subtitles":[{"id":"sub_manual_en"}],"subtitle_id":""});
+        assert!(apply(&mut queue, catalog.clone())["transport"].is_null());
+        catalog["loading"] = json!(false);
+        let restored = apply(&mut queue, catalog.clone());
+        assert_eq!(
+            restored["transport"],
+            json!({"op":"subtitles","key":second,"id":"sub_manual_en","automatic":true})
+        );
+        assert!(restored["plan"].is_null());
+        assert_eq!(queue.status()["position"], 9.0);
+        assert!(apply(&mut queue, catalog)["transport"].is_null());
+
+        apply(&mut queue, json!({"op":"transition","key":third}));
+        let rows: Vec<_> = (0..160)
+            .map(|i| json!({"id":format!("sub_translated_x-{i}")}))
+            .collect();
+        let full = json!({"op":"tick","key":third,"video":"video/hevc",
+            "subtitles":rows,"subtitle_id":""});
+        assert!(apply(&mut queue, full)["transport"].is_null());
+    }
+
+    #[test]
+    fn explicit_subtitle_choice_or_off_wins_over_pending_restore() {
+        for (id, enabled) in [("sub_manual_de", true), ("", false)] {
+            let (_dir, mut queue) = TestDir::open();
+            let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+            let second = add(&mut queue, SECOND, false)["plan"]["next"]["key"].clone();
+            apply(
+                &mut queue,
+                json!({"op":"settings","patch":{"subtitles_enabled":true,"subtitle_preferences":["sub_manual_en"]}}),
+            );
+            let ready = json!({"op":"tick","key":first,"video":"video/hevc",
+                "subtitles":[{"id":"sub_manual_de"}],"subtitle_id":""});
+            assert_eq!(apply(&mut queue, ready)["transport"]["op"], "tracks");
+            let explicit = apply(&mut queue, json!({"op":"subtitle","key":first,"id":id}));
+            assert_eq!(
+                explicit["transport"],
+                json!({"op":"subtitles","key":first,"id":id})
+            );
+            let stale = json!({"op":"track_catalog","key":first,"loading":false,
+                "subtitles":[{"id":"sub_manual_en"},{"id":"sub_manual_de"}],"subtitle_id":""});
+            assert!(apply(&mut queue, stale)["transport"].is_null());
+            assert_eq!(queue.status()["tracks"]["subtitle_id"], "");
+            assert_eq!(queue.settings()["subtitles_enabled"], enabled);
+
+            apply(&mut queue, json!({"op":"transition","key":second}));
+            let next = json!({"op":"tick","key":second,"video":"video/hevc",
+                "subtitles":[{"id":"sub_manual_en"},{"id":"sub_manual_de"}],"subtitle_id":""});
+            let restored = apply(&mut queue, next);
+            if enabled {
+                assert_eq!(restored["transport"]["id"], id);
+            } else {
+                assert!(restored["transport"].is_null());
+            }
+        }
     }
 
     #[test]
@@ -1611,6 +2022,305 @@ mod tests {
         assert_eq!(status["current"], current);
         let retry = apply(&mut queue, json!({"op":"play"}));
         assert_eq!(retry["plan"]["current"]["resume"], 32.);
+    }
+
+    #[test]
+    fn youtube_live_replaces_stale_playhead_without_leaking_media_or_preparing_a_successor() {
+        let (dir, mut queue) = TestDir::open();
+        let current = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        let next = add(&mut queue, SECOND, false)["plan"]["next"]["key"].clone();
+        apply(
+            &mut queue,
+            json!({"op":"metadata","id":"ABCDEFGHIJK","title":"Broadcast","duration":80}),
+        );
+        let seek = apply(&mut queue, json!({"op":"seek","key":current,"position":40}));
+        let stale = apply(
+            &mut queue,
+            json!({"op":"tick","key":next,"youtube_live":true,"duration":600}),
+        );
+        assert!(stale["dirty"].is_null());
+        assert_eq!(queue.status()["position"], 40.);
+        queue
+            .extras_mut()
+            .insert("cache_coverage".into(), json!({"ABCDEFGHIJK":"full"}));
+        let changed = apply(
+            &mut queue,
+            json!({"op":"tick","key":current,"youtube_live":true,"position":210,"duration":600,
+                "cached":true,"undo_skip":true,"segments":[{"start":10,"end":20,"category":"sponsor"}],
+                "video":"https://manifest.googlevideo.com/api/manifest/hls_playlist/test?sig=private"}),
+        );
+        assert_eq!(changed["dirty"], true);
+        assert!(changed["plan"]["next"].is_null());
+        assert_eq!(changed["plan"]["current"]["youtube_live"], true);
+        assert_eq!(changed["plan"]["current"]["resume"], 0.);
+        assert!(!changed.to_string().contains("sig=private"));
+        let status = queue.state();
+        assert_eq!(status["queue"][0]["id"], "ABCDEFGHIJK");
+        assert!(status["queue"][0]["provider"].is_null());
+        assert_eq!(status["queue"][0]["youtube_live"], true);
+        assert_eq!(status["playlists"][0]["items"][0]["youtube_live"], true);
+        assert_eq!(status["position"], 0.);
+        assert_eq!(status["duration"], 0.);
+        assert_eq!(status["queue"][0]["resume"], 0.);
+        assert_eq!(status["queue"][0]["duration"], 0.);
+        assert!(status["player"]["cache_status"].is_null());
+        assert_eq!(status["segments"], json!([]));
+        assert_eq!(status["undo_skip"], false);
+        assert!(!status.to_string().contains("sig=private"));
+        assert!(
+            queue
+                .apply(json!({"op":"seek","key":current,"position":30}))
+                .is_err()
+        );
+        let undone = apply(
+            &mut queue,
+            json!({"op":"undo","token":seek["receipt"]["undo_token"]}),
+        );
+        assert!(undone["transport"].is_null());
+        assert_eq!(queue.status()["position"], 0.);
+        assert!(
+            queue
+                .preload_item(current.as_str().unwrap(), "")
+                .unwrap()
+                .is_null()
+        );
+
+        apply(&mut queue, json!({"op":"transition","key":next}));
+        assert_eq!(queue.status()["current"], current);
+        queue.checkpoint().unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&dir.0).unwrap();
+        assert_eq!(queue.status()["position"], 0.);
+        assert_eq!(queue.plan(false)["warm_youtube"], false);
+        let resumed = apply(&mut queue, json!({"op":"resume"}));
+        assert_eq!(resumed["plan"]["current"]["key"], current);
+        assert_eq!(resumed["plan"]["current"]["resume"], 0.);
+        let stepped = apply(
+            &mut queue,
+            json!({"op":"next","_step_checkpoint":{"key":current,"position":490}}),
+        );
+        assert_eq!(stepped["plan"]["current"]["key"], next);
+        assert_eq!(queue.status()["queue"][0]["resume"], 0.);
+
+        let back = apply(&mut queue, json!({"op":"previous"}));
+        assert_eq!(back["plan"]["current"]["key"], current);
+        assert!(back["plan"]["next"].is_null());
+        let stale_end = apply(&mut queue, json!({"op":"ended","key":next}));
+        assert!(stale_end["plan"].is_null());
+        let natural_end = apply(&mut queue, json!({"op":"ended","key":current}));
+        assert_eq!(natural_end["plan"]["current"]["key"], next);
+    }
+
+    #[test]
+    fn archived_youtube_status_clears_live_and_restores_vod_navigation() {
+        let (_dir, mut queue) = TestDir::open();
+        let broadcast = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        let vod = add(&mut queue, SECOND, false)["plan"]["next"]["key"].clone();
+        let duplicate = add(&mut queue, FIRST, false)["receipt"]["key"].clone();
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":broadcast,"youtube_live":true}),
+        );
+        assert_eq!(queue.status()["queue"][2]["youtube_live"], true);
+        let fallback = apply(
+            &mut queue,
+            json!({"op":"tick","key":broadcast,"loading":true}),
+        );
+        assert!(fallback["plan"].is_null());
+        assert_eq!(queue.status()["queue"][0]["youtube_live"], true);
+
+        let stepped = apply(&mut queue, json!({"op":"next"}));
+        assert_eq!(stepped["plan"]["current"]["key"], vod);
+        assert!(
+            stepped["plan"]["next"].is_null(),
+            "known live is not prepared"
+        );
+        let replay = apply(&mut queue, json!({"op":"play","key":broadcast}));
+        assert_eq!(replay["plan"]["current"]["youtube_live"], true);
+        let archived = apply(
+            &mut queue,
+            json!({"op":"tick","key":broadcast,"youtube_live":false,"position":25,"duration":89}),
+        );
+        assert_eq!(archived["dirty"], true);
+        assert_eq!(archived["plan"]["next"]["key"], vod);
+        let status = queue.state();
+        assert_eq!(status["queue"][0]["youtube_live"], false);
+        assert_eq!(status["queue"][0]["duration"], 89.);
+        assert_eq!(status["queue"][2]["key"], duplicate);
+        assert_eq!(status["queue"][2]["youtube_live"], false);
+        assert_eq!(status["duration"], 89.);
+        assert_eq!(status["position"], 25.);
+        let seek = apply(
+            &mut queue,
+            json!({"op":"seek","key":broadcast,"position":45}),
+        );
+        assert_eq!(seek["transport"]["position"], 45.);
+        let ended = apply(&mut queue, json!({"op":"ended","key":broadcast}));
+        assert_eq!(ended["plan"]["current"]["key"], vod);
+        assert_eq!(ended["plan"]["next"]["key"], duplicate);
+    }
+
+    #[test]
+    fn manual_steps_save_both_clips_and_ignore_a_mismatched_player_checkpoint() {
+        let (dir, mut queue) = TestDir::open();
+        let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        let second = add(&mut queue, SECOND, false)["plan"]["next"]["key"].clone();
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"position":30.0,"playing":true}),
+        );
+        let next = apply(
+            &mut queue,
+            json!({"op":"next","_step_checkpoint":{"key":first,"position":41.25}}),
+        );
+        assert_eq!(next["plan"]["current"]["key"], second);
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":second,"position":63.5,"playing":true}),
+        );
+
+        let previous = apply(
+            &mut queue,
+            json!({"op":"previous","_step_checkpoint":{"key":first,"position":99.0}}),
+        );
+        assert_eq!(previous["plan"]["current"]["key"], first);
+        assert_eq!(previous["plan"]["current"]["resume"], 41.25);
+
+        let next = apply(
+            &mut queue,
+            json!({"op":"next","_step_checkpoint":{"key":first,"position":48.0}}),
+        );
+        assert_eq!(next["plan"]["current"]["key"], second);
+        assert_eq!(next["plan"]["current"]["resume"], 63.5);
+        queue.checkpoint().unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&dir.0).unwrap();
+        assert_eq!(queue.status()["position"], 63.5);
+        let back = apply(&mut queue, json!({"op":"previous"}));
+        assert_eq!(back["plan"]["current"]["key"], first);
+        assert_eq!(back["plan"]["current"]["resume"], 48.0);
+    }
+
+    #[test]
+    fn previous_without_a_distinct_target_keeps_the_position_and_history() {
+        let (_dir, mut queue) = TestDir::open();
+        let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"position":57.0,"playing":true}),
+        );
+        for repeat in ["off", "all"] {
+            apply(&mut queue, json!({"op":"repeat","repeat":repeat}));
+            let before = queue.status();
+            for wrap in [false, true] {
+                let previous = apply(&mut queue, json!({"op":"previous","_osd_wrap":wrap}));
+                assert!(previous["transport"].is_null());
+                assert!(previous["plan"].is_null());
+                assert!(previous["receipt"].is_null());
+                assert_eq!(queue.status(), before);
+            }
+            let next = apply(&mut queue, json!({"op":"next","_osd_wrap":true}));
+            assert!(next["plan"].is_null());
+            assert_eq!(queue.status(), before);
+        }
+    }
+
+    #[test]
+    fn manual_next_wrap_resumes_a_distinct_clip_without_changing_eof_repeat() {
+        for (repeat, reshuffle, wrap) in [
+            ("off", false, true),
+            ("all", false, false),
+            ("all", true, false),
+        ] {
+            let (_dir, mut queue) = TestDir::open();
+            let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+            let second = add(&mut queue, SECOND, false)["plan"]["next"]["key"].clone();
+            apply(
+                &mut queue,
+                json!({"op":"playlist_options","repeat":repeat,"reshuffle":reshuffle}),
+            );
+            apply(
+                &mut queue,
+                json!({"op":"tick","key":first,"position":31.0,"playing":true}),
+            );
+            apply(&mut queue, json!({"op":"next"}));
+            apply(
+                &mut queue,
+                json!({"op":"tick","key":second,"position":49.0,"playing":true}),
+            );
+            let next = apply(&mut queue, json!({"op":"next","_osd_wrap":wrap}));
+            assert_eq!(next["plan"]["current"]["key"], first);
+            assert_eq!(next["plan"]["current"]["resume"], 31.0);
+
+            let status = queue.status();
+            let saved = status["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["key"] == second)
+                .unwrap();
+            assert_eq!(saved["resume"], 49.0);
+
+            if repeat == "all" && !reshuffle {
+                let ended = apply(&mut queue, json!({"op":"ended","key":first}));
+                assert_eq!(ended["plan"]["current"]["key"], second);
+                assert_eq!(ended["plan"]["current"]["resume"], 0.0);
+                assert_eq!(ended["plan"]["restart"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_of_navigation_use_current_bookmarks_but_explicit_seek_still_replays() {
+        let (_dir, mut queue) = TestDir::open();
+        let first = add(&mut queue, FIRST, true)["plan"]["current"]["key"].clone();
+        let second = add(&mut queue, SECOND, false)["plan"]["next"]["key"].clone();
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"position":38.0,"playing":true}),
+        );
+        let next = apply(&mut queue, json!({"op":"next"}));
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":second,"position":61.0,"playing":true}),
+        );
+        let undo = apply(
+            &mut queue,
+            json!({"op":"undo","token":next["receipt"]["undo_token"]}),
+        );
+        assert_eq!(undo["plan"]["current"]["key"], first);
+        assert_eq!(undo["plan"]["current"]["resume"], 38.0);
+        let token = queue.status()["history"]["token"].clone();
+        let redo = apply(&mut queue, json!({"op":"redo","token":token}));
+        assert_eq!(redo["plan"]["current"]["key"], second);
+        assert_eq!(redo["plan"]["current"]["resume"], 61.0);
+
+        let previous = apply(&mut queue, json!({"op":"previous"}));
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":first,"position":47.0,"playing":true}),
+        );
+        apply(
+            &mut queue,
+            json!({"op":"undo","token":previous["receipt"]["undo_token"]}),
+        );
+        let token = queue.status()["history"]["token"].clone();
+        let redo = apply(&mut queue, json!({"op":"redo","token":token}));
+        assert_eq!(redo["plan"]["current"]["key"], first);
+        assert_eq!(redo["plan"]["current"]["resume"], 47.0);
+
+        let seek = apply(&mut queue, json!({"op":"seek","position":20.0}));
+        assert_eq!(seek["transport"]["position"], 20.0);
+        let undo = apply(
+            &mut queue,
+            json!({"op":"undo","token":seek["receipt"]["undo_token"]}),
+        );
+        assert_eq!(undo["transport"]["position"], 47.0);
+        let restart = apply(&mut queue, json!({"op":"play","key":first,"restart":true}));
+        assert_eq!(restart["plan"]["restart"], true);
+        assert_eq!(restart["plan"]["current"]["resume"], 12.0);
     }
 
     #[test]
@@ -1685,7 +2395,15 @@ mod tests {
             output["plan"]["current"]["stream_url"],
             "rtsp://operator:secret@camera.test/main?token=hidden"
         );
-        let snapshot = queue.state().to_string();
+        let camera = output["plan"]["current"]["key"].clone();
+        apply(
+            &mut queue,
+            json!({"op":"tick","key":camera,"youtube_live":true}),
+        );
+        let state = queue.state();
+        assert_eq!(state["queue"][0]["provider"], "live");
+        assert!(state["queue"][0]["youtube_live"].is_null());
+        let snapshot = state.to_string();
         assert!(
             !snapshot.contains("stream_url")
                 && !snapshot.contains("secret")

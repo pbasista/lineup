@@ -42,6 +42,18 @@ pub(crate) async fn open(item: &Value) -> Result<(String, Option<Relay>)> {
     Ok((endpoint, Some(relay)))
 }
 
+pub(crate) async fn start_public_hls(
+    root: url::Url,
+    client: reqwest::Client,
+    headers: reqwest::header::HeaderMap,
+    allowed: fn(&url::Url) -> bool,
+) -> Result<(String, Relay)> {
+    anyhow::ensure!(allowed(&root), "Invalid stream address");
+    let (endpoint, relay, _) =
+        relay::start_relay(root, client, headers, false, Some(allowed)).await?;
+    Ok((endpoint, relay))
+}
+
 // A 4K HEVC reference frame alone can require 24 MiB. A full reference set,
 // worker frames and display surfaces can exhaust a small appliance before
 // runtime frame-drop monitoring gets its first sample.

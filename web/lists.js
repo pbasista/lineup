@@ -57,7 +57,8 @@ export function usePlaylistPlay({ player, presentation }, connected, run) {
 export function PlaylistRowControls({ list: { name, items }, active, resumeKey, running, disabled, browse, onPlay }) {
   const resumeItem = resumeKey && items.find(({ key }) => key === resumeKey);
   const resumeTitle = resumeItem?.title || resumeItem?.id;
-  const playLabel = running ? t('{name} is playing', { name }) : resumeItem ? t('Resume {name}', { name }) : t('Play {name}', { name });
+  const playLabel = running ? t('{name} is playing', { name })
+    : resumeItem && resumeItem.youtube_live !== true ? t('Resume {name}', { name }) : t('Play {name}', { name });
   const blocked = disabled || !items.length || running;
   const count = items.length;
   const browseLabel = active

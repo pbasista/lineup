@@ -1,5 +1,20 @@
 # LineUp changelog
 
+## 0.2.1
+
+- Join public [YouTube live broadcasts](GUIDE.md#live-cameras-and-broadcasts) on Linux and Android when a compatible HLS stream is available. Playback starts at the live edge without saving a recording.
+- Open **Video quality** with the TV remote to prioritize resolution, prioritize frame rate or set a resolution limit. On Android, you can also switch **Dynamic range** between **Auto** and **SDR only** without changing the resolution preference.
+- **Previous** switches to the preceding clip instead of restarting the current one. **Previous** and **Next** preserve playback positions.
+- On both platforms, the video title appears below the progress line. A floating panel at the bottom shows stream details, selected tracks and playback controls.
+- On Android, tap or drag on or just below the top progress line to seek. SponsorBlock colors distinguish played and upcoming segments.
+- Linux now shows a centered playlist picker, a brief now-playing notification and a horizontal row of audio scenes. Use Left and Right to browse scenes and OK to jump to one.
+- Browser tabs show the device name first so you can distinguish controllers for different players. The Linux controller now saves the frame-rate preference.
+- Android follows longer YouTube media redirects and retries quality checks that time out. If playback falls back to a lower quality, the TV and browser show why.
+- Android now shows the selected YouTube subtitles and uses the saved language on later clips when available.
+- The Android TV welcome screen, playback details and player warnings use the selected TV language.
+- On Android TV, rewinding after a stream change no longer silences audio until playback reaches the old position.
+- Android supports MP3 audio over RTSP and handles padded HEVC packets and stereo AAC camera streams.
+
 ## 0.2.0
 
 - Run LineUp directly on Android TV, phones and tablets with the [experimental Android APK](ANDROID.md#download-and-install). It requires Android 8 or later on ARMv7 or ARM64. Use the same browser controller as Linux, a remote or touch controls.

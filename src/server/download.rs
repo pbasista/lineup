@@ -61,12 +61,13 @@ struct Selection {
 fn select(snapshot: &Snapshot, scope: Scope) -> HttpResult<Selection> {
     let clip = |position, item: &Value| {
         let id = text(item, "id");
-        (crate::library::youtube(item) && snapshot["cache_downloads"][id].is_object()).then(|| {
-            Clip {
-                position,
-                id: id.to_owned(),
-                title: safe_name(text(item, "title"), "LineUp"),
-            }
+        (crate::library::youtube(item)
+            && item["youtube_live"] != true
+            && snapshot["cache_downloads"][id].is_object())
+        .then(|| Clip {
+            position,
+            id: id.to_owned(),
+            title: safe_name(text(item, "title"), "LineUp"),
         })
     };
     match scope {
@@ -328,6 +329,7 @@ mod tests {
             "active_playlist":"current",
             "queue":[
                 {"key":"sample","local":true,"id":"abcdefghijk"},
+                {"key":"broadcast","youtube_live":true,"id":"abcdefghijk"},
                 {"key":"current-clip","id":"abcdefghijk","title":"Currently queued"}
             ],
             "playlists":[
@@ -351,6 +353,7 @@ mod tests {
         let data = library();
         let single = |key: &str| select(&data, Scope::Clip(key.into()));
         assert!(single("sample").is_err());
+        assert!(single("broadcast").is_err());
         assert!(single("missing").is_err());
         assert!(single("abcdefghijk").is_err());
         assert_eq!(single("repeat").ok().unwrap().clips[0].title, "A");

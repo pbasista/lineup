@@ -406,7 +406,8 @@ small { font-size: .79rem; }
 .video-option .option-buttons button { flex: 0 1 auto; }
 .now-top .eyebrow { color: var(--accent); }
 .now-quality { gap: .28rem; color: var(--accent); }
-.now-quality svg { width: 13px; height: 13px; }
+.now-quality-notice { gap: .28rem; justify-content: flex-start; }
+.now-quality svg, .now-quality-notice svg { width: 13px; height: 13px; flex: none; }
 .now-meta { font-size: .82rem; overflow-wrap: anywhere; }
 .now-facts, .now-tracks { min-width: 0; padding: .48rem var(--now-pad); border-top: 1px solid var(--line); }
 .now-facts, .now-track-status { color: var(--muted); font-size: .79rem; }

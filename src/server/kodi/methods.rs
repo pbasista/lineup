@@ -348,7 +348,9 @@ pub(super) async fn invoke(
             Ok(json!(View(&snapshot(web)).muted()))
         }
         "System.GetProperties" => view::project(&params.fields()?, |field| match field {
-            "canshutdown" | "cansuspend" => Some(json!(POWER_CONTROL && tv_power(view) != "unavailable")),
+            "canshutdown" | "cansuspend" => {
+                Some(json!(POWER_CONTROL && tv_power(view) != "unavailable"))
+            }
             "canhibernate" | "canreboot" => Some(json!(false)),
             _ => None,
         }),
@@ -610,8 +612,10 @@ fn introspect(params: &Params<'_>, access: Access, announcing: bool) -> RpcResul
         }
         if descriptions {
             schema["description"] = json!(match method.name {
-                "Addons.ExecuteAddon" if !POWER_CONTROL => "Play a YouTube link. Does not launch add-ons.",
-                "Input.ExecuteAction" if !POWER_CONTROL => "Send a supported navigation or media action.",
+                "Addons.ExecuteAddon" if !POWER_CONTROL =>
+                    "Play a YouTube link. Does not launch add-ons.",
+                "Input.ExecuteAction" if !POWER_CONTROL =>
+                    "Send a supported navigation or media action.",
                 _ => method.description,
             });
         }

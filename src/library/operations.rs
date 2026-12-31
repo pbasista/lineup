@@ -5,7 +5,8 @@ use rand::seq::SliceRandom;
 use serde_json::{Value, json};
 
 use super::{
-    Clips, LIMIT, Library, MAX_PLAYLISTS, Playback, available, key, live, number, set_resume, text,
+    Clips, LIMIT, Library, MAX_PLAYLISTS, Playback, available, key, live_playback, number,
+    set_resume, text,
 };
 
 pub(crate) fn find_item(items: &[Value], key: &str) -> Option<usize> {
@@ -178,7 +179,10 @@ impl Library {
         );
         let items = self.items(selector)?;
         let index = find_item(items, key).context("Entry missing")?;
-        ensure!(!live(&items[index]), "Live streams have no saved position");
+        ensure!(
+            !live_playback(&items[index]),
+            "Live streams have no saved position"
+        );
         Ok((items, index))
     }
 

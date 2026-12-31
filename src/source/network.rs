@@ -15,6 +15,7 @@ use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use reqwest::{
     Client,
     dns::{Addrs, Name, Resolve, Resolving},
+    header::{HeaderMap, HeaderName, HeaderValue},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -55,16 +56,129 @@ fn https(input: &str) -> Option<Url> {
         return None;
     }
     let url = Url::parse(input).ok()?;
-    (url.port().is_none()
+    clean_https(&url).then_some(url)
+}
+
+fn clean_https(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.as_str().len() <= MAX_URL
+        && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.fragment().is_none())
-    .then_some(url)
+        && url.fragment().is_none()
 }
 
 pub(super) fn media_url(input: &str) -> Option<Url> {
     let url = https(input)?;
     (googlevideo(url.host_str()?) && url.path() == "/videoplayback").then_some(url)
+}
+
+const HLS_PLAYLIST_PATH: &str = "/api/manifest/hls_playlist/";
+
+pub(super) fn live_playlist_url(input: &str) -> Option<Url> {
+    let url = https(input)?;
+    (url.host_str() == Some("manifest.googlevideo.com") && playlist_path(&url)).then_some(url)
+}
+
+fn playlist_path(url: &Url) -> bool {
+    url.path()
+        .strip_prefix(HLS_PLAYLIST_PATH)
+        .is_some_and(|tail| !tail.is_empty())
+}
+
+fn live_resource_url(url: &Url) -> bool {
+    clean_https(url)
+        && url.host_str().is_some_and(googlevideo)
+        && (url.path() == "/videoplayback"
+            || url.path().starts_with("/videoplayback/")
+            || playlist_path(url))
+}
+
+pub(crate) async fn open_youtube_live(
+    track: &serde_json::Value,
+) -> anyhow::Result<(String, crate::live::Relay)> {
+    use anyhow::Context;
+
+    use super::youtube::policy::{TextStyle, allowed_headers};
+
+    let root = track["url"]
+        .as_str()
+        .and_then(live_playlist_url)
+        .context("Invalid YouTube live stream URL")?;
+    let mut headers = HeaderMap::new();
+    for (name, value) in allowed_headers(&track["headers"], TextStyle::Plain) {
+        if let Ok(value) = HeaderValue::from_str(value.as_str().unwrap()) {
+            headers.insert(HeaderName::from_bytes(name.as_bytes()).unwrap(), value);
+        }
+    }
+    let client = Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .referer(false)
+        .dns_resolver(Arc::new(MediaDns))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() <= 10
+                && !attempt.previous().contains(attempt.url())
+                && live_resource_url(attempt.url())
+                && (!attempt.previous().first().is_some_and(playlist_path)
+                    || playlist_path(attempt.url()))
+            {
+                attempt.follow()
+            } else {
+                attempt.error("disallowed live media redirect")
+            }
+        }))
+        .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(1)
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(10))
+        .build()
+        .context("Could not initialize YouTube live streaming")?;
+    crate::live::start_public_hls(root, client, headers, live_resource_url).await
+}
+
+#[cfg(test)]
+#[test]
+fn youtube_live_request_urls_are_confined_to_google_video() {
+    assert!(
+        live_playlist_url("https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/91")
+            .is_some()
+    );
+    for (url, allowed) in [
+        (
+            "https://rr2---sn-hpa7zn76.googlevideo.com/videoplayback/id/abcdefghijk",
+            true,
+        ),
+        (
+            "https://rr2---sn-hpa7zn76.googlevideo.com/videoplayback?sig=test",
+            true,
+        ),
+        ("https://rr2.googlevideo.com:8443/videoplayback", false),
+        (
+            "https://user@manifest.googlevideo.com/api/manifest/hls_playlist/91",
+            false,
+        ),
+        (
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/%2e%2e/vod",
+            false,
+        ),
+        (
+            "https://manifest.googlevideo.com/videoplayback#anything",
+            false,
+        ),
+        (
+            "https://manifest.googlevideo.com.evil.test/videoplayback",
+            false,
+        ),
+        ("https://192.168.1.1/videoplayback", false),
+        ("http://rr2.googlevideo.com/videoplayback", false),
+    ] {
+        assert_eq!(
+            live_resource_url(&Url::parse(url).unwrap()),
+            allowed,
+            "{url}"
+        );
+    }
 }
 
 pub(super) const SUBTITLE_HOST: &str = "www.youtube.com";

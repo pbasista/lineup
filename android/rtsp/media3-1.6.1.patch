@@ -1,0 +1,295 @@
+--- a/androidx/media3/exoplayer/rtsp/MediaDescription.java
++++ b/androidx/media3/exoplayer/rtsp/MediaDescription.java
+@@ -117,6 +117,7 @@
+     private static final int RTP_STATIC_PAYLOAD_TYPE_PCMA = 8;
+     private static final int RTP_STATIC_PAYLOAD_TYPE_L16_STEREO = 10;
+     private static final int RTP_STATIC_PAYLOAD_TYPE_L16_MONO = 11;
++    private static final int RTP_STATIC_PAYLOAD_TYPE_MPA = 14;
+ 
+     private final String mediaType;
+     private final int port;
+@@ -232,6 +233,8 @@
+ 
+       switch (rtpPayloadType) {
+         // See RFC3551 Section 6.
++        case RTP_STATIC_PAYLOAD_TYPE_MPA:
++          return "14 MPA/90000";
+         case RTP_STATIC_PAYLOAD_TYPE_PCMU:
+           return constructAudioRtpMap(
+               RTP_STATIC_PAYLOAD_TYPE_PCMU,
+--- a/androidx/media3/exoplayer/rtsp/RtpPacket.java
++++ b/androidx/media3/exoplayer/rtsp/RtpPacket.java
+@@ -30,8 +30,6 @@
+ 
+ /**
+  * Represents the header and the payload of an RTP packet.
+- *
+- * <p>Not supported parsing at the moment: header extension and CSRC.
+  *
+  * <p>Structure of an RTP header (RFC3550, Section 5.1).
+  *
+@@ -223,30 +221,42 @@
+     // Word 2.
+     int ssrc = packetBuffer.readInt();
+ 
+-    // CSRC.
+-    byte[] csrc;
+-    if (csrcCount > 0) {
+-      csrc = new byte[csrcCount * CSRC_SIZE];
+-      for (int i = 0; i < csrcCount; i++) {
+-        packetBuffer.readBytes(csrc, i * CSRC_SIZE, CSRC_SIZE);
++    int csrcLength = csrcCount * CSRC_SIZE;
++    if (packetBuffer.bytesLeft() < csrcLength) {
++      return null;
++    }
++    byte[] csrc = csrcLength == 0 ? EMPTY : new byte[csrcLength];
++    packetBuffer.readBytes(csrc, 0, csrcLength);
++
++    if (hasExtension) {
++      if (packetBuffer.bytesLeft() < 4) {
++        return null;
+       }
+-    } else {
+-      csrc = EMPTY;
+-    }
+-
+-    // Extension.
+-    if (hasExtension) {
+-      // Skip profile-defined data
+-      packetBuffer.skipBytes(2);
+-      int headerExtensionPayloadLength = packetBuffer.readShort();
+-      if (headerExtensionPayloadLength != 0) {
+-        packetBuffer.skipBytes(headerExtensionPayloadLength * 4);
++      packetBuffer.skipBytes(2); // Extension profile ID.
++      int extensionBytes = packetBuffer.readUnsignedShort() * 4;
++      if (packetBuffer.bytesLeft() < extensionBytes) {
++        return null;
+       }
+-    }
+-
+-    // Everything else will be RTP payload.
+-    byte[] payloadData = new byte[packetBuffer.bytesLeft()];
+-    packetBuffer.readBytes(payloadData, 0, packetBuffer.bytesLeft());
++      packetBuffer.skipBytes(extensionBytes);
++    }
++
++    int payloadLength = packetBuffer.bytesLeft();
++    if (padding) {
++      // RFC 3550: the last octet counts all padding, including itself. It is not codec data.
++      if (payloadLength == 0) {
++        return null;
++      }
++      int paddingLength = packetBuffer.getData()[packetBuffer.limit() - 1] & 0xFF;
++      if (paddingLength == 0 || paddingLength > payloadLength) {
++        return null;
++      }
++      payloadLength -= paddingLength;
++    }
++    if (payloadLength == 0) {
++      return null;
++    }
++    byte[] payloadData = new byte[payloadLength];
++    packetBuffer.readBytes(payloadData, 0, payloadLength);
+ 
+     Builder builder = new Builder();
+     return builder
+--- a/androidx/media3/exoplayer/rtsp/RtpPacketReorderingQueue.java
++++ b/androidx/media3/exoplayer/rtsp/RtpPacketReorderingQueue.java
+@@ -17,8 +17,6 @@
+ package androidx.media3.exoplayer.rtsp;
+ 
+ import static java.lang.Math.abs;
+-import static java.lang.Math.max;
+-import static java.lang.Math.min;
+ 
+ import androidx.annotation.GuardedBy;
+ import androidx.annotation.Nullable;
+@@ -176,21 +174,6 @@
+    *     means that {@code sequenceNumber} is logically before {@code previousSequenceNumber}.
+    */
+   private static int calculateSequenceNumberShift(int sequenceNumber, int previousSequenceNumber) {
+-    int sequenceShift = sequenceNumber - previousSequenceNumber;
+-    if (abs(sequenceShift) > MAX_SEQUENCE_LEAP_ALLOWED) {
+-      int shift =
+-          min(sequenceNumber, previousSequenceNumber)
+-              - max(sequenceNumber, previousSequenceNumber)
+-              + RtpPacket.MAX_SEQUENCE_NUMBER;
+-      // Check whether this is actually an wrap-over. For example, it is a wrap around if receiving
+-      // 65500 (prevSequenceNumber) after 1 (sequenceNumber); but it is not when prevSequenceNumber
+-      // is 30000.
+-      if (shift < MAX_SEQUENCE_LEAP_ALLOWED) {
+-        return sequenceNumber < previousSequenceNumber
+-            ? /* receiving 65000 (curr) then 1 (prev) */ shift
+-            : /* receiving 1 (curr) then 65500 (prev) */ -shift;
+-      }
+-    }
+-    return sequenceShift;
++    return (short) (sequenceNumber - previousSequenceNumber);
+   }
+ }
+--- a/androidx/media3/exoplayer/rtsp/RtpPayloadFormat.java
++++ b/androidx/media3/exoplayer/rtsp/RtpPayloadFormat.java
+@@ -42,6 +42,7 @@
+   public static final String RTP_MEDIA_AC3 = "AC3";
+   public static final String RTP_MEDIA_AMR = "AMR";
+   public static final String RTP_MEDIA_AMR_WB = "AMR-WB";
++  static final String RTP_MEDIA_MPA = "MPA";
+   public static final String RTP_MEDIA_MPEG4_GENERIC = "MPEG4-GENERIC";
+   public static final String RTP_MEDIA_MPEG4_LATM_AUDIO = "MP4A-LATM";
+   public static final String RTP_MEDIA_MPEG4_VIDEO = "MP4V-ES";
+@@ -67,6 +68,7 @@
+       case RTP_MEDIA_H263_2000:
+       case RTP_MEDIA_H264:
+       case RTP_MEDIA_H265:
++      case RTP_MEDIA_MPA:
+       case RTP_MEDIA_MPEG4_GENERIC:
+       case RTP_MEDIA_MPEG4_LATM_AUDIO:
+       case RTP_MEDIA_MPEG4_VIDEO:
+@@ -98,6 +100,8 @@
+         return MimeTypes.AUDIO_AMR_NB;
+       case RTP_MEDIA_AMR_WB:
+         return MimeTypes.AUDIO_AMR_WB;
++      case RTP_MEDIA_MPA:
++        return MimeTypes.AUDIO_MPEG;
+       case RTP_MEDIA_MPEG4_GENERIC:
+       case RTP_MEDIA_MPEG4_LATM_AUDIO:
+         return MimeTypes.AUDIO_AAC;
+--- a/androidx/media3/exoplayer/rtsp/RtspMediaTrack.java
++++ b/androidx/media3/exoplayer/rtsp/RtspMediaTrack.java
+@@ -221,6 +221,11 @@
+ 
+     ImmutableMap<String, String> fmtpParameters = mediaDescription.getFmtpParametersAsMap();
+     switch (mimeType) {
++      case MimeTypes.AUDIO_MPEG:
++        // MPA's RTP clock is not the encoded sample rate (RFC 3551, section 4.5.13).
++        // Media3 needs a format before PLAY. Use the camera default until the frame header.
++        formatBuilder.setSampleRate(48_000);
++        break;
+       case MimeTypes.AUDIO_AAC:
+         checkArgument(channelCount != C.INDEX_UNSET);
+         checkArgument(!fmtpParameters.isEmpty(), "missing attribute fmtp");
+@@ -327,6 +332,22 @@
+       String mediaEncoding,
+       int channelCount,
+       int sampleRate) {
++    @Nullable String config = fmtpAttributes.get(PARAMETER_MP4A_CONFIG);
++    if (config != null && !RtpPayloadFormat.RTP_MEDIA_MPEG4_LATM_AUDIO.equals(mediaEncoding)) {
++      // MPEG4-GENERIC carries the decoder's AudioSpecificConfig, not a StreamMuxConfig.
++      byte[] initializationData = Util.getBytesFromHexString(config);
++      try {
++        AacUtil.Config audioConfig = AacUtil.parseAudioSpecificConfig(initializationData);
++        formatBuilder
++            .setSampleRate(audioConfig.sampleRateHz)
++            .setChannelCount(audioConfig.channelCount)
++            .setCodecs(audioConfig.codecs)
++            .setInitializationData(ImmutableList.of(initializationData));
++      } catch (ParserException e) {
++        throw new IllegalArgumentException(e);
++      }
++      return;
++    }
+     @Nullable String profileLevel = fmtpAttributes.get(PARAMETER_PROFILE_LEVEL_ID);
+     if (profileLevel == null && mediaEncoding.equals(RtpPayloadFormat.RTP_MEDIA_MPEG4_LATM_AUDIO)) {
+       // As defined in RFC3016 Section 5.3 for MPEG4-LATM, if profile-level-id is not specified,
+@@ -456,15 +477,17 @@
+     checkArgument(
+         fmtpAttributes.containsKey(PARAMETER_H265_SPROP_PPS), "missing sprop-pps parameter");
+     String spropPPS = checkNotNull(fmtpAttributes.get(PARAMETER_H265_SPROP_PPS));
+-    ImmutableList<byte[]> initializationData =
+-        ImmutableList.of(
+-            getInitializationDataFromParameterSet(spropVPS),
+-            getInitializationDataFromParameterSet(spropSPS),
+-            getInitializationDataFromParameterSet(spropPPS));
+-    formatBuilder.setInitializationData(initializationData);
++    byte[] vps = getInitializationDataFromParameterSet(spropVPS);
++    byte[] spsNalDataWithStartCode = getInitializationDataFromParameterSet(spropSPS);
++    byte[] pps = getInitializationDataFromParameterSet(spropPPS);
++    // MediaCodec expects all HEVC parameter sets in csd-0, in VPS/SPS/PPS order.
++    byte[] csd = new byte[vps.length + spsNalDataWithStartCode.length + pps.length];
++    System.arraycopy(vps, 0, csd, 0, vps.length);
++    System.arraycopy(spsNalDataWithStartCode, 0, csd, vps.length, spsNalDataWithStartCode.length);
++    System.arraycopy(pps, 0, csd, vps.length + spsNalDataWithStartCode.length, pps.length);
++    formatBuilder.setInitializationData(ImmutableList.of(csd));
+ 
+     // Process the SPS (Sequence Parameter Set).
+-    byte[] spsNalDataWithStartCode = initializationData.get(1);
+     NalUnitUtil.H265SpsData spsData =
+         NalUnitUtil.parseH265SpsNalUnit(
+             spsNalDataWithStartCode,
+--- a/androidx/media3/exoplayer/rtsp/reader/DefaultRtpPayloadReaderFactory.java
++++ b/androidx/media3/exoplayer/rtsp/reader/DefaultRtpPayloadReaderFactory.java
+@@ -42,6 +42,8 @@
+       case MimeTypes.AUDIO_AMR_NB:
+       case MimeTypes.AUDIO_AMR_WB:
+         return new RtpAmrReader(payloadFormat);
++      case MimeTypes.AUDIO_MPEG:
++        return new RtpMpegAudioReader(payloadFormat);
+       case MimeTypes.AUDIO_OPUS:
+         return new RtpOpusReader(payloadFormat);
+       case MimeTypes.AUDIO_RAW:
+--- a/androidx/media3/exoplayer/rtsp/reader/RtpAacReader.java
++++ b/androidx/media3/exoplayer/rtsp/reader/RtpAacReader.java
+@@ -18,3 +18,2 @@
+ import static androidx.media3.common.util.Assertions.checkNotNull;
+-import static androidx.media3.exoplayer.rtsp.reader.RtpReaderUtils.toSampleTimeUs;
+ 
+@@ -28,3 +27,3 @@
+ import com.google.common.base.Ascii;
+-import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
++import androidx.annotation.Nullable;
+ 
+@@ -50,7 +49,8 @@
+   private final int numBitsInAuHeader;
+ 
+-  private long firstReceivedTimestamp;
++  private final RtpSampleClock clock;
++  private boolean firstPacket;
++  private int secondSequence = C.INDEX_UNSET;
+-  private @MonotonicNonNull TrackOutput trackOutput;
++  @Nullable private TrackOutput trackOutput;
+-  private long startTimeOffsetUs;
+ 
+   public RtpAacReader(RtpPayloadFormat payloadFormat) {
+@@ -59,2 +59,3 @@
+     this.sampleRate = this.payloadFormat.clockRate;
++    this.clock = new RtpSampleClock(sampleRate);
+ 
+@@ -85,3 +86,5 @@
+   public void onReceivingFirstPacket(long timestamp, int sequenceNumber) {
+-    this.firstReceivedTimestamp = timestamp;
++    clock.reset(timestamp, 0);
++    firstPacket = true;
++    secondSequence = C.INDEX_UNSET;
+   }
+@@ -111,6 +114,21 @@
+     int auHeadersBitLength = data.readShort();
+     int auHeaderCount = auHeadersBitLength / numBitsInAuHeader;
+-    long sampleTimeUs =
+-        toSampleTimeUs(startTimeOffsetUs, timestamp, firstReceivedTimestamp, sampleRate);
++    long sampleTimeUs = clock.timeUs(timestamp);
++    // Some live encoders send one AAC-LC frame at PLAY, then start both tracks
++    // at the next video keyframe. The video clock starts there, not at PLAY.
++    // Bridge only this first, lossless gap; preserve later gaps and seeks.
++    if (firstPacket) {
++      firstPacket = false;
++      if (sampleTimeUs == 0 && rtpMarker && auHeaderCount == 1
++          && "mp4a.40.2".equals(payloadFormat.format.codecs)) {
++        secondSequence = (sequenceNumber + 1) & 0xFFFF;
++      }
++    } else if (secondSequence != C.INDEX_UNSET) {
++      if (secondSequence == sequenceNumber && sampleTimeUs > 500_000 && rtpMarker && auHeaderCount == 1) {
++        sampleTimeUs = 1024L * C.MICROS_PER_SECOND / sampleRate;
++        clock.reset(timestamp, sampleTimeUs);
++      }
++      secondSequence = C.INDEX_UNSET;
++    }
+ 
+     // Points to the start of the AU-headers (right past the AU-headers-length).
+@@ -147,4 +165,5 @@
+   public void seek(long nextRtpTimestamp, long timeUs) {
+-    firstReceivedTimestamp = nextRtpTimestamp;
+-    startTimeOffsetUs = timeUs;
++    clock.reset(nextRtpTimestamp, timeUs);
++    firstPacket = false;
++    secondSequence = C.INDEX_UNSET;
+   }

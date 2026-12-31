@@ -12,7 +12,7 @@ use url::Url;
 pub(super) use super::{catalog, playlist::*};
 use crate::youtube::parse_link;
 pub(super) use crate::{
-    library_model::{number, text},
+    library_model::{live_playback, number, text},
     web::{Snapshot, Web as WebState},
 };
 

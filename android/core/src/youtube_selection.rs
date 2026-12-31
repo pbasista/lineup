@@ -99,8 +99,10 @@ enum Mode {
 #[derive(Default)]
 pub(super) struct Caps<'a> {
     raw: Option<&'a Value>,
-    limit: f64,
+    device_limit: f64,
+    max_height: f64,
     prefer_fps: bool,
+    prefer_sdr: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -120,17 +122,33 @@ impl QualityTarget {
 impl<'a> Caps<'a> {
     pub(super) fn new(request: &'a Value) -> Self {
         let raw = request.get("caps").filter(|caps| !caps.is_null());
-        let requested = n(&request["maxHeight"]);
-        let limit = if requested > 0. {
-            requested
-        } else {
-            raw.map_or(0., |caps| n(&caps["maxHeight"]))
-        };
         Self {
             raw,
-            limit,
+            device_limit: raw.map_or(0., |caps| n(&caps["maxHeight"])),
+            max_height: n(&request["maxHeight"]),
             prefer_fps: request["prefer_fps"] == true,
+            prefer_sdr: request["prefer_sdr"] == true,
         }
+    }
+
+    fn fps_first(&self) -> bool {
+        self.prefer_fps && self.max_height <= 0.
+    }
+
+    fn video_score(&self, width: f64, height: f64, fps: f64, hdr: bool) -> VideoQuality {
+        let fps_first = self.fps_first();
+        [
+            if self.max_height > 0. {
+                height
+            } else if fps_first {
+                nominal_fps(fps)
+            } else {
+                0.
+            },
+            f64::from(u8::from(hdr)),
+            width * height,
+            if fps_first { 0. } else { fps },
+        ]
     }
 
     fn fps(&self, family: usize, tier: usize) -> f64 {
@@ -157,36 +175,53 @@ impl<'a> Caps<'a> {
         } else {
             policy::audio_codec(name)?
         };
+        self.supports_audio(codec).then_some(codec)
+    }
+
+    fn supports_audio(&self, codec: &str) -> bool {
         self.raw
             .and_then(|raw| raw.get("audio"))
             .is_none_or(|audio| array(audio).iter().any(|item| item == codec))
-            .then_some(codec)
     }
 
     fn target(&self, offered_rate: Option<f64>) -> QualityTarget {
         let max_tier = DIMENSIONS
             .iter()
-            .rposition(|&(_, short)| self.limit <= 0. || self.limit >= short)
+            .rposition(|&(_, short)| {
+                (self.max_height <= 0. || self.max_height >= short)
+                    && (self.device_limit <= 0. || self.device_limit >= short)
+            })
             .unwrap_or_default();
-        let hdr_supported = self.hdr("hdr10") || self.hdr("hlg");
+        let hdr_supported = !self.prefer_sdr && (self.hdr("hdr10") || self.hdr("hlg"));
+        let priority = |(hdr, tier, fps): (bool, usize, f64)| {
+            if self.max_height > 0. {
+                (tier, usize::from(hdr), fps)
+            } else {
+                (usize::from(hdr), tier, fps)
+            }
+        };
         let mut best = None;
         // Decoder limits are not an inventory. YouTube's regular AVC ladder
         // tops out at 1080p; HEVC is only a quality signal when actually offered.
         for family in [0, 1, 4, 5, 6] {
             let hdr = hdr_supported && matches!(family, 1 | 5);
-            let ceiling = if family == 6 { max_tier.min(4) } else { max_tier };
+            let ceiling = if family == 6 {
+                max_tier.min(4)
+            } else {
+                max_tier
+            };
             for device_tier in (0..DIMENSIONS.len()).rev() {
                 let tier = device_tier.min(ceiling);
-                if best.is_some_and(|(best_hdr, best_tier, _)| (hdr, tier) < (best_hdr, best_tier)) {
+                if best.is_some_and(|(best_hdr, best_tier, _)| {
+                    priority((hdr, tier, 0.)) < priority((best_hdr, best_tier, 0.))
+                }) {
                     break;
                 }
                 let fps = self.fps(family, device_tier);
                 // Don't assume a 24/30 fps upload has a faster rendition.
-                if fps > 0.
-                    && offered_rate.is_none_or(|rate| nominal_fps(fps) + 0.001 >= rate)
-                {
+                if fps > 0. && offered_rate.is_none_or(|rate| nominal_fps(fps) + 0.001 >= rate) {
                     let candidate = (hdr, tier, fps);
-                    if best.is_none_or(|old| candidate > old) {
+                    if best.is_none_or(|old| priority(candidate) > priority(old)) {
                         best = Some(candidate);
                     }
                 }
@@ -253,10 +288,10 @@ fn video_class(format: &Value) -> Option<(usize, &'static str)> {
 
 type Score = [f64; 7];
 
-type VideoQuality = [f64; 3];
+type VideoQuality = [f64; 4];
 
-fn video_quality(score: &Score) -> VideoQuality {
-    [score[0], score[1], score[2]]
+fn video_quality([priority, hdr, pixels, fps, ..]: &Score) -> VideoQuality {
+    [*priority, *hdr, *pixels, nominal_fps(*fps)]
 }
 
 fn record_quality(best: &mut VideoQuality, score: &Score) {
@@ -276,43 +311,89 @@ pub(crate) fn nominal_fps(fps: f64) -> f64 {
     }
 }
 
-fn video_score(format: &Value, caps: &Caps<'_>) -> Option<Score> {
-    let (family, hdr) = video_class(format)?;
-    if !hdr.is_empty() && !caps.hdr(hdr) {
-        return None;
+fn video_options(mut options: Vec<(u32, f64, bool)>) -> Value {
+    options.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    options.dedup();
+    Value::Array(
+        options
+            .into_iter()
+            .map(|(height, fps, hdr)| json!({"height":height,"fps":fps,"hdr":hdr}))
+            .collect(),
+    )
+}
+
+fn video_description(fmt: &Value) -> Value {
+    let hdr = video_class(fmt).map_or("", |(_, hdr)| hdr);
+    json!({"format":fmt["format_id"],"width":n(&fmt["width"]),"height":n(&fmt["height"]),
+        "fps":n(&fmt["fps"]),"codec":fmt["vcodec"],"hdr":if hdr.is_empty() { false.into() } else { Value::from(hdr) },
+        "bytes":n(&fmt["filesize"])})
+}
+
+struct VideoFormat {
+    width: f64,
+    height: f64,
+    fps: f64,
+    hdr: bool,
+    family: usize,
+}
+
+impl VideoFormat {
+    fn read(format: &Value, caps: &Caps<'_>) -> Option<Self> {
+        let (family, hdr) = video_class(format)?;
+        if !hdr.is_empty() && !caps.hdr(hdr) {
+            return None;
+        }
+        let (width, height) = (n(&format["width"]), n(&format["height"]));
+        if width <= 0.
+            || height <= 0.
+            || height.fract() != 0.
+            || (caps.device_limit > 0.
+                && (height > caps.device_limit || width > 2. * caps.device_limit))
+        {
+            return None;
+        }
+        let fps = format["fps"]
+            .as_f64()
+            .filter(|&fps| fps > 0.)
+            .unwrap_or(30.);
+        DIMENSIONS
+            .iter()
+            .enumerate()
+            .any(|(i, &(long, short))| {
+                width.max(height) <= long
+                    && width.min(height) <= short
+                    && caps.fps(family, i) + 0.001 >= fps
+            })
+            .then_some(Self {
+                width,
+                height,
+                fps,
+                hdr: !hdr.is_empty(),
+                family,
+            })
     }
-    let (width, height) = (n(&format["width"]), n(&format["height"]));
-    if width <= 0.
-        || height <= 0.
-        || (caps.limit > 0. && (height > caps.limit || width > 2. * caps.limit))
-    {
-        return None;
+
+    fn score(&self, format: &Value, caps: &Caps<'_>) -> Option<Score> {
+        if (caps.max_height > 0. && self.height > caps.max_height) || (caps.prefer_sdr && self.hdr)
+        {
+            return None;
+        }
+        let [priority, hdr, pixels, fps] =
+            caps.video_score(self.width, self.height, self.fps, self.hdr);
+        Some([
+            priority,
+            hdr,
+            pixels,
+            fps,
+            (4 - self.family / 2) as f64,
+            n(&format["source_preference"]),
+            n(&format["tbr"]),
+        ])
     }
-    let fps = n(&format["fps"]);
-    let fps = if fps == 0. { 30. } else { fps };
-    DIMENSIONS
-        .iter()
-        .enumerate()
-        .any(|(i, &(long, short))| {
-            width.max(height) <= long
-                && width.min(height) <= short
-                && caps.fps(family, i) + 0.001 >= fps
-        })
-        .then(|| {
-            [
-                if caps.prefer_fps {
-                    nominal_fps(fps)
-                } else {
-                    0.
-                },
-                f64::from(u8::from(!hdr.is_empty())),
-                width * height,
-                if caps.prefer_fps { 0. } else { fps },
-                (4 - family / 2) as f64,
-                n(&format["source_preference"]),
-                n(&format["tbr"]),
-            ]
-        })
 }
 
 fn audio_score(format: &Value, codec: &str, identity: &AudioIdentity<'_>, priority: u8) -> Score {
@@ -468,9 +549,97 @@ struct Track {
     headers: Value,
 }
 
+struct VideoOffer {
+    source: usize,
+    format: usize,
+    height: u32,
+    fps: f64,
+    hdr: bool,
+}
+
+impl VideoOffer {
+    fn compare(&self, other: &Self) -> Ordering {
+        self.height
+            .cmp(&other.height)
+            .then_with(|| self.fps.total_cmp(&other.fps))
+            .then_with(|| self.hdr.cmp(&other.hdr))
+    }
+}
+
 pub(super) struct Inventory {
     pub(super) profile: &'static str,
     pub(super) info: Value,
+}
+
+impl Inventory {
+    pub(super) fn live(&self) -> bool {
+        self.info["live_status"] == "is_live"
+    }
+}
+
+struct LiveOffer<'a> {
+    format: &'a Value,
+    url: &'a str,
+    video: Option<VideoFormat>,
+    codec: &'static str,
+    identity: AudioIdentity<'a>,
+}
+
+impl<'a> LiveOffer<'a> {
+    fn read(format: &'a Value, caps: &Caps<'_>, mode: Mode) -> Option<Self> {
+        let url = policy::live_hls_url(format)?;
+        if s(&format["format_note"]).contains("DAMAGED") || !array(&format["fragments"]).is_empty()
+        {
+            return None;
+        }
+        let audio_only = format["vcodec"] == "none";
+        if audio_only && mode != Mode::Audio {
+            return None;
+        }
+        let codec = if audio_only
+            && matches!(format["acodec"], Value::Null | Value::String(_))
+            && matches!(s(&format["acodec"]), "" | "unknown")
+            && caps.supports_audio("aac")
+        {
+            // YouTube's audio renditions can omit CODECS. Let the HLS player
+            // identify the track, but don't assume it is a supported codec on
+            // a device that cannot even decode AAC.
+            ""
+        } else {
+            caps.audio(format)?
+        };
+        let video = if audio_only {
+            None
+        } else {
+            Some(VideoFormat::read(format, caps)?)
+        };
+        let identity = AudioIdentity::read(format, &Url::parse(url).ok()?, TEXT);
+        Some(Self {
+            format,
+            url,
+            video,
+            codec,
+            identity,
+        })
+    }
+}
+
+fn add_live_track(tracks: &mut BTreeMap<String, Value>, id: String, identity: &AudioIdentity<'_>) {
+    tracks
+        .entry(id.clone())
+        .or_insert_with(|| json!({"id":id,"language":identity.language,"label":identity.label()}));
+}
+
+pub(super) fn live_catalog(info: &Value, caps: &Caps<'_>) -> Value {
+    let mut tracks = BTreeMap::new();
+    for format in array(&info["formats"]) {
+        if let Some(offer) = LiveOffer::read(format, caps, Mode::Audio) {
+            add_live_track(&mut tracks, offer.identity.id(), &offer.identity);
+        }
+    }
+    // A live catalog contains no signed media or caption URLs, and must not
+    // be merged into a previously stored on-demand catalog.
+    json!({"live":true,"audio_tracks":tracks.into_values().collect::<Vec<_>>(),"subtitles":[]})
 }
 
 #[derive(Clone, Copy)]
@@ -493,6 +662,11 @@ impl Kind {
     }
 }
 
+pub(super) struct QualityGap {
+    pub(super) advertised: bool,
+    pub(super) rejected: bool,
+}
+
 pub(super) struct Selection<'a> {
     pub(super) infos: Vec<Inventory>,
     pub(super) requested: Option<&'a str>,
@@ -503,9 +677,13 @@ pub(super) struct Selection<'a> {
     audio_tracks: BTreeMap<String, Value>,
     default: Option<(String, Score)>,
     has_dubs: bool,
+    audio_offers: Vec<(usize, usize)>,
+    video_offers: Vec<VideoOffer>,
     offered_fps: f64,
     offered_video: VideoQuality,
     offered_muxed: VideoQuality,
+    observed: VideoQuality,
+    observed_rejected: bool,
     rejected: HashMap<String, Failure>,
     pub(super) head_failure: Option<Failure>,
     pending_audio: Vec<Candidate>,
@@ -526,7 +704,18 @@ impl<'a> Selection<'a> {
             "video-only" => Mode::Inspect,
             _ => Mode::Video,
         };
-        let target = (!caps.prefer_fps).then(|| caps.target(None));
+        let target = (!caps.fps_first()).then(|| caps.target(None));
+        let observed = &request["observedVideo"];
+        let observed_quality = if mode == Mode::Video && caps.max_height <= 0. && !caps.prefer_sdr {
+            caps.video_score(
+                n(&observed["width"]),
+                n(&observed["height"]),
+                nominal_fps(n(&observed["fps"])),
+                observed["hdr"] == true,
+            )
+        } else {
+            VideoQuality::default()
+        };
         let rejected = if request["refresh"] == true {
             array(&request["rejected"])
         } else {
@@ -557,9 +746,13 @@ impl<'a> Selection<'a> {
             audio_tracks: BTreeMap::new(),
             default: None,
             has_dubs: false,
+            audio_offers: Vec::new(),
+            video_offers: Vec::new(),
             offered_fps: 0.,
             offered_video: VideoQuality::default(),
             offered_muxed: VideoQuality::default(),
+            observed: observed_quality,
+            observed_rejected: observed["rejected"] == true,
             rejected,
             head_failure: None,
             pending_audio: Vec::new(),
@@ -641,6 +834,72 @@ impl<'a> Selection<'a> {
                 >= crate::settings::tracks::audio_target(&self.preferences, self.has_dubs)
     }
 
+    pub(super) fn notices_quality(&self) -> bool {
+        self.mode == Mode::Video && self.caps.max_height <= 0. && !self.caps.prefer_sdr
+    }
+
+    fn quality_gaps(&self) -> Option<(VideoQuality, bool, bool, bool)> {
+        if !self.notices_quality() {
+            return None;
+        }
+        let (video, audio) = self.tracks();
+        let selected = video_quality(&video?.item.score);
+        let split = self.audio.is_some() || !self.audio_offers.is_empty();
+        let muxed = self.audio_rank(audio) == 0;
+        let advertised =
+            (split && self.offered_video > selected) || (muxed && self.offered_muxed > selected);
+        (advertised || self.observed > selected).then_some((selected, split, muxed, advertised))
+    }
+
+    pub(super) fn has_quality_gap(&self) -> bool {
+        self.quality_gaps().is_some()
+    }
+
+    pub(super) fn quality_gap(&self) -> Option<QualityGap> {
+        let (selected, split, muxed, advertised) = self.quality_gaps()?;
+        let rejected = (self.observed > selected && self.observed_rejected)
+            || advertised
+                && self.video_offers.iter().any(|offer| {
+                    let format = &self.infos[offer.source].info["formats"][offer.format];
+                    (if format["acodec"] == "none" {
+                        split
+                    } else {
+                        muxed
+                    }) && self
+                        .rejected
+                        .get(s(&format["url"]))
+                        .is_some_and(Failure::media_rejected)
+                        && self.caps.video_score(
+                            n(&format["width"]),
+                            f64::from(offer.height),
+                            nominal_fps(offer.fps),
+                            offer.hdr,
+                        ) > selected
+                });
+        Some(QualityGap {
+            advertised,
+            rejected,
+        })
+    }
+
+    pub(super) fn below_target_resolution(&self) -> bool {
+        self.tracks().0.is_some_and(|video| {
+            let target = self.quality_target(video);
+            !self.resolution_met(video, target.edges)
+        })
+    }
+
+    fn quality_target(&self, video: &Track) -> QualityTarget {
+        self.target
+            .unwrap_or_else(|| self.caps.target(Some(video.item.score[0])))
+    }
+
+    fn resolution_met(&self, video: &Track, (long, short): (f64, f64)) -> bool {
+        let f = self.format(video.item);
+        let (width, height) = (n(&f["width"]), n(&f["height"]));
+        height == self.caps.max_height || width.max(height) > long || width.min(height) > short
+    }
+
     pub(super) fn quality_met(&self) -> bool {
         if self.audio_only() {
             return self.playable();
@@ -648,26 +907,151 @@ impl<'a> Selection<'a> {
         let (video, audio) = self.tracks();
         let Some(video) = video else { return false };
         let quality = video_quality(&video.item.score);
-        // Keep a chance to replace a rejected, better rendition that YouTube
-        // actually advertised, regardless of the speculative codec ceiling.
-        if quality < self.offered_video
+        // Look for renditions shown by these inventories or previously played
+        // for the same policy, regardless of the speculative codec ceiling.
+        if quality < self.observed
+            || quality < self.offered_video
             || (quality < self.offered_muxed && self.audio_rank(audio) == 0)
         {
             return false;
         }
-        let QualityTarget {
-            hdr,
-            edges: (long, short),
-            fps,
-        } = self
-            .target
-            .unwrap_or_else(|| self.caps.target(Some(quality[0])));
-        let f = self.format(video.item);
-        let (width, height) = (n(&f["width"]), n(&f["height"]));
+        let QualityTarget { hdr, edges, fps } = self.quality_target(video);
         (!hdr || video.item.score[1] > 0.)
-            && (width.max(height) > long || width.min(height) > short)
-            && (self.caps.prefer_fps
-                || nominal_fps(video.item.score[3]) + 0.001 >= nominal_fps(fps.min(self.offered_fps)))
+            && self.resolution_met(video, edges)
+            && (self.caps.max_height > 0.
+                || self.caps.fps_first()
+                || nominal_fps(video.item.score[3]) + 0.001
+                    >= nominal_fps(fps.min(self.offered_fps)))
+    }
+
+    pub(super) fn live_result(&self, id: &str, info: &Value, worker_version: &Value) -> Value {
+        let mut best = None;
+        let mut tracks = BTreeMap::new();
+        let mut options = Vec::new();
+        let mut has_dubs = false;
+        let mut default = None;
+        for format in array(&info["formats"]) {
+            let Some(offer) = LiveOffer::read(format, &self.caps, self.mode) else {
+                continue;
+            };
+            if self.rejected.contains_key(offer.url) {
+                continue;
+            }
+            let identity = &offer.identity;
+            let track = identity.id();
+            let priority = crate::settings::tracks::audio_priority(
+                &self.preferences,
+                (&identity.language, identity.role.tag(), identity.drc),
+            )
+            .unwrap_or_default();
+            let mut audio = audio_score(format, offer.codec, identity, priority);
+            if self.audio_only() && offer.video.is_some() {
+                // Audio-only mode prefers audio variants and spends as little
+                // bandwidth as possible when only muxed renditions are offered.
+                audio[6] = -format["tbr"].as_f64().unwrap_or(f64::INFINITY);
+            }
+            has_dubs |= matches!(identity.role, AudioRole::Dubbed | AudioRole::AutoDubbed);
+            if default
+                .as_ref()
+                .is_none_or(|(_, score): &(String, Score)| audio[1..] > score[1..])
+            {
+                default = Some((track.clone(), audio));
+            }
+            let requested = self.requested.is_none_or(|id| id == track);
+            add_live_track(&mut tracks, track, identity);
+            if !requested {
+                continue;
+            }
+            let video = if let Some(video) = &offer.video {
+                if self.mode == Mode::Video {
+                    options.push((video.height as u32, video.fps, video.hdr));
+                }
+                let Some(score) = video.score(format, &self.caps) else {
+                    continue;
+                };
+                if self.audio_only() {
+                    Score::default()
+                } else {
+                    score
+                }
+            } else {
+                Score::default()
+            };
+            let rank = (
+                priority,
+                self.audio_only() && offer.video.is_none(),
+                video,
+                audio,
+            );
+            if best.as_ref().is_none_or(|(_, score)| rank > *score) {
+                best = Some((offer, rank));
+            }
+        }
+        let Some((selected, (priority, ..))) = best else {
+            let failure = if self.requested.is_some_and(|id| !tracks.contains_key(id)) {
+                Failure::audio_track_unavailable()
+            } else {
+                Failure::no_streams(self.audio_only())
+            };
+            return failure.for_broadcast().response;
+        };
+        let mut result = metadata(id, info);
+        result["live"] = true.into();
+        result["live_kind"] = "hls".into();
+        result["duration"] = 0.into();
+        if self.inspect() {
+            result["video"] = video_description(selected.format);
+            result["worker"] = worker_version.clone();
+            return result;
+        }
+        let format = selected.format;
+        let (codec, hdr) = video_class(format).map_or(("", ""), |(family, hdr)| {
+            (FAMILIES[family].trim_end_matches("-10"), hdr)
+        });
+        let identity = selected.identity;
+        let track = identity.id();
+        let default = default
+            .as_ref()
+            .map_or(track.as_str(), |(id, _)| id.as_str());
+        let selected_track = if self.requested.is_some() || priority > 0 && track != default {
+            track.as_str()
+        } else {
+            ""
+        };
+        let headers = headers(info, format);
+        let (width, height, fps) = selected
+            .video
+            .map_or((0., 0., 0.), |v| (v.width, v.height, v.fps));
+        let audio_fallback =
+            priority < crate::settings::tracks::audio_target(&self.preferences, has_dubs);
+        for (key, value) in [
+            ("video", selected.url.into()),
+            ("videoFormat", s(&format["format_id"]).into()),
+            ("videoHeaders", headers.clone()),
+            ("headers", headers),
+            ("width", width.into()),
+            ("height", height.into()),
+            ("fps", fps.into()),
+            ("videoCodec", codec.into()),
+            ("hdr", (!hdr.is_empty()).into()),
+            ("hdrType", hdr.into()),
+            ("audio_tracks", Value::Array(tracks.into_values().collect())),
+            ("audio_track", selected_track.into()),
+            ("default_audio_id", default.into()),
+            ("audio_identity", track.into()),
+            ("audio_label", identity.label().into()),
+            ("audio_language", identity.language.into_owned().into()),
+            ("audioCodec", selected.codec.into()),
+            ("audioPriority", priority.into()),
+            ("audioFallback", audio_fallback.into()),
+        ] {
+            result[key] = value;
+        }
+        if self.mode == Mode::Video {
+            result["video_options"] = video_options(options);
+            result["qualityDowngrade"] = "".into();
+        }
+        result
     }
 
     pub(super) fn consider(
@@ -691,29 +1075,20 @@ impl<'a> Selection<'a> {
         let formats = array(&self.infos[source].info["formats"]);
         for (format, f) in formats.iter().enumerate() {
             let Some(url) = direct(f) else { continue };
-            if f["acodec"] == "none" {
-                if !self.audio_only()
-                    && let Some(score) = video_score(f, &self.caps)
-                {
-                    if !self.caps.prefer_fps {
-                        self.offered_fps = self.offered_fps.max(score[3]);
-                    }
-                    record_quality(&mut self.offered_video, &score);
-                    videos.push(Candidate {
-                        source,
-                        format,
-                        score,
-                    });
+            let split_video = f["acodec"] == "none";
+            let codec = if split_video {
+                None
+            } else {
+                if self.mode == Mode::Inspect {
+                    continue;
                 }
-                continue;
-            }
-            if self.inspect() {
-                continue;
-            }
-            let Some(codec) = self.caps.audio(f) else {
-                continue;
+                let Some(codec) = self.caps.audio(f) else {
+                    continue;
+                };
+                Some(codec)
             };
             if f["vcodec"] == "none" {
+                let Some(codec) = codec else { continue };
                 let identity = AudioIdentity::read(f, &url, TEXT);
                 let id = identity.id();
                 let priority = crate::settings::tracks::audio_priority(
@@ -723,6 +1098,10 @@ impl<'a> Selection<'a> {
                 .unwrap_or_default();
                 let score = audio_score(f, codec, &identity, priority);
                 self.has_dubs |= matches!(identity.role, AudioRole::Dubbed | AudioRole::AutoDubbed);
+                let requested = self.requested.is_none_or(|want| want == id);
+                if self.mode == Mode::Video && requested && self.audio.is_none() {
+                    self.audio_offers.push((source, format));
+                }
                 if self
                     .default
                     .as_ref()
@@ -730,7 +1109,7 @@ impl<'a> Selection<'a> {
                 {
                     self.default = Some((id.clone(), score));
                 }
-                if self.requested.is_none_or(|want| want == id)
+                if requested
                     && self
                         .audio
                         .as_ref()
@@ -748,19 +1127,45 @@ impl<'a> Selection<'a> {
                         json!({"id":id,"language":identity.language,"label":identity.label()}),
                     );
                 }
-            } else if self.requested.is_none() {
-                let score = if self.audio_only() {
-                    let identity = AudioIdentity::read(f, &url, TEXT);
-                    let mut score = audio_score(f, codec, &identity, 0);
-                    score[6] = -f["tbr"].as_f64().unwrap_or(f64::INFINITY);
-                    score
-                } else if let Some(score) = video_score(f, &self.caps) {
-                    record_quality(&mut self.offered_muxed, &score);
-                    score
-                } else {
+            } else if split_video || self.requested.is_none() {
+                if self.mode == Mode::Audio {
+                    if let Some(codec) = codec {
+                        let identity = AudioIdentity::read(f, &url, TEXT);
+                        let mut score = audio_score(f, codec, &identity, 0);
+                        score[6] = -f["tbr"].as_f64().unwrap_or(f64::INFINITY);
+                        muxed.push(Candidate {
+                            source,
+                            format,
+                            score,
+                        });
+                    }
+                    continue;
+                }
+                let Some(video) = VideoFormat::read(f, &self.caps) else {
                     continue;
                 };
-                muxed.push(Candidate {
+                if self.mode == Mode::Video {
+                    self.video_offers.push(VideoOffer {
+                        source,
+                        format,
+                        height: video.height as u32,
+                        fps: video.fps,
+                        hdr: video.hdr,
+                    });
+                }
+                let Some(score) = video.score(f, &self.caps) else {
+                    continue;
+                };
+                let (candidates, offered) = if split_video {
+                    if !self.caps.fps_first() {
+                        self.offered_fps = self.offered_fps.max(video.fps);
+                    }
+                    (&mut videos, &mut self.offered_video)
+                } else {
+                    (&mut muxed, &mut self.offered_muxed)
+                };
+                record_quality(offered, &score);
+                candidates.push(Candidate {
                     source,
                     format,
                     score,
@@ -830,7 +1235,8 @@ impl<'a> Selection<'a> {
             let f = &self.infos[item.source].info["formats"][item.format];
             let url = s(&f["url"]);
             if let Some(failure) = self.rejected.get(url) {
-                self.head_failure = Some(failure.clone());
+                // Skipping a seen URL is not a newer verification result.
+                self.head_failure.get_or_insert_with(|| failure.clone());
                 continue;
             }
             let attempts = timing[&count].as_u64().unwrap_or_default();
@@ -847,23 +1253,31 @@ impl<'a> Selection<'a> {
             let result =
                 worker(&json!({"op":"verify","url":url,"headers":headers,"budgetMs":budget}))?;
             timing[&time] = (timing[&time].as_u64().unwrap_or_default() + elapsed_ms(start)).into();
-            if let Some(status) = result["status"].as_u64() {
+            let status = result["status"].as_u64();
+            if let Some(status) = status {
                 if timing[&head].is_null() {
                     timing[&head] = status.into();
                 }
                 timing[&last] = status.into();
             }
+            if let Some(redirects) = result["redirects"].as_u64().filter(|&count| count > 0) {
+                let max = timing["maxRedirects"].as_u64().unwrap_or_default();
+                timing["maxRedirects"] = max.max(redirects).min(10).into();
+            }
             let reason = s(&result["reason"]);
-            if reason.is_empty() && result["status"].as_u64().is_some() {
+            if reason.is_empty() && status.is_some() {
                 return Ok(Ok(Some(Track { item, headers })));
             }
-            let failure = Failure::head(reason, result["status"].as_u64());
-            if failure.terminal() || failure.reason == "timeout" {
-                return Ok(Err(failure));
-            }
+            let failure = Failure::head(reason, status);
             let retry = failure.reason == "stream-rejected";
-            if retry {
+            if retry || failure.reason == "http-rejected" {
                 self.rejected.insert(url.to_owned(), failure.clone());
+            }
+            if failure.terminal()
+                || failure.reason == "timeout"
+                || (failure.reason == "unavailable" && matches!(status, Some(300..=399)))
+            {
+                return Ok(Err(failure));
             }
             self.head_failure = Some(failure);
             if !retry {
@@ -873,27 +1287,47 @@ impl<'a> Selection<'a> {
         Ok(Ok(None))
     }
 
-    pub(super) fn result(&self, id: &str, worker_version: &Value) -> Value {
+    pub(super) fn result(&mut self, id: &str, worker_version: &Value) -> Value {
+        let video_options = if self.mode == Mode::Video {
+            // The selected URLs are verified as usual. The remaining options
+            // are compatible direct offers, not additional network probes.
+            let split_audio = self.audio.is_some()
+                || self.audio_offers.iter().any(|&(source, format)| {
+                    let f = &self.infos[source].info["formats"][format];
+                    !self.rejected.contains_key(s(&f["url"]))
+                });
+            self.video_offers.retain(|offer| {
+                let f = &self.infos[offer.source].info["formats"][offer.format];
+                (split_audio || f["acodec"] != "none") && !self.rejected.contains_key(s(&f["url"]))
+            });
+            self.video_offers.sort_unstable_by(VideoOffer::compare);
+            self.video_offers.dedup_by(|a, b| a.compare(b).is_eq());
+            Some(Value::Array(
+                self.video_offers
+                    .iter()
+                    .map(|v| json!({"height":v.height,"fps":v.fps,"hdr":v.hdr}))
+                    .collect(),
+            ))
+        } else {
+            None
+        };
         let (video, audio) = self.tracks();
         let selected = video.or(audio).expect("playback selected");
         let info = &self.infos[selected.item.source].info;
         let mut result = metadata(id, info);
         let fmt = video.map(|v| self.format(v.item)).unwrap_or(&Value::Null);
         if self.inspect() {
-            let describe = |fmt: &Value| {
-                let hdr = video_class(fmt).map_or("", |(_, hdr)| hdr);
-                json!({"format":fmt["format_id"],"width":n(&fmt["width"]),"height":n(&fmt["height"]),
-                    "fps":n(&fmt["fps"]),"codec":fmt["vcodec"],"hdr":if hdr.is_empty() { false.into() } else { Value::from(hdr) },
-                    "bytes":n(&fmt["filesize"])})
-            };
             result["worker"] = worker_version.clone();
-            result["video"] = describe(fmt);
+            result["video"] = video_description(fmt);
             result["candidates"] = array(&info["formats"])
                 .iter()
                 .filter(|f| f["acodec"] == "none" && direct(f).is_some())
-                .map(describe)
+                .map(video_description)
                 .collect();
             return result;
+        }
+        if let Some(options) = video_options {
+            result["video_options"] = options;
         }
         let (codec, hdr) = video_class(fmt).map_or(("", ""), |(family, hdr)| {
             (FAMILIES[family].trim_end_matches("-10"), hdr)

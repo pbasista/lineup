@@ -164,8 +164,10 @@ function ListDetail({ list, lists, listImports, opening, reveal, activePlaylist,
   const heading = useRef(null);
   const canClear = Boolean(items.length || listImports.length);
   const running = live && playing;
+  const resumeKey = (live ? current : null) ?? playback.current;
+  const resumeItem = !running && resumeKey && items.find(({ key }) => key === resumeKey);
   const playLabel = running ? t('{name} is playing', { name })
-    : playback.current ? t('Resume {name}', { name }) : t('Play {name}', { name });
+    : resumeItem && resumeItem.youtube_live !== true ? t('Resume {name}', { name }) : t('Play {name}', { name });
   const count = countFormat.format(items.length);
   const renameLabel = t('Rename playlist');
   const selectTracks = useCallback((source) => {

@@ -906,7 +906,7 @@ impl Work {
                 Outcome::Ready(result) => result,
                 other => return other,
             };
-            if loaded.pin.is_none() && youtube(&input.item) {
+            if loaded.pin.is_none() && youtube(&input.item) && loaded.media["live"] != true {
                 if let Some(trace) = &mut startup {
                     trace.begin_cache();
                 }
@@ -995,6 +995,7 @@ impl Input {
         video: Option<VideoPolicy>,
         minimum_audio: u8,
         minimum_video: Option<VideoRank>,
+        exact: bool,
     ) -> (
         Replay,
         impl Fn(Kind, &Value) -> Option<u8> + Send + 'static + use<>,
@@ -1004,9 +1005,14 @@ impl Input {
         (mode, move |kind, track| {
             let priority = rank_track(mode, video.as_ref(), kind, track, &settings, minimum_audio)?;
             (kind == Kind::Audio
-                || minimum_video.is_none_or(|minimum| {
-                    VideoPolicy::track_rank(track, priority, mode == Replay::VideoFps) >= minimum
-                }))
+                || ((!exact
+                    || video
+                        .as_ref()
+                        .is_some_and(|policy| policy.exact_height(track)))
+                    && minimum_video.is_none_or(|minimum| {
+                        VideoPolicy::track_rank(track, priority, mode == Replay::VideoFps)
+                            >= minimum
+                    })))
             .then_some(priority)
         })
     }
@@ -1016,12 +1022,27 @@ impl Input {
         video: Option<VideoPolicy>,
         minimum_audio: u8,
         minimum_video: Option<VideoRank>,
+        exact: bool,
         cancel: &CancellationToken,
     ) -> Option<Loaded> {
         let lock = self.lock(cancel).await?;
         let id = text(&self.item, "id");
-        let (mode, rank) = self.replay_check(video, minimum_audio, minimum_video);
-        let media = self.cache.lookup(id, mode, rank).await?;
+        let choices = video
+            .is_some()
+            .then(|| VideoPolicy::uncapped(&self.settings, &self.device))
+            .flatten();
+        let (mode, rank) = self.replay_check(video, minimum_audio, minimum_video, exact);
+        let requested_audio = !text(&self.settings, "audio_track").is_empty();
+        let media = self
+            .cache
+            .lookup(id, mode, rank, move |kind, track| {
+                (kind != Kind::Combined
+                    || (!requested_audio && audio_codec(text(track, "audio_codec"))))
+                    && choices
+                        .as_ref()
+                        .is_some_and(|policy| policy.track_priority(track).is_some())
+            })
+            .await?;
         Some(Loaded {
             media,
             startup: None,
@@ -1039,12 +1060,15 @@ impl Input {
         minimum_video: Option<VideoRank>,
     ) -> bool {
         let id = text(&self.item, "id");
-        let (mode, rank) = self.replay_check(video, minimum_audio, minimum_video);
+        let (mode, rank) = self.replay_check(video, minimum_audio, minimum_video, false);
         self.cache.has_replay(id, mode, rank).await
     }
 
     fn recent_video_rank(&self, video: Option<&VideoPolicy>) -> Option<VideoRank> {
-        if self.settings["prefer_fps"] != true || self.tool.is_none() {
+        if (self.settings["prefer_fps"] != true
+            && self.settings["max_height"].as_u64().unwrap_or_default() == 0)
+            || self.tool.is_none()
+        {
             return None;
         }
         self.resolver
@@ -1066,6 +1090,12 @@ impl Input {
     async fn online(&self, tool: &std::path::Path, fresh: bool) -> Result<Value> {
         let id = text(&self.item, "id");
         let url = format!("https://www.youtube.com/watch?v={id}");
+        if self.item["youtube_live"] == true {
+            return self
+                .resolver
+                .rejoin(tool, &url, &self.settings, &self.device)
+                .await;
+        }
         self.resolver
             .resolve(tool, &url, &self.settings, &self.device, fresh)
             .await
@@ -1217,6 +1247,7 @@ impl Input {
             ));
         }
         let fresh = start == Start::Refresh;
+        let known_live = self.item["youtube_live"] == true;
         let mut video = if fresh {
             None
         } else {
@@ -1224,14 +1255,27 @@ impl Input {
         };
         let wants_video = video.is_some();
         let reselect = start == Start::Reselect && wants_video && self.tool.is_some();
+        let exact = self.settings["prefer_fps"] != true
+            && self.settings["max_height"].as_u64().unwrap_or_default() > 0;
+        if !known_live
+            && reselect
+            && exact
+            && let Some(hit) = self.cached(video.take(), 0, None, true, cancel).await
+        {
+            if let Some(trace) = startup {
+                trace.resolved(Source::Cache);
+            }
+            return Outcome::Ready(hit);
+        }
         let recent = if reselect {
             None
         } else {
             self.recent_video_rank(video.as_ref())
         };
-        if !fresh
+        if !known_live
+            && !fresh
             && !reselect
-            && let Some(hit) = self.cached(video.take(), 0, recent, cancel).await
+            && let Some(hit) = self.cached(video.take(), 0, recent, false, cancel).await
         {
             if let Some(trace) = startup {
                 trace.resolved(Source::Cache);
@@ -1286,6 +1330,9 @@ impl Input {
         // Rechecking on a settings toggle must not hide an online rendition
         // behind an older cached choice. A candidate from recent metadata
         // may also have failed, so keep the full offline fallback in that case.
+        let online_live = online
+            .as_ref()
+            .is_some_and(|(_, result, _)| result.as_ref().is_ok_and(|media| media["live"] == true));
         let online_video = online
             .as_ref()
             .and_then(|(_, result, _)| result.as_ref().ok())
@@ -1293,11 +1340,13 @@ impl Input {
             .filter(|track| !track.is_null());
         let replay_after_failure = online_video.is_none()
             && (recent.is_some() || (fresh && self.settings["prefer_fps"] == true));
-        if (reselect || replay_after_failure)
+        if !known_live
+            && !online_live
+            && (reselect || replay_after_failure)
             && let Some(video) = video.or_else(|| VideoPolicy::new(&self.settings, &self.device))
         {
             let minimum = online_video.and_then(|track| video.selected_rank(track));
-            if let Some(hit) = self.cached(Some(video), 0, minimum, cancel).await {
+            if let Some(hit) = self.cached(Some(video), 0, minimum, false, cancel).await {
                 if let Some(trace) = startup {
                     trace.resolved(Source::Cache);
                 }
@@ -1306,11 +1355,13 @@ impl Input {
         }
         // Honor video mode if the clip only has local audio: try video
         // online first, then use local audio if video was not available.
-        if !fresh
+        if !known_live
+            && !online_live
+            && !fresh
             && wants_video
             && let Some(minimum) =
                 audio_fallback(&self.settings, online.as_ref().map(|(_, r, _)| r))
-            && let Some(mut hit) = self.cached(None, minimum, None, cancel).await
+            && let Some(mut hit) = self.cached(None, minimum, None, false, cancel).await
         {
             if let Some((_, Ok(mut media), _)) = online {
                 // Resolution already supplied these; do not make a separate
@@ -1327,16 +1378,38 @@ impl Input {
             return Outcome::Ready(hit);
         }
         match online {
-            Some((source, Ok(media), warmed)) => {
+            Some((source, Ok(mut media), warmed)) => {
+                let relay = if media["live"] == true {
+                    let opened = tokio::select! { biased;
+                        () = cancel.cancelled() => return Outcome::NeedTools,
+                        opened = source::open_youtube_live(&media["video"]) => opened,
+                    };
+                    let (endpoint, relay) = match opened {
+                        Ok(opened) => opened,
+                        Err(error) => return Outcome::Failed(error),
+                    };
+                    // mpv and its diagnostics only see the loopback handle;
+                    // the session alone retains signed URLs and request headers.
+                    media["video"]["url"] = endpoint.into();
+                    media["video"]["headers"].take();
+                    if media["live_audio_only"] == true {
+                        let mut audio = media["video"].take();
+                        audio["codec"] = audio["audio_codec"].take();
+                        media["audio"] = audio;
+                    }
+                    Some(relay)
+                } else {
+                    *warm = warmed;
+                    None
+                };
                 if let Some(trace) = startup {
                     trace.resolved(source);
                 }
-                *warm = warmed;
                 Outcome::Ready(Loaded {
                     media,
                     startup: None,
                     pin: None,
-                    relay: None,
+                    relay,
                     cache_status: "streaming",
                     bypass: false,
                 })

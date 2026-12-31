@@ -6,11 +6,44 @@ use serde_json::{Value, json};
 
 pub(crate) const CONTROL_TIMEOUT_MS: u64 = 8_000;
 
-/// Keep direct media keys, track-only Previous, and the on-screen circular
-/// transport distinct when handing the action to the playlist service.
+/// Transport geometry on the Android renderer's 960 × 540 design surface.
+/// The Linux ASS canvas is 1280 × 720; round only at its pixel boundaries.
+pub(crate) mod panel {
+    pub const INSET: f32 = 30.0;
+    pub const BOTTOM: f32 = 22.0;
+    pub const RADIUS: f32 = 16.0;
+    pub const ROW_TOP: f32 = 74.0;
+    pub const FOOT: f32 = 16.0;
+    // The title sits below the progress rail, independently of the lower
+    // panel's single header line for media details, focus and time.
+    pub const VIDEO_TITLE_TOP: f32 = 16.0;
+    pub const VIDEO_TITLE_HEIGHT: f32 = 36.0;
+    pub const VIDEO_TITLE_BASELINE: f32 = 25.0;
+    pub const VIDEO_TITLE_SIZE: f32 = 20.0;
+    pub const VIDEO_TITLE_RADIUS: f32 = 8.0;
+    pub const VIDEO_ROW_TOP: f32 = 40.0;
+    pub const VIDEO_FOOT: f32 = 10.0;
+    pub const VIDEO_BASELINE: f32 = 26.0;
+    pub const VIDEO_CLOCK_WIDTH: f32 = 132.0;
+    pub const VIDEO_ACTION_WIDTH: f32 = 140.0;
+    pub const ROW: f32 = 54.0;
+    pub const CELL: f32 = 58.4;
+    pub const DIAMETER: f32 = 44.0;
+    pub const LABEL_WIDTH: f32 = 192.0;
+    pub const PADDING: f32 = 12.0;
+    pub const OPACITY: u8 = 224;
+
+    #[cfg(not(target_os = "android"))]
+    pub const fn linux(value: f32) -> u32 {
+        (value * (4.0 / 3.0) + 0.5) as u32
+    }
+}
+
+/// Only the on-screen transport wraps at playlist boundaries by default.
 pub(crate) fn playback_command(op: &str, wrap: bool) -> Value {
     match op {
-        "previous_track" => json!({"op":"previous","skip_restart":true}),
+        // Saved remote mappings may still use the former track-only action.
+        "previous_track" => json!({"op":"previous"}),
         "next" | "previous" if wrap => json!({"op":op,"_osd_wrap":true}),
         _ => json!({"op":op}),
     }
@@ -59,6 +92,7 @@ pub(crate) enum Control {
     Qr,
     Language,
     Power,
+    VideoQuality,
 }
 
 impl Control {
@@ -226,11 +260,13 @@ pub(crate) fn linux_controls(
     audio: bool,
     tracks: (bool, bool),
     power: bool,
+    quality: bool,
 ) -> impl DoubleEndedIterator<Item = Control> {
     Control::transport(live)
         .chain(tracks.0.then_some(Control::AudioTrack))
         .chain(tracks.1.then_some(Control::SubtitleTrack))
         .chain(audio.then_some(Control::Qr))
+        .chain((quality && !audio && !live).then_some(Control::VideoQuality))
         .chain([Control::Language])
         .chain(power.then_some(Control::Power))
 }

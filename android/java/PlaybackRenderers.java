@@ -83,6 +83,24 @@ final class PlaybackRenderers extends DefaultRenderersFactory {
                                                 AudioRendererEventListener listener, ArrayList<Renderer> out) {
         out.add(new MediaCodecAudioRenderer(context, getCodecAdapterFactory(), selector, decoderFallback,
                 handler, listener, sink) {
+            private long seamStartUs = Long.MIN_VALUE;
+
+            @Override protected void onProcessedStreamChange() {
+                super.onProcessedStreamChange();
+                long startUs = getOutputStreamStartPositionUs();
+                // A seamless nonzero join can feed audio preroll before the video sync point.
+                // Media3's decode-only cutoff still belongs to the preceding stream.
+                seamStartUs = legacyTv && getConfiguration().tunneling && startUs > getOutputStreamOffsetUs()
+                        ? startUs : Long.MIN_VALUE;
+            }
+
+            @Override protected void onPositionReset(long positionUs, boolean joining) throws ExoPlaybackException {
+                super.onPositionReset(positionUs, joining);
+                // Media3 retains the original stream start on a same-period seek. Use only its
+                // new reset cutoff; the old seam must not discard PCM after a rewind.
+                seamStartUs = Long.MIN_VALUE;
+            }
+
             @Override protected DecoderReuseEvaluation canReuseCodec(MediaCodecInfo codec, Format old, Format next) {
                 if (legacyTv && getConfiguration().tunneling) {
                     audio.markSeam(getLastBufferInStreamPresentationTimeUs(), getPositionUs());
@@ -93,14 +111,8 @@ final class PlaybackRenderers extends DefaultRenderersFactory {
             @Override protected boolean processOutputBuffer(long positionUs, long elapsedUs, MediaCodecAdapter codec,
                     ByteBuffer buffer, int index, int flags, int samples, long presentationUs,
                     boolean decodeOnly, boolean last, Format format) throws ExoPlaybackException {
-                long streamStartUs = getOutputStreamStartPositionUs();
-                // Video PREVIOUS_SYNC is a real entry point, but a separate audio seek map can
-                // still feed preroll. On a continuous nonzero join Media3's last-reset cutoff is
-                // from the preceding item. Don't send this successor's earlier PCM to HW AV sync.
-                if (legacyTv && getConfiguration().tunneling && streamStartUs > getOutputStreamOffsetUs()
-                        && presentationUs < streamStartUs) decodeOnly = true;
                 return super.processOutputBuffer(positionUs, elapsedUs, codec, buffer, index, flags, samples,
-                        presentationUs, decodeOnly, last, format);
+                        presentationUs, decodeOnly || presentationUs < seamStartUs, last, format);
             }
 
             @Override protected void resetCodecStateForFlush() {
@@ -298,9 +310,10 @@ final class PlaybackRenderers extends DefaultRenderersFactory {
         }
 
         @Override protected void onProcessedTunneledBuffer(long presentationTimeUs) throws ExoPlaybackException {
-            long startUs = getOutputStreamStartPositionUs();
             super.onProcessedTunneledBuffer(presentationTimeUs);
-            if (codecFrameEpoch == 0 || codecFrameEpoch != frameEpoch || presentationTimeUs < startUs) return;
+            // Recovery may still be awaiting a frame when a seek changes the target.
+            if (codecFrameEpoch == 0 || codecFrameEpoch != frameEpoch
+                    || presentationTimeUs < getLastResetPositionUs()) return;
             long epoch = codecFrameEpoch, now = SystemClock.elapsedRealtime();
             long positionMs = (presentationTimeUs - codecFrameOffsetUs) / 1_000;
             String slot = codecFrameSlot;

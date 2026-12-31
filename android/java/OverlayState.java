@@ -4,23 +4,29 @@ import android.os.SystemClock;
 
 /** Main-thread owner of the Rust OSD. Canvas reads the local projection only. */
 final class OverlayState {
-    enum Menu { NONE, CONNECT, PLAYLISTS, QUEUE, AUDIO, SUBTITLES, SETTINGS, LANGUAGE, THEME, DIM }
+    enum Menu {
+        NONE, CONNECT, PLAYLISTS, QUEUE, AUDIO, SUBTITLES, SETTINGS, LANGUAGE, THEME, DIM,
+        VIDEO_QUALITY, RESOLUTION, DYNAMIC_RANGE
+    }
     private static final Menu[] MENUS = Menu.values();
     static final int[] DIM_SECONDS = nativeDimPresets(), IDLE_BUTTONS = nativeIdleButtons();
 
     static final int SYNC = 0, RESIZE = 1, RESUME = 2, INTERACT = 3, TICK = 4, NAVIGATE = 5,
             KEY_DOWN = 6, KEY_UP = 7, TOUCH = 8;
-    static final int ITEM_RESET = 1, PHOTO_RESET = 2;
+    static final int ITEM_RESET = 1, PHOTO_RESET = 2, QUALITY_ROWS_CHANGED = 8;
     private static final int PLAYBACK_SAMPLE = 4;
     static final int IDLE = 1, AUDIO_ONLY = 2, PLAYING = 4, LOADING = 8, PHOTO = 16, PHOTO_PAUSED = 32,
             PHOTO_LOADING = 64, PHOTO_MUSIC = 128, PHOTO_FILL = 256, LIVE = 512, UNDO_SKIP = 1024,
-            PLAY_REQUESTED = 2048, PHOTO_INFO = 4096, QR_READY = 8192, REDUCED_MOTION = 16384;
+            PLAY_REQUESTED = 2048, PHOTO_INFO = 4096, QR_READY = 8192, REDUCED_MOTION = 16384,
+            YOUTUBE_VIDEO = 32768;
+
+    private static final int FIXED_GEOMETRY = 39, MAX_BUTTONS = 15;
 
     // Fixed-size arrays are reused, including at the JNI boundary. Rust only
     // publishes new geometry when the inputs to layout actually change.
     private final int[] model = new int[3 + MENUS.length * 2];
     private final double[] frame = new double[16];
-    private final float[] geometry = new float[26 + 2 * 15];
+    private final float[] geometry = new float[FIXED_GEOMETRY + 2 * MAX_BUTTONS];
     private long handle;
     private double configuredDuration;
     private boolean dirty = true;
@@ -99,7 +105,7 @@ final class OverlayState {
     boolean stacked() { return geometry[5] != 0; }
     float panelY() { return geometry[6]; }
     float controlLeft() { return geometry[7]; }
-    float trackWidth() { return geometry[8]; }
+    float contentWidth() { return geometry[8]; }
     float buttonWidth() { return geometry[9]; }
     float rowTop() { return geometry[10]; }
     int buttonRows() { return (int) geometry[11]; }
@@ -116,9 +122,22 @@ final class OverlayState {
     float sceneY() { return geometry[22]; }
     float sceneWidth() { return geometry[23]; }
     float sceneImageHeight() { return geometry[24]; }
-    int trackWidthPx() { return (int) geometry[25]; }
-    float buttonX(int index) { return geometry[26 + index]; }
-    float buttonY(int index) { return geometry[26 + 15 + index]; }
+    float panelInset() { return geometry[25]; }
+    float panelRadius() { return geometry[26]; }
+    int panelOpacity() { return (int) geometry[27]; }
+    float controlRadius() { return geometry[28]; }
+    float actionWidth() { return geometry[29]; }
+    float panelHeight() { return geometry[30]; }
+    float railHeightPx() { return geometry[31]; }
+    float videoBaseline() { return geometry[32]; }
+    float clockWidth() { return geometry[33]; }
+    float videoTitleTop() { return geometry[34]; }
+    float videoTitleHeight() { return geometry[35]; }
+    float videoTitleSize() { return geometry[36]; }
+    float videoTitleBaseline() { return geometry[37]; }
+    float videoTitleRadius() { return geometry[38]; }
+    float buttonX(int index) { return geometry[FIXED_GEOMETRY + index]; }
+    float buttonY(int index) { return geometry[FIXED_GEOMETRY + MAX_BUTTONS + index]; }
 
     private static native long nativeCreate(boolean tv);
     private static native void nativeDrop(long handle);

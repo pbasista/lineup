@@ -2,6 +2,7 @@ mod hud;
 mod playback;
 #[path = "qr.rs"]
 mod qr;
+mod quality;
 
 use std::{
     borrow::Cow,
@@ -27,7 +28,7 @@ use crate::{
     controller::{CHANNEL_DELAY_MS, channel_clock_ms},
     i18n::{Language, mark},
     library,
-    osd::{self, Color, Control, Palette, Theme},
+    osd::{self, Color, Control, Palette, Theme, panel},
 };
 
 use super::{
@@ -42,28 +43,43 @@ const HEIGHT: u32 = 720;
 const MARGIN: u32 = 54;
 const CONTENT: u32 = WIDTH - 2 * MARGIN;
 const PANEL_RADIUS: u32 = 16;
-const AUDIO_INFO_Y: u32 = 512;
-const TRANSPORT_Y: u32 = 563;
-const CONTROL_Y: u32 = 607;
-const CONTROL_DIAMETER: u32 = 52;
-const CONTROL_RING: u8 = 2;
-const CONTROL_LABEL_Y: u32 = CONTROL_Y + CONTROL_DIAMETER / 2 + 4;
-const VIDEO_CAPTION_Y: u32 = TRANSPORT_Y - 20;
-const BADGE_Y: u32 = 675;
-const BADGE_HEIGHT: u32 = 32;
-const COMPACT_QUEUE: Rect = Rect(WIDTH - MARGIN - 424, 582, 424, 46);
+const PANEL_X: u32 = panel::linux(panel::INSET);
+const PANEL_WIDTH: u32 = WIDTH - 2 * PANEL_X;
+const PANEL_HEIGHT: u32 = panel::linux(panel::ROW_TOP + panel::ROW + panel::FOOT);
+const PANEL_BOTTOM: u32 = HEIGHT - panel::linux(panel::BOTTOM);
+const PANEL_Y: u32 = PANEL_BOTTOM - PANEL_HEIGHT;
+const PANEL_LEFT: u32 = PANEL_X + panel::linux(panel::PADDING);
+const PANEL_RIGHT: u32 = WIDTH - PANEL_LEFT;
+const PANEL_RADIUS_PLAYER: u32 = panel::linux(panel::RADIUS);
+const PANEL_TITLE_OFFSET: u32 = 8;
+const PANEL_META_Y: u32 = PANEL_Y + 45;
+const PANEL_STREAM_Y: u32 = PANEL_Y + 72;
+const PANEL_CLOCK: Rect = Rect(PANEL_RIGHT - 230, PANEL_META_Y - 2, 230, 29);
+const CONTROL_Y: u32 = HEIGHT - panel::linux(panel::BOTTOM + panel::FOOT + panel::ROW / 2.0);
+const VIDEO_PANEL_Y: u32 =
+    PANEL_BOTTOM - panel::linux(panel::VIDEO_ROW_TOP + panel::ROW + panel::VIDEO_FOOT);
+const VIDEO_CONTROL_Y: u32 =
+    HEIGHT - panel::linux(panel::BOTTOM + panel::VIDEO_FOOT + panel::ROW / 2.0);
+const VIDEO_BASELINE: u32 = VIDEO_PANEL_Y + panel::linux(panel::VIDEO_BASELINE);
+const VIDEO_CLOCK_WIDTH: u32 = panel::linux(panel::VIDEO_CLOCK_WIDTH);
+const VIDEO_ACTION_WIDTH: u32 = panel::linux(panel::VIDEO_ACTION_WIDTH);
+const VIDEO_TEXT_SIZE: u32 = panel::linux(16.0);
+const VIDEO_DETAIL_SIZE: u32 = panel::linux(13.0);
+const VIDEO_GAP: u32 = panel::linux(8.0);
+const CONTROL_DIAMETER: u32 = panel::linux(panel::DIAMETER);
+const CONTROL_RING: u8 = 3;
+const IDLE_PANEL_Y: u32 = 559;
+const STILL_ACTION: Rect = Rect(434, 551, 404, 36);
+const VIDEO_CAPTION_Y: u32 = VIDEO_PANEL_Y - 20;
 const CLIP_NAVIGATION: &str = mark("↑↓  ·  OK Play  ·  → Playlists");
 const PHONE_SETUP: &str = mark("For phone access, see “Install on Linux” in the README.");
 const PROGRESS_HEIGHT: u32 = 6;
-const VIDEO_TEXT_X: u32 = MARGIN + 15;
-const VIDEO_CLOCK: Rect = Rect(WIDTH - MARGIN - 389, PROGRESS_HEIGHT + 9, 280, 34);
 const BODY_LAYER: usize = 0;
 const TRANSPORT_LAYER: usize = 1;
 const PROGRESS_LAYER: usize = 2;
 const MARKS_LAYER: usize = 3;
-const GALLERY: Rect = Rect(MARGIN, 204, 744, 289);
-const ART_WIDTH: u32 = 434;
-const SCENE_COLUMN: u32 = ART_WIDTH + 16;
+const GALLERY: Rect = Rect(40, 95, 480, 390);
+const AUDIO_DETAIL: Rect = Rect(555, GALLERY.1, 685, GALLERY.3);
 const NO_IMAGE: Option<Bitmap> = None;
 const PHOTO_META_Y: u32 = 610;
 const PHOTO_DRAWER_Y: u32 = 553;
@@ -74,14 +90,14 @@ const STILL_BADGE_LAYER: usize = 5;
 const STILL_BADGE_HEIGHT: u32 = 41;
 const CHANNEL_LAYER: usize = 4;
 const PLAYLIST_LAYER: usize = CHANNEL_LAYER + 1;
-const PLAYLIST_ROWS: usize = 5;
-const PLAYLIST_ROW_STEP: u32 = 48;
-const PLAYLIST_HEIGHT: u32 = 366;
-const PLAYLIST_AUDIO: Rect = Rect(828, 134, 398, PLAYLIST_HEIGHT);
-const PLAYLIST_STILL: Rect = Rect(648, 324, 578, PLAYLIST_HEIGHT);
-const PLAYLIST_DRAWER_Y: u32 = PLAYLIST_STILL.1 - 14;
+const PLAYLIST_ROWS: usize = 6;
+const PLAYLIST_WIDTH: u32 = osd::panel::linux(690.0);
+const PLAYLIST_TOP: u32 = osd::panel::linux(64.0);
+const PLAYLIST_ROW: u32 = osd::panel::linux(osd::panel::ROW);
+const PLAYLIST_ROW_STEP: u32 = osd::panel::linux(osd::panel::ROW + 4.0);
+const PLAYLIST_FOOT: u32 = 58;
 const CHANNEL_VIDEO: Rect = Rect(828, 92, 398, 134);
-const CHANNEL_AUDIO: Rect = Rect(828, 183, 398, 134);
+const CHANNEL_AUDIO: Rect = Rect(AUDIO_DETAIL.0, 183, AUDIO_DETAIL.2, 134);
 const CHANNEL_IDLE: Rect = Rect(752, 67, 474, 134);
 const CHANNEL_STILL: Rect = Rect(848, 516, 378, 134);
 const CHANNEL_PHOTO: Rect = Rect(752, 566, 474, 134);
@@ -510,8 +526,9 @@ pub(super) enum Video {
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct StreamInfo {
-    pub(super) quality: String,
+    pub(super) resolution: String,
     pub(super) frame_rate: String,
+    pub(super) dynamic_range: &'static str,
     pub(super) audio: String,
     pub(super) subtitles: String,
 }
@@ -529,16 +546,13 @@ pub(super) struct Playback {
 #[derive(PartialEq, Eq)]
 struct AudioSample {
     theme: Theme,
-    time: PlaybackTime,
+    time: Option<PlaybackTime>,
     progress: Option<Progress>,
     marks: Option<MarkView>,
-    volume: u32,
-    status: &'static str,
 }
 
 struct CachedAudioSample {
     sample: AudioSample,
-    notice: Option<String>,
     position: f64,
 }
 
@@ -547,9 +561,16 @@ struct StartTitle {
     // Reloads (e.g. an audio switch or a decoder retry) can change the
     // generation without changing the queue entry. Remember it across gaps.
     key: String,
-    visible: Option<(Instant, Canvas, Theme)>,
-    prepared: Option<(Canvas, Theme)>,
+    visible: Option<(Instant, ToastLayout)>,
+    prepared: Option<ToastLayout>,
     submitted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ToastLayout {
+    canvas: Canvas,
+    theme: Theme,
+    lang: Language,
 }
 
 enum TitleUpdate<'a> {
@@ -563,7 +584,7 @@ impl StartTitle {
         &mut self,
         now: Instant,
         playing: Option<&'a Value>,
-        layout: Option<(Canvas, Theme)>,
+        layout: Option<ToastLayout>,
     ) -> TitleUpdate<'a> {
         let previous = self.visible.take();
         let Some(item) = playing else {
@@ -576,7 +597,7 @@ impl StartTitle {
         }
         // Audio and the interactive HUD already identify the clip. Never
         // queue up a second announcement to appear when they close.
-        let Some((canvas, theme)) = layout else {
+        let Some(layout) = layout else {
             return TitleUpdate::Hidden;
         };
         let until = if new_clip {
@@ -584,12 +605,12 @@ impl StartTitle {
                 return TitleUpdate::Hidden;
             }
             now + Duration::from_secs(3)
-        } else if let Some((until, _, _)) = previous.filter(|(until, _, _)| now < *until) {
+        } else if let Some((until, _)) = previous.filter(|(until, _)| now < *until) {
             until
         } else {
             return TitleUpdate::Hidden;
         };
-        self.visible = Some((until, canvas, theme));
+        self.visible = Some((until, layout));
         if !new_clip && previous == self.visible {
             TitleUpdate::Unchanged
         } else {
@@ -601,6 +622,7 @@ impl StartTitle {
 enum Drawer<'a> {
     Closed,
     Playlists(PlaylistWindow<'a>),
+    Quality(quality::Picker),
     Channel(ChannelPreview<'a>),
 }
 
@@ -609,8 +631,8 @@ impl Drawer<'_> {
         matches!(self, Self::Closed)
     }
 
-    fn playlists(&self) -> bool {
-        matches!(self, Self::Playlists(_))
+    fn modal(&self) -> bool {
+        matches!(self, Self::Playlists(_) | Self::Quality(_))
     }
 }
 
@@ -650,6 +672,11 @@ impl<'a> View<'a> {
         };
         let drawer = if let Some(window) = picker {
             Drawer::Playlists(window)
+        } else if let Some(picker) = (!presenting)
+            .then(|| quality::Picker::new(tv, canvas, theme))
+            .flatten()
+        {
+            Drawer::Quality(picker)
         } else if presenting && show["standby"] == true {
             Drawer::Closed
         } else {
@@ -727,14 +754,8 @@ impl NativePhoto {
             if viewport.pan_mode != Some(position.mode) {
                 let [elapsed, interval, reverse, held] = surface.drm_pan_args(position);
                 viewport.pending_pan = Some(
-                    mpv.send(json!([
-                        "drm-photo-pan",
-                        elapsed,
-                        interval,
-                        reverse,
-                        held
-                    ]))
-                    .await?,
+                    mpv.send(json!(["drm-photo-pan", elapsed, interval, reverse, held]))
+                        .await?,
                 );
                 viewport.pan_mode = Some(position.mode);
             }
@@ -811,6 +832,11 @@ impl NativePhoto {
     }
 }
 
+enum Picker {
+    Playlists(PlaylistPicker<String>),
+    Quality(quality::Picker),
+}
+
 pub(super) struct Tv {
     runtime: PathBuf,
     exe: OsString,
@@ -842,7 +868,7 @@ pub(super) struct Tv {
     start_title: StartTitle,
     video_hud: Option<CachedVideoHud>,
     channel_preview: Option<CachedChannelPreview>,
-    playlist_picker: Option<PlaylistPicker<String>>,
+    picker: Option<Picker>,
     pub(super) reading_display: Arc<AtomicBool>,
     progress: Option<Progress>,
     marks: Marks,
@@ -896,7 +922,7 @@ impl Tv {
             start_title: StartTitle::default(),
             video_hud: None,
             channel_preview: None,
-            playlist_picker: None,
+            picker: None,
             reading_display: Arc::default(),
             progress: None,
             marks: Marks::default(),
@@ -1090,7 +1116,7 @@ impl Tv {
         self.playing_index = None;
         self.video_hud = None;
         self.channel_preview = None;
-        self.playlist_picker = None;
+        self.picker = None;
         self.progress = None;
         self.marks = Marks::default();
         self.presenting = false;
@@ -1320,7 +1346,7 @@ impl Tv {
         self.audio_sample = None;
         self.video_hud = None;
         self.channel_preview = None;
-        self.playlist_picker = None;
+        self.picker = None;
         for id in 0..self.ass.len() {
             self.set_ass(id, Ass::default(), mpv).await?;
         }
@@ -1431,16 +1457,14 @@ impl Tv {
         mpv: &mut Mpv,
     ) -> io::Result<()> {
         if !self.failed_ass[PLAYLIST_LAYER]
-            && self
-                .playlist_picker
-                .as_ref()
-                .is_some_and(|shown| shown.map_text(String::as_str) == picker)
+            && matches!(&self.picker, Some(Picker::Playlists(shown))
+                if shown.map_text(String::as_str) == picker)
         {
             return Ok(());
         }
         self.set_ass(PLAYLIST_LAYER, picker.draw(self.lang), mpv)
             .await?;
-        self.playlist_picker = Some(picker.map_text(|name| (*name).into()));
+        self.picker = Some(Picker::Playlists(picker.map_text(|name| (*name).into())));
         Ok(())
     }
 
@@ -1448,7 +1472,7 @@ impl Tv {
         &mut self,
         hud: VideoHud<&str>,
         streams: StreamInfo,
-        time: PlaybackTime,
+        time: Option<PlaybackTime>,
         progress: Option<Progress>,
         marks_changed: bool,
         mpv: &mut Mpv,
@@ -1469,8 +1493,8 @@ impl Tv {
             return Ok(());
         }
 
-        // Reuse the static ASS prefix in place. Keep a single submitted overlay
-        // so the header, clock, rail and controls appear/disappear together.
+        // Reuse the static ASS prefix; direct video submits panel, clock
+        // and rail together instead of issuing separate overlays per tick.
         let ass = &mut self.ass[BODY_LAYER];
         let static_len = if let Some(shown) = same_layout {
             ass.0.truncate(shown.static_len);
@@ -1534,6 +1558,10 @@ impl Tv {
             self.marks.update_layout(timeline, segments, canvas.0);
             self.marks.view(progress, canvas)
         });
+        self.set_marks(marks, mpv).await
+    }
+
+    async fn set_marks(&mut self, marks: Option<MarkView>, mpv: &mut Mpv) -> io::Result<()> {
         if self.failed_ass[MARKS_LAYER]
             || self.marks.shown != marks
             || (marks.is_none() && !self.ass[MARKS_LAYER].0.is_empty())
@@ -1812,9 +1840,7 @@ impl Tv {
                 name,
                 caption,
                 song,
-                artist: music.map_or("", |item| {
-                    source_channel(item, library::live(item), view.lang)
-                }),
+                artist: music.map_or("", |item| source_channel(item, view.lang)),
                 message: if !error.is_empty() {
                     view.lang.message(error)
                 } else if self.photos.failed {
@@ -1887,17 +1913,18 @@ impl Tv {
             }
         }
         let badge = surface.and(self.still.badge.as_ref());
-        // The small BGRA badge is its own layer above the still. ASS is below
-        // overlay-add; carve out the interaction drawer only while the remote
-        // is active, by displaying fewer rows of the very same frame.
+        // ASS is below overlay-add: hide the still behind the centered picker.
+        // The regular control drawer only needs the bottom rows carved out.
         let picture = Bitmap::change(
             self.images[0].as_ref(),
-            surface.filter(|_| badge.is_some()).and_then(|surface| {
-                let area = Rect(0, 0, dims.0, dims.1);
-                let cutoff = drawer.cutoff().map(|y| photo_y(y, dims, canvas));
-                photo_rows(area, surface.size, cutoff)
-                    .map(|(pixels, rows)| (&*surface.path, (surface.size.0, rows), pixels))
-            }),
+            surface
+                .filter(|_| badge.is_some() && drawer != StillDrawer::Playlists)
+                .and_then(|surface| {
+                    let area = Rect(0, 0, dims.0, dims.1);
+                    let cutoff = drawer.cutoff().map(|y| photo_y(y, dims, canvas));
+                    photo_rows(area, surface.size, cutoff)
+                        .map(|(pixels, rows)| (&*surface.path, (surface.size.0, rows), pixels))
+                }),
         );
         let badge_bitmap = Bitmap::change(
             self.images[STILL_BADGE_LAYER].as_ref(),
@@ -1973,7 +2000,7 @@ impl Tv {
             self.audio_sample = None;
             self.video_hud = None;
             self.channel_preview = None;
-            self.playlist_picker = None;
+            self.picker = None;
             self.photo_hud = None;
             self.still_hud = None;
         }
@@ -2004,7 +2031,7 @@ impl Tv {
             self.start_title.visible = None;
             self.start_title.prepared = None;
             let drawer = match view.drawer {
-                Drawer::Playlists(_) => StillDrawer::Playlists,
+                Drawer::Playlists(_) | Drawer::Quality(_) => StillDrawer::Playlists,
                 Drawer::Channel(_) => StillDrawer::Channel,
                 Drawer::Closed if view.tv["interacting"] == true => StillDrawer::Controls,
                 Drawer::Closed => StillDrawer::Hidden,
@@ -2035,11 +2062,11 @@ impl Tv {
     }
 
     async fn clear_closed_drawers(&mut self, drawer: &Drawer<'_>, mpv: &mut Mpv) -> io::Result<()> {
-        if !drawer.playlists()
+        if !drawer.modal()
             && (self.failed_ass[PLAYLIST_LAYER] || !self.ass[PLAYLIST_LAYER].0.is_empty())
         {
             self.set_ass(PLAYLIST_LAYER, Ass::default(), mpv).await?;
-            self.playlist_picker = None;
+            self.picker = None;
         }
         if !matches!(drawer, Drawer::Channel(_))
             && (self.failed_ass[CHANNEL_LAYER] || !self.ass[CHANNEL_LAYER].0.is_empty())
@@ -2071,17 +2098,18 @@ impl Tv {
                     .await
             }
             Drawer::Playlists(window) => {
-                let has_queue = !view.queue.is_empty();
-                let picker = match layout {
-                    DrawerLayout::Video => window.view_video(canvas, theme, has_queue),
-                    DrawerLayout::Audio => window.view(PLAYLIST_AUDIO, canvas, theme, has_queue),
-                    DrawerLayout::Idle => {
-                        let Rect(x, y, w, _) = CHANNEL_IDLE;
-                        window.view(Rect(x, y, w, PLAYLIST_HEIGHT), canvas, theme, has_queue)
-                    }
-                    DrawerLayout::Still => window.view(PLAYLIST_STILL, canvas, theme, has_queue),
-                };
+                let picker = window.view(canvas, theme, !view.queue.is_empty());
                 self.set_playlist_picker(picker, mpv).await
+            }
+            Drawer::Quality(picker) => {
+                if self.failed_ass[PLAYLIST_LAYER]
+                    || !matches!(&self.picker, Some(Picker::Quality(shown)) if shown == picker)
+                {
+                    self.set_ass(PLAYLIST_LAYER, picker.draw(self.lang), mpv)
+                        .await?;
+                    self.picker = Some(Picker::Quality(*picker));
+                }
+                Ok(())
             }
         }
     }
@@ -2385,22 +2413,28 @@ impl PhotoHud<&str> {
             p.accent,
             0,
         );
-        ass.fit_text(Rect(MARGIN, 598, 545, 45), 32, title, p.text, 0);
         let count = format!("{} / {}", self.index, self.count);
         let info = if self.message.is_empty() {
             self.name
         } else {
             self.message
         };
-        ass.text(Rect(MARGIN, 645, 105, 29), 20, &count, p.muted, 0);
-        ass.fit_text(Rect(MARGIN + 115, 645, 429, 29), 20, info, p.muted, 0);
+        let overlay = Overlay {
+            p,
+            alpha: 0,
+            video: false,
+            lang,
+        };
         if self.mode == PhotoMode::ChannelPreview {
+            ass.fit_text(Rect(MARGIN, 598, 545, 45), 32, title, p.text, 0);
+            ass.text(Rect(MARGIN, 645, 105, 29), 20, &count, p.muted, 0);
+            ass.fit_text(Rect(MARGIN + 115, 645, 429, 29), 20, info, p.muted, 0);
             return;
         }
 
         let power_available = self.power.available();
         let playing = !self.paused;
-        let cards = [
+        let buttons = [
             Some((
                 PhotoControl::Photos,
                 lang.tr("Photos"),
@@ -2438,73 +2472,54 @@ impl PhotoHud<&str> {
                 )
             }),
         ];
-        let count = 2 + u32::from(self.music_available) + u32::from(power_available);
-        let gap = 12;
-        let w = (596 - (count - 1) * gap) / count;
-        for (i, (button, label, action, icon)) in cards.into_iter().flatten().enumerate() {
-            let focused = button == self.focus;
-            let (x, y) = (630 + i as u32 * (w + gap), 578);
-            let area = Rect(x, y, w, 73);
-            let (fill, ring) = if focused {
-                (p.accent_well, p.accent)
-            } else {
-                (p.panel, p.rail)
-            };
-            ass.rounded_outline(
-                area,
-                13,
-                fill,
-                0,
-                Some(Stroke(if focused { 3 } else { 1 }, ring)),
-            );
-            let ink = if focused { p.accent } else { p.muted };
-            let (icon_y, action_area) = if count == 4 {
-                (y + 23, Rect(x + 8, y + 45, w - 16, 25))
-            } else {
-                (y + 37, Rect(x + 48, y + 31, w - 55, 35))
-            };
-            icon.draw(ass, x + 25, icon_y, ink, 0);
-            let label_area = Rect(x + 48, y + 9, w - 55, 25);
-            ass.text(
-                label_area,
-                text_size(label, label_area.2, 17),
-                label,
-                p.muted,
-                0,
-            );
-            ass.text(
-                action_area,
-                text_size(action, action_area.2, 23),
-                action,
-                p.text,
-                0,
-            );
-        }
-        if self.power_error.is_empty() {
-            ass.text(
-                Rect(MARGIN, 677, 540, 26),
-                18,
-                lang.tr("Menu  Connection"),
-                p.muted,
-                0,
-            );
-            let hint = lang.tr("← / →  Focus     ↑ / ↓  Change photo     Back  Hide");
-            ass.text(
-                Rect(630, 666, 596, 28),
-                text_size(hint, 596, 18),
-                hint,
-                p.muted,
-                0,
-            );
+        let action = if self.power_error.is_empty() {
+            buttons
+                .iter()
+                .flatten()
+                .find_map(|&(button, _, action, _)| (button == self.focus).then_some(action))
         } else {
-            ass.right(
-                Rect(MARGIN, 677, CONTENT, 26),
-                18,
-                &fit(lang.message(self.power_error), CONTENT, 18),
-                p.accent,
+            Some(lang.message(self.power_error))
+        };
+        panel_heading(ass, 584, title, action, overlay);
+        ass.text(Rect(MARGIN, 641, 105, 29), 20, &count, p.muted, 0);
+        ass.fit_text(Rect(MARGIN + 115, 641, 429, 29), 20, info, p.muted, 0);
+        let count = 2 + u32::from(self.music_available) + u32::from(power_available);
+        let w = 596 / count;
+        for (i, (button, label, _, icon)) in buttons.into_iter().flatten().enumerate() {
+            let x = 630 + i as u32 * w;
+            let d = CONTROL_DIAMETER;
+            control_disk(
+                ass,
+                Rect(x + (w - d) / 2, 633, d, d),
+                icon,
+                button == PhotoControl::Photos,
+                button == self.focus,
+                overlay,
+            );
+            ass.aligned_text(
+                Rect(x + 4, 696, w - 8, 24),
+                17,
+                &fit(label, w - 8, 17),
+                p.muted,
                 0,
+                Align::Center,
             );
         }
+        let hint = lang.tr("← / →  Focus     ↑ / ↓  Change photo     Back  Hide");
+        ass.fit_text(
+            Rect(MARGIN, 670, 555, 25),
+            text_size(hint, 555, 18).max(15),
+            hint,
+            p.muted,
+            0,
+        );
+        ass.fit_text(
+            Rect(MARGIN, 696, 555, 22),
+            17,
+            lang.tr("Menu  Connection"),
+            p.muted,
+            0,
+        );
     }
 }
 
@@ -2576,9 +2591,8 @@ enum StillDrawer {
 impl StillDrawer {
     fn cutoff(self) -> Option<u32> {
         match self {
-            Self::Hidden => None,
+            Self::Hidden | Self::Playlists => None,
             Self::Controls | Self::Channel => Some(STILL_DRAWER_Y),
-            Self::Playlists => Some(PLAYLIST_DRAWER_Y),
         }
     }
 }
@@ -3151,172 +3165,162 @@ impl Overlay<'_> {
     }
 }
 
-fn video_title_band(
-    ass: &mut Ass,
-    overlay: Overlay<'_>,
-    y: u32,
-    title: &str,
-    width: u32,
-    channel: Option<(&str, u32)>,
-) {
-    let Overlay { p, alpha, .. } = overlay;
-    let (_, surface_y) = ass.1.position(0, y);
-    let height = if channel.is_some() { 72 } else { 54 };
-    ass.rect_at(
-        Rect(0, surface_y, ass.1.0, height),
-        p.background,
-        overlay.surface_alpha(36),
-    );
-    ass.rounded(Rect(MARGIN, y + 13, 3, height - 27), 1, p.accent, alpha);
-    ass.fit_text(
-        Rect(VIDEO_TEXT_X, y + 8, width, 35),
-        30,
-        title,
-        p.text,
-        alpha,
-    );
-    if let Some((channel, width)) = channel {
-        ass.fit_text(
-            Rect(VIDEO_TEXT_X, y + 43, width, 24),
-            19,
-            channel,
-            p.muted,
-            alpha,
-        );
-    }
-}
-
 #[derive(PartialEq, Eq)]
-struct VideoHeader<S> {
+struct AudioPanel<S> {
     title: S,
-    channel: S,
     warning: S,
-    playlist: S,
     status: &'static str,
     volume: u32,
-    queue_hint: bool,
+    scene_focus: bool,
+    buttons: Buttons<S>,
 }
 
-impl<S> VideoHeader<S> {
-    fn map_text<'a, T>(&'a self, f: impl Fn(&'a S) -> T) -> VideoHeader<T> {
-        VideoHeader {
+impl<S> AudioPanel<S> {
+    fn map_text<'a, T>(&'a self, f: impl Fn(&'a S) -> T) -> AudioPanel<T> {
+        AudioPanel {
             title: f(&self.title),
-            channel: f(&self.channel),
             warning: f(&self.warning),
-            playlist: f(&self.playlist),
             status: self.status,
             volume: self.volume,
-            queue_hint: self.queue_hint,
+            scene_focus: self.scene_focus,
+            buttons: self.buttons.map_text(f),
         }
     }
 }
 
-impl<'a> VideoHeader<&'a str> {
-    fn new(
-        item: Option<&'a Value>,
-        play: &Playback,
-        queue_hint: bool,
-        live: bool,
-        warning: &'a str,
-        playlist: &'a str,
-        lang: Language,
-    ) -> Self {
-        Self {
-            title: item
-                .map(|item| text(item, "title"))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| lang.tr("Now playing")),
-            channel: item.map_or("", |item| source_channel(item, live, lang)),
-            warning,
-            playlist,
-            status: playback_status(play, live, lang),
-            volume: play.volume.round() as u32,
-            queue_hint,
-        }
-    }
-
-    fn draw(&self, ass: &mut Ass, overlay: Overlay<'_>) {
-        let Overlay { p, alpha, .. } = overlay;
-        let y = PROGRESS_HEIGHT;
-        let left = VIDEO_TEXT_X;
-        let right = WIDTH - MARGIN;
-        let Rect(clock_left, _, clock_width, _) = VIDEO_CLOCK;
-        let title_width = clock_left - left - 12;
-        let playlist_width = 304;
-        let playlist_left = clock_left - playlist_width - 12;
-        let channel_width = if self.warning.is_empty() {
-            title_width
+impl AudioPanel<&str> {
+    fn draw(&self, ass: &mut Ass, streams: &StreamInfo, overlay: Overlay<'_>) {
+        let Overlay { p, lang, .. } = overlay;
+        let action = if self.scene_focus {
+            Some(lang.tr("Audio scene preview").into())
         } else {
-            158
+            self.buttons.action(lang)
         };
-        video_title_band(
+        panel_heading(ass, PANEL_Y, self.title, action.as_deref(), overlay);
+        panel_metadata(
             ass,
-            overlay,
-            y,
-            self.title,
-            playlist_left - left - 12,
-            Some((self.channel, channel_width)),
-        );
-        active_playlist(
-            ass,
-            Rect(playlist_left, y + 7, playlist_width, 33),
-            self.playlist,
+            PANEL_META_Y,
+            PANEL_CLOCK.0 - 12,
+            [
+                (self.status, Some(350), p.muted, None),
+                (self.warning, None, p.accent, None),
+            ],
             overlay,
         );
-        if !self.warning.is_empty() {
-            let offset = channel_width + 12;
-            ass.fit_text(
-                Rect(left + offset, y + 43, title_width - offset, 24),
-                19,
-                self.warning,
-                p.accent,
-                alpha,
-            );
-        }
-        ass.right(
-            Rect(clock_left, y + 43, clock_width, 24),
-            19,
-            self.status,
-            p.muted,
-            alpha,
+        panel_metadata(
+            ass,
+            PANEL_STREAM_Y,
+            PANEL_RIGHT - 96,
+            [(&streams.audio, None, p.muted, Some(AUDIO_INFO_ICON))],
+            overlay,
         );
-        volume(ass, right, y + 13, self.volume, overlay);
-        if self.queue_hint {
-            ass.right(
-                Rect(right - 99, y + 43, 99, 24),
-                18,
-                overlay.lang.tr("↓  Clips"),
-                p.muted,
-                alpha,
-            );
-        }
+        volume(ass, PANEL_RIGHT, PANEL_STREAM_Y, self.volume, overlay);
+        self.buttons.draw(ass, overlay);
     }
-}
-
-fn video_clock(ass: &mut Ass, time: PlaybackTime, overlay: Overlay<'_>) {
-    ass.right(
-        VIDEO_CLOCK,
-        25,
-        &time.label(overlay.lang),
-        if time == PlaybackTime::Live {
-            overlay.p.accent
-        } else {
-            overlay.p.text
-        },
-        overlay.alpha,
-    );
 }
 
 #[derive(PartialEq, Eq)]
-enum VideoTransport<S> {
-    External,
-    Badges,
-    Queue {
-        index: usize,
-        count: usize,
-        title: S,
-    },
-    Controls(Buttons<S>),
+struct VideoPanel<S> {
+    warning: S,
+    status: &'static str,
+    buttons: Buttons<S>,
+}
+
+impl<S> VideoPanel<S> {
+    fn map_text<'a, T>(&'a self, f: impl Fn(&'a S) -> T) -> VideoPanel<T> {
+        VideoPanel {
+            warning: f(&self.warning),
+            status: self.status,
+            buttons: self.buttons.map_text(f),
+        }
+    }
+}
+
+impl VideoPanel<&str> {
+    fn draw(&self, ass: &mut Ass, streams: &StreamInfo, overlay: Overlay<'_>) {
+        const ICON_CELL: u32 = 24;
+        let Overlay { p, alpha, lang, .. } = overlay;
+        let mut right = PANEL_RIGHT - VIDEO_CLOCK_WIDTH - VIDEO_GAP;
+        // Resolution, frame rate and range are never squeezed by verbose
+        // tracks or notices. Short track settings (notably Off) stay intact.
+        let fields = [
+            (streams.resolution.as_str(), p.muted, None, 120, 120),
+            (streams.frame_rate.as_str(), p.muted, None, 112, 112),
+            (streams.dynamic_range, p.muted, None, 55, 55),
+            (
+                streams.audio.as_str(),
+                p.muted,
+                Some(AUDIO_INFO_ICON),
+                240,
+                54,
+            ),
+            (
+                streams.subtitles.as_str(),
+                p.muted,
+                Some(SUBTITLE_INFO_ICON),
+                240,
+                54,
+            ),
+            (self.status, p.accent, None, 160, 104),
+            (self.warning, p.accent, None, 420, 32),
+        ];
+        let mut first = true;
+        let mut geometry = fields.each_ref().map(|(label, _, icon, cap, minimum)| {
+            if label.is_empty() {
+                return (0, 0, 0);
+            }
+            let gap = if std::mem::replace(&mut first, false) {
+                0
+            } else {
+                VIDEO_GAP
+            };
+            let pad = gap + u32::from(icon.is_some()) * ICON_CELL;
+            let width = label_width(label, VIDEO_DETAIL_SIZE, *cap);
+            (gap, width + pad, width.min(*minimum) + pad)
+        });
+        // Keep the shorter track name intact when it fits its cell; a long
+        // commentary title should not also truncate the subtitle language.
+        if let Some((_, (_, width, floor))) = fields
+            .iter()
+            .zip(&mut geometry)
+            .filter(|((_, _, icon, cap, _), (gap, width, _))| {
+                icon.is_some() && *width > 0 && *width < cap + gap + ICON_CELL
+            })
+            .min_by_key(|(_, (_, width, _))| *width)
+        {
+            *floor = *width;
+        }
+        let fixed: u32 = geometry.iter().map(|(_, _, floor)| floor).sum();
+        if let Some(action) = self.buttons.action(lang) {
+            let room = right - PANEL_LEFT - VIDEO_GAP - fixed;
+            right = video_action(ass, right, room, &action, overlay) - VIDEO_GAP;
+        }
+        let available = right - PANEL_LEFT;
+        let used: u32 = geometry.iter().map(|(_, width, _)| width).sum();
+        let squeeze = (used > available).then(|| (available - fixed, used - fixed));
+        let mut x = PANEL_LEFT;
+        for ((label, color, icon, _, _), (gap, width, floor)) in fields.into_iter().zip(geometry) {
+            if width == 0 {
+                continue;
+            }
+            let next =
+                x + squeeze.map_or(width, |(room, flex)| floor + (width - floor) * room / flex);
+            x += gap;
+            if let Some(icon) = icon {
+                icon.draw(ass, x + 10, VIDEO_BASELINE - 7, color, alpha);
+                x += ICON_CELL;
+            }
+            ass.fit_text(
+                video_label_area(x, next - x, VIDEO_DETAIL_SIZE),
+                VIDEO_DETAIL_SIZE,
+                label,
+                color,
+                alpha,
+            );
+            x = next;
+        }
+        self.buttons.draw(ass, overlay);
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -3324,9 +3328,10 @@ struct VideoHud<S> {
     canvas: Canvas,
     theme: Theme,
     alpha: u8,
-    header: VideoHeader<S>,
+    visible: bool,
+    title: S,
+    panel: Option<VideoPanel<S>>,
     queue: Option<hud::QueueCard<S, 4>>,
-    transport: VideoTransport<S>,
 }
 
 impl<S> VideoHud<S> {
@@ -3335,22 +3340,10 @@ impl<S> VideoHud<S> {
             canvas: self.canvas,
             theme: self.theme,
             alpha: self.alpha,
-            header: self.header.map_text(&f),
-            queue: self.queue.as_ref().map(|queue| queue.map_text(&f)),
-            transport: match &self.transport {
-                VideoTransport::External => VideoTransport::External,
-                VideoTransport::Badges => VideoTransport::Badges,
-                VideoTransport::Queue {
-                    index,
-                    count,
-                    title,
-                } => VideoTransport::Queue {
-                    index: *index,
-                    count: *count,
-                    title: f(title),
-                },
-                VideoTransport::Controls(buttons) => VideoTransport::Controls(buttons.map_text(f)),
-            },
+            visible: self.visible,
+            title: f(&self.title),
+            panel: self.panel.as_ref().map(|panel| panel.map_text(&f)),
+            queue: self.queue.as_ref().map(|queue| queue.map_text(f)),
         }
     }
 }
@@ -3361,48 +3354,7 @@ impl VideoHud<String> {
     }
 }
 
-impl<'a> VideoHud<&'a str> {
-    fn new(view: &View<'a>, item: Option<&'a Value>, play: &Playback, live: bool) -> Self {
-        let tv = view.tv;
-        let queue = view.queue;
-        let queue_index = queue_focus(tv, queue.len());
-        Self {
-            canvas: view.canvas,
-            theme: view.theme,
-            alpha: 0,
-            queue: None,
-            header: VideoHeader::new(
-                item,
-                play,
-                view.drawer.closed() && !queue.is_empty() && queue_index.is_none(),
-                live,
-                live_warning(view.state, live, view.lang),
-                text(tv, "playlist_name"),
-                view.lang,
-            ),
-            transport: match (&view.drawer, queue_index) {
-                (Drawer::Playlists(_), _) => VideoTransport::External,
-                (Drawer::Channel(_), _) => VideoTransport::Badges,
-                (Drawer::Closed, Some(index)) => VideoTransport::Queue {
-                    index,
-                    count: queue.len(),
-                    title: queue[index]["title"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| view.lang.tr("Untitled")),
-                },
-                (Drawer::Closed, None) => VideoTransport::Controls(Buttons::new(
-                    tv,
-                    play.status,
-                    ControlRow::Video,
-                    Mode::target(view.state, true),
-                    true,
-                    live,
-                )),
-            },
-        }
-    }
-
+impl VideoHud<&str> {
     fn into_owned(&self) -> VideoHud<String> {
         self.map_text(|s| (*s).into())
     }
@@ -3414,28 +3366,16 @@ impl<'a> VideoHud<&'a str> {
             video: true,
             lang,
         };
-        self.header.draw(ass, overlay);
         if let Some(queue) = &self.queue {
             queue.draw(ass, Rect(828, 92, 398, 271), overlay);
         }
-        if matches!(self.transport, VideoTransport::External) {
-            // On non-YU12 video and in the picker, an independent layer owns
-            // the footer (or leaves it empty).
-            return;
+        if self.visible {
+            panel_surface(ass, VIDEO_PANEL_Y, overlay);
+            video_title(ass, self.title, overlay);
         }
-        transport_band(ass, overlay);
-        match &self.transport {
-            VideoTransport::External | VideoTransport::Badges => {}
-            VideoTransport::Queue {
-                index,
-                count,
-                title,
-            } => {
-                sparse_queue(ass, *index, *count, title, overlay);
-            }
-            VideoTransport::Controls(buttons) => buttons.draw(ass, overlay),
+        if let Some(panel) = &self.panel {
+            panel.draw(ass, streams, overlay);
         }
-        stream_badges(ass, streams, overlay);
     }
 }
 
@@ -3448,14 +3388,16 @@ struct CachedVideoHud {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VideoSample {
-    time: PlaybackTime,
+    time: Option<PlaybackTime>,
     progress: Option<Progress>,
     marks: Option<MarkView>,
 }
 
 impl VideoSample {
     fn append(self, ass: &mut Ass, overlay: Overlay<'_>, spans: &[Mark]) {
-        video_clock(ass, self.time, overlay);
+        if let Some(time) = self.time {
+            panel_clock(ass, time, overlay);
+        }
         if let Some(progress) = self.progress {
             progress.append(ass);
         }
@@ -3531,9 +3473,9 @@ fn audio_facts(upload_date: &str, view_count: Option<u64>, lang: Language) -> St
     facts
 }
 
-fn source_channel(item: &Value, live: bool, lang: Language) -> &str {
+fn source_channel(item: &Value, lang: Language) -> &str {
     let channel = text(item, "channel");
-    if live {
+    if library::live(item) {
         match channel {
             "RTSP" => lang.tr("Live · RTSP"),
             "HTTP" => lang.tr("Live · HTTP"),
@@ -3561,17 +3503,19 @@ fn playback_status(play: &Playback, live: bool, lang: Language) -> &'static str 
             ("error", _) => lang.tr("Live feed unavailable"),
             ("buffering", _) => lang.tr("Buffering live feed…"),
             ("loading" | "idle", _) | (_, Video::Loading { .. }) => lang.tr("Opening live feed…"),
-            _ => lang.tr("Playing live"),
+            (_, Video::None) => lang.tr("Playing live"),
+            _ => "",
         };
     }
     match (play.status, play.video) {
-        ("paused", _) => lang.tr("Paused"),
+        ("error", _) => lang.tr("Playback error"),
         (_, Video::Loading { .. }) => lang.tr("Loading video…"),
         ("loading", _) => lang.tr("Opening media…"),
         ("buffering", _) => lang.tr("Buffering…"),
         ("idle", _) => lang.tr("Preparing media…"),
-        ("error", _) => lang.tr("Playback error"),
-        _ => lang.tr("Playing"),
+        ("paused", Video::None) => lang.tr("Paused"),
+        (_, Video::None) => lang.tr("Playing"),
+        _ => "",
     }
 }
 
@@ -3596,111 +3540,183 @@ fn volume(ass: &mut Ass, right: u32, y: u32, volume: u32, overlay: Overlay<'_>) 
     );
 }
 
-fn audio_info_strip(
-    ass: &mut Ass,
-    time: PlaybackTime,
-    volume_level: u32,
-    message: &str,
-    notice: bool,
-    overlay: Overlay<'_>,
-) {
-    let Overlay { p, alpha, .. } = overlay;
-    let left = MARGIN + 23;
-    let right = WIDTH - left;
-    let y = AUDIO_INFO_Y + 10;
-    ass.rounded(Rect(MARGIN, AUDIO_INFO_Y, CONTENT, 44), 22, p.panel, alpha);
-    let live = time == PlaybackTime::Live;
-    ass.fit_text(
-        Rect(left, y - 3, 245, 32),
-        24,
-        &time.label(overlay.lang),
-        if live { p.accent } else { p.text },
-        alpha,
-    );
-    volume(ass, right, y + 2, volume_level, overlay);
-    let center = Rect(left + 254, y + 2, right - left - 360, 27);
-    ass.aligned_text(
-        center,
-        20,
-        &fit(message, center.2, 20),
-        if notice { p.accent } else { p.muted },
-        alpha,
-        Align::Center,
+fn panel_clock(ass: &mut Ass, time: PlaybackTime, overlay: Overlay<'_>) {
+    let label = time.label(overlay.lang);
+    let (area, size) = if overlay.video {
+        let size = text_size(&label, VIDEO_CLOCK_WIDTH, VIDEO_TEXT_SIZE);
+        (
+            video_label_area(PANEL_RIGHT - VIDEO_CLOCK_WIDTH, VIDEO_CLOCK_WIDTH, size),
+            size,
+        )
+    } else {
+        (PANEL_CLOCK, 22)
+    };
+    ass.right(
+        area,
+        size,
+        &label,
+        if time == PlaybackTime::Live {
+            overlay.p.accent
+        } else {
+            overlay.p.text
+        },
+        overlay.alpha,
     );
 }
 
-fn transport_band(ass: &mut Ass, overlay: Overlay<'_>) {
-    let (_, y) = ass.1.position(0, TRANSPORT_Y);
-    let p = overlay.p;
-    ass.rect_at(
-        Rect(0, y, ass.1.0, HEIGHT - TRANSPORT_Y),
-        p.panel,
-        overlay.surface_alpha(if overlay.video { 45 } else { 22 }),
-    );
-    ass.rect(
-        Rect(MARGIN, TRANSPORT_Y, CONTENT, 1),
-        p.outline,
-        overlay.surface_alpha(128),
+fn panel_surface(ass: &mut Ass, y: u32, overlay: Overlay<'_>) {
+    ass.rounded(
+        Rect(PANEL_X, y, PANEL_WIDTH, PANEL_BOTTOM - y),
+        PANEL_RADIUS_PLAYER,
+        overlay.p.panel,
+        overlay.surface_alpha(255 - panel::OPACITY),
     );
 }
 
-fn stream_badge(
-    ass: &mut Ass,
-    x: u32,
-    width: u32,
-    icon: ControlIcon,
-    value: &str,
-    overlay: Overlay<'_>,
-) {
+fn label_width(value: &str, size: u32, max: u32) -> u32 {
     if value.is_empty() {
+        return 0;
+    }
+    let mut units = 0;
+    for c in value.chars() {
+        units += glyph_units(c);
+        if units * size >= max * 16 {
+            return max;
+        }
+    }
+    ((units * size).div_ceil(16) + 4).min(max)
+}
+
+fn panel_heading(ass: &mut Ass, y: u32, title: &str, action: Option<&str>, overlay: Overlay<'_>) {
+    let Overlay { p, alpha, .. } = overlay;
+    let y = y + PANEL_TITLE_OFFSET;
+    let mut right = PANEL_RIGHT;
+    if let Some(action) = action {
+        let width = label_width(action, 21, (PANEL_RIGHT - PANEL_LEFT) / 2)
+            .max(panel::linux(panel::LABEL_WIDTH));
+        right -= width;
+        action_text(ass, Rect(right, y + 5, width, 33), action, overlay);
+        right -= 16;
+    }
+    ass.fit_text(
+        Rect(PANEL_LEFT, y, right - PANEL_LEFT, 37),
+        32,
+        title,
+        p.text,
+        alpha,
+    );
+}
+
+fn action_text(ass: &mut Ass, area: Rect, action: &str, overlay: Overlay<'_>) {
+    let size = text_size(action, area.2, 21).max(16);
+    ass.right(
+        area,
+        size,
+        &fit(action, area.2, size),
+        overlay.p.accent,
+        overlay.alpha,
+    );
+}
+
+fn video_label_area(x: u32, width: u32, size: u32) -> Rect {
+    Rect(x, VIDEO_BASELINE - size, width, size + 8)
+}
+
+fn video_title(ass: &mut Ass, title: &str, overlay: Overlay<'_>) {
+    const TOP: u32 = panel::linux(panel::VIDEO_TITLE_TOP);
+    const PAD: u32 = panel::linux(panel::PADDING);
+    const SIZE: u32 = panel::linux(panel::VIDEO_TITLE_SIZE);
+    const BASELINE: u32 = TOP + panel::linux(panel::VIDEO_TITLE_BASELINE);
+    let width = label_width(title, SIZE, PANEL_WIDTH - 2 * PAD);
+    if width == 0 {
         return;
     }
-    let Overlay { p, alpha, .. } = overlay;
-    ass.rounded_outline(
-        Rect(x, BADGE_Y, width, BADGE_HEIGHT),
-        BADGE_HEIGHT / 2,
-        p.raised,
-        overlay.surface_alpha(23),
-        Some(Stroke(1, p.accent)),
+    ass.rounded(
+        Rect(
+            PANEL_X,
+            TOP,
+            width + 2 * PAD,
+            panel::linux(panel::VIDEO_TITLE_HEIGHT),
+        ),
+        panel::linux(panel::VIDEO_TITLE_RADIUS),
+        overlay.p.panel,
+        overlay.surface_alpha(255 - panel::OPACITY),
     );
-    icon.draw(ass, x + 20, BADGE_Y + BADGE_HEIGHT / 2, p.accent, alpha);
     ass.fit_text(
-        Rect(x + 37, BADGE_Y + 4, width - 49, 25),
-        19,
-        value,
-        p.accent,
-        alpha,
+        Rect(
+            PANEL_X + PAD,
+            BASELINE - SIZE,
+            width,
+            SIZE + panel::linux(6.0),
+        ),
+        SIZE,
+        title,
+        overlay.p.text,
+        overlay.alpha,
     );
 }
 
-fn stream_badges(ass: &mut Ass, streams: &StreamInfo, overlay: Overlay<'_>) {
-    const GAP: u32 = 10;
-    if overlay.video {
-        const QUALITY: u32 = 225;
-        const FPS: u32 = 190;
-        const AUDIO: u32 = 420;
-        const SUBTITLES: u32 = CONTENT - QUALITY - FPS - AUDIO - 3 * GAP;
-        let badges = [
-            (QUALITY, VIDEO_BADGE, streams.quality.as_str()),
-            (FPS, FPS_BADGE, streams.frame_rate.as_str()),
-            (AUDIO, AUDIO_BADGE, streams.audio.as_str()),
-            (SUBTITLES, SUBTITLE_BADGE, streams.subtitles.as_str()),
-        ];
-        let mut x = MARGIN;
-        for (width, icon, value) in badges {
-            stream_badge(ass, x, width, icon, value, overlay);
-            x += width + GAP;
+fn video_action(ass: &mut Ass, right: u32, room: u32, action: &str, overlay: Overlay<'_>) -> u32 {
+    const MIN_SIZE: u32 = 18;
+    // Localized actions and errors can borrow space at the left of the
+    // action column without moving the clock or crowding out the media facts.
+    let width = label_width(action, MIN_SIZE, room).max(VIDEO_ACTION_WIDTH.min(room));
+    let size = text_size(action, width, VIDEO_TEXT_SIZE).max(MIN_SIZE);
+    let left = right - width;
+    ass.right(
+        video_label_area(left, width, size),
+        size,
+        action,
+        overlay.p.accent,
+        overlay.alpha,
+    );
+    left
+}
+
+fn panel_metadata<const N: usize>(
+    ass: &mut Ass,
+    y: u32,
+    right: u32,
+    fields: [(&str, Option<u32>, Color, Option<ControlIcon>); N],
+    overlay: Overlay<'_>,
+) {
+    const SIZE: u32 = 19;
+    const SEP: u32 = 17;
+    const ICON_WIDTH: u32 = 26;
+    let available = right - PANEL_LEFT;
+    let widths = fields
+        .each_ref()
+        .map(|(value, cap, ..)| cap.map(|cap| label_width(value, SIZE, cap)));
+    let fixed: u32 = widths.iter().flatten().copied().sum();
+    let (count, icons) = fields
+        .iter()
+        .filter(|(value, ..)| !value.is_empty())
+        .fold((0u32, 0u32), |(count, icons), (_, _, _, icon)| {
+            (count + 1, icons + u32::from(icon.is_some()))
+        });
+    let flex = available - SEP * count.saturating_sub(1) - ICON_WIDTH * icons - fixed;
+    let mut x = PANEL_LEFT;
+    for ((value, _, color, icon), width) in fields.into_iter().zip(widths) {
+        if value.is_empty() {
+            continue;
         }
-    } else {
-        const AUDIO_WIDTH: u32 = 610;
-        stream_badge(
-            ass,
-            (WIDTH - AUDIO_WIDTH) / 2,
-            AUDIO_WIDTH,
-            AUDIO_BADGE,
-            &streams.audio,
-            overlay,
-        );
+        if x > PANEL_LEFT {
+            ass.text(
+                Rect(x, y, SEP, 27),
+                SIZE,
+                "·",
+                overlay.p.outline,
+                overlay.alpha,
+            );
+            x += SEP;
+        }
+        if let Some(icon) = icon {
+            icon.draw(ass, x + 10, y + 13, color, overlay.alpha);
+            x += ICON_WIDTH;
+        }
+        let width = width.unwrap_or_else(|| label_width(value, SIZE, flex));
+        ass.fit_text(Rect(x, y, width, 27), SIZE, value, color, overlay.alpha);
+        x += width;
     }
 }
 
@@ -3740,33 +3756,45 @@ impl ControlIcon {
     }
 }
 
-const VIDEO_BADGE: ControlIcon = ControlIcon::new(
-    11,
-    9,
-    "m 2 0 l 20 0 b 21 0 22 1 22 2 l 22 13 b 22 14 21 15 20 15 l 2 15 \
-     b 1 15 0 14 0 13 l 0 2 b 0 1 1 0 2 0 \
-     m 2 2 l 2 13 20 13 20 2 m 7 17 l 15 17 15 19 7 19",
-);
-const FPS_BADGE: ControlIcon = ControlIcon::new(
-    11,
-    10,
-    "m 0 18 b 0 4 22 4 22 18 l 20 18 b 20 7 2 7 2 18 \
-     m 7 19 l 14 11 11 21 m 10 4 l 12 4 12 7 10 7",
-);
-const AUDIO_BADGE: ControlIcon = ControlIcon::new(
+const AUDIO_INFO_ICON: ControlIcon = ControlIcon::new(
     10,
     9,
     "m 0 10 b 0 -3 20 -3 20 10 l 20 16 b 20 18 19 18 17 18 l 14 18 14 10 18 10 \
      b 18 0 2 0 2 10 l 6 10 6 18 3 18 b 1 18 0 18 0 16",
 );
-const SUBTITLE_BADGE: ControlIcon = ControlIcon::new(
-    11,
+const SUBTITLE_INFO_ICON: ControlIcon = ControlIcon::new(
+    10,
     8,
-    "m 2 0 l 20 0 b 22 0 22 1 22 2 l 22 14 b 22 16 21 16 20 16 \
-     l 2 16 b 0 16 0 15 0 14 l 0 2 b 0 0 1 0 2 0 \
-     m 2 2 l 2 14 20 14 20 2 m 4 7 l 9 7 9 9 4 9 m 11 7 l 18 7 18 9 11 9 \
-     m 4 10 l 12 10 12 12 4 12 m 14 10 l 18 10 18 12 14 12",
+    "m 0 0 l 20 0 20 16 0 16 m 2 2 l 2 14 18 14 18 2 \
+     m 4 6 l 7 6 7 8 4 8 m 9 6 l 16 6 16 8 9 8 \
+     m 4 10 l 12 10 12 12 4 12 m 14 10 l 16 10 16 12 14 12",
 );
+
+fn control_disk(
+    ass: &mut Ass,
+    button: Rect,
+    icon: ControlIcon,
+    primary: bool,
+    focused: bool,
+    overlay: Overlay<'_>,
+) {
+    let Overlay { p, alpha, .. } = overlay;
+    let Rect(x, y, d, _) = button;
+    ass.rounded_outline(
+        button,
+        d / 2,
+        if primary { p.accent } else { p.raised },
+        alpha,
+        focused.then_some(Stroke(CONTROL_RING, p.text)),
+    );
+    icon.draw_button(
+        ass,
+        x + d / 2,
+        y + d / 2,
+        if primary { p.background } else { p.text },
+        alpha,
+    );
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TvPower {
@@ -3845,7 +3873,7 @@ impl Mode {
 }
 
 impl Control {
-    fn slot(self) -> u32 {
+    fn slot(self, quality: bool) -> u32 {
         match self {
             Self::Playlists => 0,
             Self::Previous => 1,
@@ -3856,8 +3884,9 @@ impl Control {
             Self::Mode => 6,
             Self::AudioTrack => 7,
             Self::SubtitleTrack | Self::Qr => 8,
-            Self::Language => 9,
-            Self::Power => 10,
+            Self::VideoQuality => 9,
+            Self::Language => 9 + u32::from(quality),
+            Self::Power => 10 + u32::from(quality),
         }
     }
 
@@ -3874,6 +3903,7 @@ impl Control {
             Some("mode") => Self::Mode,
             Some("audio_track") => Self::AudioTrack,
             Some("subtitle_track") => Self::SubtitleTrack,
+            Some("video_quality") => Self::VideoQuality,
             Some("qr") => Self::Qr,
             Some("language") => Self::Language,
             Some("power") => Self::Power,
@@ -3958,6 +3988,16 @@ impl Control {
                  m 18 9 l 12 9 b 6 9 6 21 12 21 l 18 21 18 18 13 18 b 10 18 10 12 13 12 l 18 12 \
                  m 32 9 l 26 9 b 20 9 20 21 26 21 l 32 21 32 18 27 18 b 24 18 24 12 27 12 l 32 12",
             ),
+            Self::VideoQuality => ControlIcon::new(
+                20,
+                17,
+                "m 3 0 l 37 0 40 3 40 31 37 34 3 34 0 31 0 3 \
+                 m 4 4 l 4 30 36 30 36 4 \
+                 m 9 10 l 31 10 31 13 9 13 \
+                 m 9 21 l 31 21 31 24 9 24 \
+                 m 14 7 l 18 7 18 16 14 16 \
+                 m 24 18 l 28 18 28 27 24 27",
+            ),
             Self::Qr => ControlIcon::new(
                 18,
                 18,
@@ -4010,6 +4050,7 @@ impl Control {
             Self::Mode => lang.tr("Switch to video"),
             Self::AudioTrack => lang.tr("Next audio track"),
             Self::SubtitleTrack => lang.tr("Next subtitle track"),
+            Self::VideoQuality => lang.tr("Video quality"),
             Self::Qr => lang.tr("OK  Connection details"),
             Self::Language => {
                 return lang
@@ -4036,44 +4077,35 @@ impl ControlRow {
         [audio_track, subtitle_track]: [bool; 2],
         live: bool,
         power: bool,
+        quality: bool,
     ) -> impl Iterator<Item = Control> {
         osd::linux_controls(
             live,
             self == Self::Audio,
             (audio_track, subtitle_track),
             power,
+            quality,
         )
     }
 
-    fn button(self, i: usize, control: Control) -> Rect {
-        let x = if self == Self::Still {
-            // The snapshot drawer has side panels. Fit the live controls
-            // between them without changing the buttons or their glyphs.
-            457 + i as u32 * 60
+    fn button(self, i: usize, control: Control, quality: bool) -> Rect {
+        let (x, y, d) = if self == Self::Still {
+            // The snapshot drawer reserves the sides for the title and queue.
+            (457 + i as u32 * 60, 619, 50)
         } else {
-            // Reserve slots for the controls that may appear after playback
-            // opens (track selectors, connection details and power).
-            const STEP: u32 = 88;
-            osd::centered_start(WIDTH as f32, 10, STEP as f32) as u32 + control.slot() * STEP
+            // Keep the main buttons still as track selectors and power appear.
+            const STEP: u32 = panel::linux(panel::CELL);
+            let x = osd::centered_start(WIDTH as f32, 11, STEP as f32) as u32
+                + STEP / 2
+                + control.slot(quality) * STEP;
+            let y = if self == Self::Video {
+                VIDEO_CONTROL_Y
+            } else {
+                CONTROL_Y
+            };
+            (x, y, CONTROL_DIAMETER)
         };
-        let d = CONTROL_DIAMETER;
-        Rect(x - d / 2, CONTROL_Y - d / 2, d, d)
-    }
-
-    fn label(self, button: Rect, label: &str) -> Rect {
-        if self == Self::Still {
-            // Center the action under the row, away from the adjacent drawers.
-            return Rect(438, CONTROL_LABEL_Y, 402, 25);
-        }
-        // Only the focused control has a label. Expand into the free space
-        // beside it before abbreviating a translated action.
-        let units: u32 = label.chars().map(glyph_units).sum();
-        let width = (units * 21).div_ceil(16).clamp(256, CONTENT);
-        let center = button.0 + button.2 / 2;
-        let x = center
-            .saturating_sub(width / 2)
-            .clamp(MARGIN, WIDTH - MARGIN - width);
-        Rect(x, CONTROL_LABEL_Y, width, 25)
+        Rect(x - d / 2, y - d / 2, d, d)
     }
 }
 
@@ -4087,15 +4119,29 @@ fn controls(
     overlay: Overlay<'_>,
     live: bool,
 ) {
-    Buttons::new(
+    let buttons = Buttons::new(
         tv,
         status,
         row,
         mode,
         !overlay.video || tv["interacting"] == true,
         live,
-    )
-    .draw(ass, overlay);
+    );
+    let action = buttons.action(overlay.lang);
+    if overlay.video {
+        if let Some(action) = action {
+            video_action(
+                ass,
+                PANEL_RIGHT - VIDEO_CLOCK_WIDTH - VIDEO_GAP,
+                PANEL_RIGHT - PANEL_LEFT - VIDEO_CLOCK_WIDTH - 2 * VIDEO_GAP,
+                &action,
+                overlay,
+            );
+        }
+    } else {
+        panel_heading(ass, PANEL_Y, "", action.as_deref(), overlay);
+    }
+    buttons.draw(ass, overlay);
 }
 
 #[derive(PartialEq, Eq)]
@@ -4107,6 +4153,7 @@ struct Buttons<S> {
     live: bool,
     tracks: [bool; 2],
     power: TvPower,
+    quality: bool,
     notice: S,
 }
 
@@ -4120,6 +4167,7 @@ impl<S> Buttons<S> {
             live: self.live,
             tracks: self.tracks,
             power: self.power,
+            quality: self.quality,
             notice: f(&self.notice),
         }
     }
@@ -4147,6 +4195,7 @@ impl<'a> Buttons<&'a str> {
             live,
             tracks,
             power: TvPower::read(tv),
+            quality: row == ControlRow::Video && !live && tv["quality_available"] == true,
             notice: match selected {
                 Some(Control::AudioTrack | Control::SubtitleTrack) => text(tv, "track_notice"),
                 Some(Control::Power) => text(tv, "power_error"),
@@ -4155,119 +4204,42 @@ impl<'a> Buttons<&'a str> {
         }
     }
 
-    fn draw(&self, ass: &mut Ass, overlay: Overlay<'_>) {
-        let Overlay { p, alpha, lang, .. } = overlay;
-        let row = self.row;
-        let items = row.items(self.tracks, self.live, self.power.available());
-        let power_error = self.selected == Some(Control::Power) && !self.notice.is_empty();
-        for (i, control) in items.enumerate() {
-            let focused = Some(control) == self.selected;
-            let button = row.button(i, control);
-            let (fill, ink, ring) = if focused {
-                (p.accent, p.background, p.accent)
-            } else if control == Control::Toggle {
-                (p.accent_well, p.accent, p.accent)
-            } else {
-                (p.background, p.accent, p.outline)
-            };
-            let Rect(x, y, d, _) = button;
-            // ASS draws the stroke outside the path. Fit the stroke within
-            // the common button bounds instead of expanding when focused.
-            let surface = button.inset(u32::from(CONTROL_RING));
-            ass.rounded_outline(
-                surface,
-                surface.2 / 2,
-                fill,
-                alpha,
-                Some(Stroke(CONTROL_RING, ring)),
-            );
-            control.icon(self.playing, self.mode).draw_button(
-                ass,
-                x + d / 2,
-                y + d / 2,
-                ink,
-                alpha,
-            );
-            if focused && !power_error {
-                let (area, label): (Rect, Cow<'_, str>) = if self.notice.is_empty() {
-                    let label = match (row, control, self.playing) {
-                        (ControlRow::Still, Control::Toggle, true) => {
-                            lang.tr("Pause refresh").into()
-                        }
-                        (ControlRow::Still, Control::Toggle, false) => {
-                            lang.tr("Resume refresh").into()
-                        }
-                        _ => control.action(self.playing, self.mode, self.live, self.power, lang),
-                    };
-                    (row.label(button, &label), label)
-                } else {
-                    (
-                        Rect(MARGIN, CONTROL_LABEL_Y, CONTENT, 25),
-                        lang.message(self.notice).into(),
-                    )
-                };
-                let size = text_size(&label, area.2, 21).max(18);
-                ass.aligned_text(
-                    area,
-                    size,
-                    &fit(&label, area.2, size),
-                    p.text,
-                    alpha,
-                    Align::Center,
-                );
-            }
+    fn action(&self, lang: Language) -> Option<Cow<'_, str>> {
+        let control = self.selected?;
+        if !self.notice.is_empty() {
+            return Some(lang.message(self.notice).into());
         }
-        if power_error {
-            let y = if row == ControlRow::Still {
-                681
-            } else {
-                CONTROL_LABEL_Y
-            };
-            ass.aligned_text(
-                Rect(MARGIN, y, CONTENT, 26),
-                21,
-                &fit(lang.message(self.notice), CONTENT, 21),
-                p.accent,
-                alpha,
-                Align::Center,
+        if !self.items().any(|item| item == control) {
+            return None;
+        }
+        Some(match (self.row, control, self.playing) {
+            (ControlRow::Still, Control::Toggle, true) => lang.tr("Pause refresh").into(),
+            (ControlRow::Still, Control::Toggle, false) => lang.tr("Resume refresh").into(),
+            _ => control.action(self.playing, self.mode, self.live, self.power, lang),
+        })
+    }
+
+    fn items(&self) -> impl Iterator<Item = Control> {
+        self.row
+            .items(self.tracks, self.live, self.power.available(), self.quality)
+    }
+
+    fn draw(&self, ass: &mut Ass, overlay: Overlay<'_>) {
+        for (i, control) in self.items().enumerate() {
+            control_disk(
+                ass,
+                self.row.button(i, control, self.quality),
+                control.icon(self.playing, self.mode),
+                control == Control::Toggle,
+                Some(control) == self.selected,
+                overlay,
             );
         }
     }
 }
 
-fn sparse_queue(ass: &mut Ass, index: usize, count: usize, title: &str, overlay: Overlay<'_>) {
-    let Rect(x, y, w, h) = COMPACT_QUEUE;
-    let p = overlay.p;
-    ass.rounded_outline(COMPACT_QUEUE, h / 2, p.panel, 0, Some(Stroke(3, p.accent)));
-    ass.fit_text(Rect(x + 17, y + 6, w - 156, 32), 23, title, p.text, 0);
-    ass.right(
-        Rect(x + w - 129, y + 10, 112, 27),
-        18,
-        &format!("{}/{count}", index + 1),
-        p.muted,
-        0,
-    );
-    let navigation = overlay.lang.tr(CLIP_NAVIGATION);
-    ass.right(
-        Rect(x, y + h + 8, w, 26),
-        text_size(navigation, w, 18),
-        navigation,
-        p.text,
-        0,
-    );
-}
-
-fn scene_card(count: usize, index: usize) -> Rect {
-    let Rect(x, y, w, h) = GALLERY;
-    let gap = 12;
-    let count = count as u32;
-    let row_h = (h - (count - 1) * gap) / count;
-    Rect(
-        x + SCENE_COLUMN,
-        y + index as u32 * (row_h + gap),
-        w - SCENE_COLUMN,
-        row_h,
-    )
+fn scene_card(index: usize) -> Rect {
+    Rect(AUDIO_DETAIL.0 + index as u32 * 216, 354, 205, 129)
 }
 
 #[cfg(test)]
@@ -4314,7 +4286,6 @@ fn active_playlist(ass: &mut Ass, Rect(x, y, w, h): Rect, name: &str, overlay: O
 }
 
 struct PlaylistWindow<'a> {
-    active_name: &'a str,
     rows: &'a [Value],
     start: usize,
     focus: usize,
@@ -4336,7 +4307,6 @@ impl<'a> PlaylistWindow<'a> {
         );
         let start = window.start;
         Some(Self {
-            active_name: text(tv, "playlist_name"),
             rows: &lists[window],
             start,
             focus: focus - start,
@@ -4344,27 +4314,18 @@ impl<'a> PlaylistWindow<'a> {
         })
     }
 
-    fn view_video(&self, canvas: Canvas, theme: Theme, has_queue: bool) -> PlaylistPicker<&'a str> {
-        let Rect(x, _, w, _) = CHANNEL_VIDEO;
-        let height = PLAYLIST_HEIGHT - (PLAYLIST_ROWS - self.rows.len()) as u32 * PLAYLIST_ROW_STEP;
-        // Leave a clear gap below the full-width header so scanout can crop
-        // the picker into its own, narrow band.
-        self.view(Rect(x, 192, w, height), canvas, theme, has_queue)
-    }
-
-    fn view(
-        &self,
-        area: Rect,
-        canvas: Canvas,
-        theme: Theme,
-        has_queue: bool,
-    ) -> PlaylistPicker<&'a str> {
+    fn view(&self, canvas: Canvas, theme: Theme, has_queue: bool) -> PlaylistPicker<&'a str> {
+        let height = PLAYLIST_TOP + self.rows.len() as u32 * PLAYLIST_ROW_STEP + PLAYLIST_FOOT;
         PlaylistPicker {
-            area,
+            area: Rect(
+                (WIDTH - PLAYLIST_WIDTH) / 2,
+                (HEIGHT - height) / 2,
+                PLAYLIST_WIDTH,
+                height,
+            ),
             canvas,
             theme,
             has_queue,
-            active_name: self.active_name,
             start: self.start,
             focus: self.focus,
             total: self.total,
@@ -4394,7 +4355,6 @@ struct PlaylistPicker<S> {
     canvas: Canvas,
     theme: Theme,
     has_queue: bool,
-    active_name: S,
     start: usize,
     focus: usize,
     total: usize,
@@ -4408,7 +4368,6 @@ impl<S> PlaylistPicker<S> {
             canvas: self.canvas,
             theme: self.theme,
             has_queue: self.has_queue,
-            active_name: f(&self.active_name),
             start: self.start,
             focus: self.focus,
             total: self.total,
@@ -4465,99 +4424,68 @@ fn fit_playlist_row_name(name: &str, width: u32, size: u32) -> std::borrow::Cow<
 impl PlaylistPicker<&str> {
     fn draw(&self, lang: Language) -> Ass {
         let mut ass = Ass::new(self.canvas);
-        let overlay = Overlay {
-            p: self.theme.palette(),
-            alpha: 0,
-            video: false,
-            lang,
-        };
-        let p = overlay.p;
+        let p = self.theme.palette();
         let Rect(x, y, w, h) = self.area;
-        let right = x + w - 26;
-        let top = y + 74;
-        ass.rounded_outline(
-            self.area,
-            PANEL_RADIUS,
-            p.panel,
-            0,
-            Some(Stroke(2, p.outline)),
-        );
-        Control::Playlists
-            .icon(false, Mode::Video)
-            .draw(&mut ass, x + 36, y + 22, p.accent, 0);
+        let left = x + 22;
+        let right = x + w - 36;
+        let top = y + PLAYLIST_TOP;
+        ass.rounded(self.area, osd::panel::linux(17.0), p.panel, 0);
         let heading = lang.tr("Playlists");
-        let heading_width = w - if self.total > PLAYLIST_ROWS { 200 } else { 84 };
-        ass.text(
-            Rect(x + 66, y + 5, heading_width, 36),
-            text_size(heading, heading_width, 28),
+        let heading_width = w - if self.total > PLAYLIST_ROWS { 246 } else { 44 };
+        ass.fit_text(
+            Rect(left, y + 14, heading_width, 48),
+            36,
             heading,
             p.text,
             0,
         );
         if self.total > PLAYLIST_ROWS {
             ass.right(
-                Rect(right - 118, y + 12, 118, 24),
-                17,
+                Rect(right - 176, y + 22, 176, 30),
+                21,
                 &visible_range(lang, self.start, self.start + PLAYLIST_ROWS, self.total),
                 p.muted,
                 0,
             );
-            let track = PLAYLIST_ROWS as u32 * PLAYLIST_ROW_STEP - 4;
-            let thumb = (track as usize * PLAYLIST_ROWS / self.total).max(22) as u32;
-            let offset = (track - thumb) as usize * self.start / (self.total - PLAYLIST_ROWS);
-            ass.rounded(Rect(x + w - 10, top, 4, track), 2, p.rail, 0);
-            ass.rounded(
-                Rect(x + w - 10, top + offset as u32, 4, thumb),
-                2,
-                p.accent,
-                0,
-            );
         }
-        active_playlist(
-            &mut ass,
-            Rect(x + 12, y + 39, w - 90, 30),
-            self.active_name,
-            overlay,
-        );
         ass.right(
-            Rect(right - 64, y + 44, 64, 23),
+            Rect(right - 140, top - 25, 140, 22),
             16,
             lang.tr("CLIPS"),
             p.muted,
             0,
         );
 
-        let name_x = x + 30;
-        let count_x = right - 52;
-        let active_x = right - 129;
+        let name_x = x + 55;
+        let count_width = 148;
+        let name_width = right - count_width - 12 - name_x;
         for (i, row) in self.rows.iter().flatten().enumerate() {
             let top = top + i as u32 * PLAYLIST_ROW_STEP;
+            let mid = top + PLAYLIST_ROW / 2;
             let focused = i == self.focus;
             ass.rounded_outline(
-                Rect(x + 12, top, w - 30, PLAYLIST_ROW_STEP - 4),
-                10,
-                if focused { p.accent_well } else { p.background },
+                Rect(x + 16, top, w - 32, PLAYLIST_ROW),
+                11,
+                if focused { p.accent_well } else { p.raised },
                 0,
-                focused.then_some(Stroke(2, p.accent)),
+                focused.then_some(Stroke(3, p.text)),
             );
-            if focused {
-                ass.rounded(Rect(x + 19, top + 8, 3, 28), 1, p.accent, 0);
+            if row.active {
+                ass.rounded(Rect(x + 31, mid - 5, 10, 10), 5, p.accent, 0);
             }
-            let name_right = if row.active { active_x } else { count_x };
-            let name_width = name_right - 8 - name_x;
-            let name_y = top + if row.playable { 8 } else { 0 };
-            const NAME_SIZE: u32 = 22;
+            let name_y = mid - if row.playable { 17 } else { 28 };
+            const NAME_SIZE: u32 = 25;
             ass.text(
-                Rect(name_x, name_y, name_width, 30),
+                Rect(name_x, name_y, name_width, 36),
                 NAME_SIZE,
                 &fit_playlist_row_name(row.name, name_width, NAME_SIZE),
-                if row.playable { p.text } else { p.muted },
+                p.text,
                 0,
             );
             if !row.playable {
-                ass.text(
-                    Rect(name_x, top + 23, name_width, 20),
-                    16,
+                ass.fit_text(
+                    Rect(name_x, mid + 4, name_width, 26),
+                    18,
                     if row.count == 0 {
                         lang.tr("Empty")
                     } else {
@@ -4567,28 +4495,15 @@ impl PlaylistPicker<&str> {
                     0,
                 );
             }
-            if row.active {
-                ass.rounded(Rect(active_x, top + 10, 72, 24), 12, p.raised, 0);
-                ass.rounded(Rect(active_x + 8, top + 19, 6, 6), 3, p.accent, 0);
-                let label = lang.tr("ACTIVE");
-                ass.text(
-                    Rect(active_x + 19, top + 12, 51, 22),
-                    text_size(label, 51, 14),
-                    label,
-                    p.accent,
-                    0,
-                );
-            }
             ass.right(
-                Rect(count_x, top + 9, right - count_x, 27),
-                20,
+                Rect(right - count_width, mid - 15, count_width, 30),
+                22,
                 &row.count.to_string(),
                 p.muted,
                 0,
             );
         }
 
-        ass.rect(Rect(x + 17, y + h - 53, w - 34, 1), p.rail, 0);
         let selected = self.rows[self.focus].as_ref();
         let show_clips = selected.is_some_and(|row| row.active && row.count > 0);
         let playable = selected.is_some_and(|row| row.playable);
@@ -4603,9 +4518,9 @@ impl PlaylistPicker<&str> {
         };
         // Give the action a full line. A translated explanation for an empty
         // or unavailable list can be much longer than the OK shortcut.
-        let width = right - (x + 18);
+        let width = right - left;
         ass.text(
-            Rect(x + 18, y + h - 47, width, 24),
+            Rect(left, y + h - 52, width, 25),
             text_size(action, width, 18),
             action,
             if playable || show_clips {
@@ -4619,7 +4534,7 @@ impl PlaylistPicker<&str> {
         if browse_width != 0 {
             let browse = lang.tr("↑↓  Browse");
             ass.text(
-                Rect(x + 18, y + h - 25, browse_width, 24),
+                Rect(left, y + h - 28, browse_width, 24),
                 text_size(browse, browse_width, 18),
                 browse,
                 p.muted,
@@ -4633,7 +4548,7 @@ impl PlaylistPicker<&str> {
         };
         let back_width = width - browse_width - 8;
         ass.right(
-            Rect(right - back_width, y + h - 25, back_width, 24),
+            Rect(right - back_width, y + h - 28, back_width, 24),
             text_size(back, back_width, 18),
             back,
             p.muted,
@@ -5220,8 +5135,16 @@ mod tests {
         let mut title = StartTitle::default();
         let item = json!({"key":"first","title":"A film"});
         let start = Instant::now();
-        let dark = Some((Canvas::default(), Theme::Dark));
-        let light = Some((Canvas::default(), Theme::Light));
+        let layout = ToastLayout {
+            canvas: Canvas::default(),
+            theme: Theme::Dark,
+            lang: Language::En,
+        };
+        let dark = Some(layout);
+        let light = Some(ToastLayout {
+            theme: Theme::Light,
+            ..layout
+        });
         let at = |ms| start + Duration::from_millis(ms);
         assert!(matches!(
             title.update(start, Some(&item), dark),
@@ -5302,9 +5225,17 @@ mod tests {
             )
             .await
             .unwrap();
-            let band = &tv.ass[0].0;
-            assert!(band.contains(text(&clip.load["item"], "title")));
-            assert!(band.contains("Studio") && !band.contains("95%") && !band.contains("0:00"));
+            let toast = &tv.ass[BODY_LAYER].0;
+            assert!(toast.contains(text(&clip.load["item"], "title")));
+            assert!(toast.lines().any(|line| line.ends_with("}Now playing")));
+            assert!(
+                toast
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .starts_with(r"{\an7\pos(40,557)")
+            );
+            assert!(!toast.contains("Studio") && !toast.contains("0:00"));
             assert!(tv.ass[1..].iter().all(|ass| ass.0.is_empty()));
             assert_eq!(tv.caption_pos, 100);
             let before = mpv.serial;
@@ -5335,7 +5266,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(tv.ass[0].0.contains("Pause"));
+        let interactive = &tv.ass[BODY_LAYER].0;
+        assert!(interactive.contains("Pause"));
+        assert!(!interactive.contains("Now playing"));
+        assert_eq!(
+            interactive
+                .lines()
+                .filter(|line| line.ends_with("}Next"))
+                .count(),
+            1
+        );
         state["tv"]["interacting"] = json!(false);
         tv.update(
             &state,
@@ -5358,7 +5298,10 @@ mod tests {
             unreachable!();
         };
         *mode = Some("1920x1080@59.94".into());
-        let mut state = json!({"tv":{"interacting":false,"focus":-1,"control":"toggle"}});
+        let mut state = json!({
+            "settings":{"tv_language":"fr"},
+            "tv":{"interacting":false,"focus":-1,"control":"toggle"},
+        });
         let active = Active::new(json!({"video":"clip.mp4","item":{
             "key":"first","title":"Cold clip","channel":"Studio"
         }}));
@@ -5366,6 +5309,7 @@ mod tests {
             .await
             .unwrap();
         assert!(tv.ass[BODY_LAYER].0.contains("Cold clip"));
+        assert!(tv.ass[BODY_LAYER].0.contains("En cours de lecture"));
         let before = mpv.serial;
         let playback = |status| Playback {
             status,
@@ -5403,41 +5347,123 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(tv.ass[BODY_LAYER].0.contains("Pause"));
+        assert!(tv.ass[BODY_LAYER].0.contains(Language::Fr.tr("Pause")));
     }
 
     #[test]
-    fn full_volume_is_not_ellipsized_in_the_video_header() {
+    fn video_title_ellipsizes_in_a_themed_header_below_the_rail() {
+        let p = Theme::Light.palette();
         let mut ass = Ass::default();
-        let play = Playback {
-            status: "paused",
-            video: Video::Ready,
-            gpu: false,
-            duration: 40.0,
-            volume: 100.0,
-            sample: false,
-            settled: false,
-        };
+        video_title(
+            &mut ass,
+            &"A long title that should not wrap\n".repeat(12),
+            Overlay {
+                p,
+                alpha: 0,
+                video: true,
+                lang: Language::En,
+            },
+        );
+        let mut lines = ass.0.lines();
+        let backdrop = lines.next().unwrap();
+        let label = lines.next().unwrap();
+        assert!(lines.next().is_none());
+        let (x, y) = drawing_position(backdrop);
+        assert_eq!(
+            (x, y),
+            (panel::linux(30.0) as i32, panel::linux(16.0) as i32)
+        );
+        assert!(y > PROGRESS_HEIGHT as i32);
+        assert!(y + panel::linux(36.0) as i32 <= CHANNEL_VIDEO.1 as i32);
+        assert!(backdrop.contains(r"\alpha&H1F&"));
+        assert!(label.contains(&format!(r"\fs{}", panel::linux(20.0))));
+        assert!(label.ends_with('…'));
+        let [r, g, b] = p.panel;
+        assert_eq!(fill_color(backdrop), format!("&H{b:02X}{g:02X}{r:02X}&"));
+        let [r, g, b] = p.text;
+        assert_eq!(fill_color(label), format!("&H{b:02X}{g:02X}{r:02X}&"));
+    }
+
+    #[test]
+    fn video_panel_reserves_details_action_and_clock_on_one_line() {
+        let mut ass = Ass::default();
         let overlay = Overlay {
             p: Theme::Dark.palette(),
             alpha: 0,
             video: true,
-            lang: Language::En,
+            lang: Language::Es,
         };
-        VideoHeader::new(
-            Some(&json!({"title":"Silent Film"})),
-            &play,
-            true,
-            false,
-            "",
-            "Night Mix",
-            Language::En,
-        )
-        .draw(&mut ass, overlay);
-        video_clock(&mut ass, PlaybackTime::new(20.0, 40.0), overlay);
-        assert!(ass.0.lines().any(|line| line.ends_with("}Night Mix")));
-        assert!(ass.0.lines().any(|line| line.ends_with("}100%")));
-        assert!(ass.0.lines().any(|line| line.ends_with("}0:20  /  0:40")));
+        let focus = "An especially long notice on the focused audio control";
+        let tv = json!({"focus": -1, "control": "audio_track", "track_notice":focus});
+        let streams = StreamInfo {
+            resolution: "3840×2160".into(),
+            frame_rate: "59.94 fps".into(),
+            dynamic_range: "HDR",
+            audio: "English studio commentary and audio description".into(),
+            subtitles: overlay.lang.tr("Off").into(),
+        };
+        VideoPanel {
+            warning: "This intentionally long playback warning competes with the audio label for space",
+            status: "Opening…",
+            buttons: Buttons::new(&tv, "loading", ControlRow::Video, Mode::Audio, true, false),
+        }
+        .draw(&mut ass, &streams, overlay);
+        panel_clock(&mut ass, PlaybackTime::new(20.0, 40.0), overlay);
+        let line = |text: &str| {
+            ass.0
+                .lines()
+                .find(|line| line.rsplit_once('}').is_some_and(|(_, tail)| tail == text))
+                .unwrap()
+        };
+        let prefix_line = |prefix: &str| {
+            ass.0
+                .lines()
+                .find(|line| {
+                    line.rsplit_once('}')
+                        .is_some_and(|(_, tail)| tail.starts_with(prefix))
+                })
+                .unwrap()
+        };
+        let action = prefix_line("An especially long notice");
+        let clock = line("0:20  /  0:40");
+        assert!(action.starts_with(r"{\an9") && clock.starts_with(r"{\an9"));
+        assert_ne!(fill_color(action), fill_color(clock));
+        let audio = prefix_line("Eng");
+        let warning = prefix_line("T");
+        assert!(audio.ends_with('…') && warning.ends_with('…'));
+        let labels = [
+            line("3840×2160"),
+            line("59.94 fps"),
+            line("HDR"),
+            audio,
+            line(overlay.lang.tr("Off")),
+            line("Opening…"),
+            warning,
+            action,
+            clock,
+        ];
+        assert_video_line(labels, ass.1);
+        assert_eq!(drawing_position(clock).0, PANEL_RIGHT as i32);
+    }
+
+    fn assert_video_line<'a>(lines: impl IntoIterator<Item = &'a str>, canvas: Canvas) {
+        let (panel_left, baseline) = canvas.position(PANEL_LEFT, VIDEO_BASELINE);
+        let panel_right = canvas.position(PANEL_RIGHT, 0).0;
+        let mut previous_right = panel_left;
+        for line in lines {
+            let (_, clip) = line.split_once(r"\clip(").unwrap();
+            let (clip, _) = clip.split_once(')').unwrap();
+            let values: Vec<_> = clip
+                .split(',')
+                .map(|value| value.parse::<u32>().unwrap())
+                .collect();
+            let [left, top, right, bottom] = values[..] else {
+                panic!("unexpected clip: {clip}");
+            };
+            assert!(left >= previous_right && left < right && right <= panel_right);
+            assert!(top < baseline && bottom == baseline + 8, "{line}");
+            previous_right = right;
+        }
     }
 
     async fn tv_with_ipc(yu12: bool) -> (tempfile::TempDir, Tv, Mpv, Lines<BufReader<UnixStream>>) {
@@ -5619,7 +5645,7 @@ mod tests {
         let (runtime, mut tv, mut mpv, _messages) = tv_with_ipc(false).await;
         let state = json!({"current":"song","settings":{"scenes":"artwork","dim_seconds":0}});
         let mut active = Active::new(
-            json!({"audio":"song.ogg","item":{"key":"song","title":"A song","thumbnail":"art"}}),
+            json!({"audio":"song.ogg","item":{"key":"song","title":"A song","channel":"The artist","thumbnail":"art"}}),
         );
         let mut queue = [json!({"key":"song","title":"A song","view_count":12})];
         let dims = (1280, 720);
@@ -5643,7 +5669,9 @@ mod tests {
         let initial_events = ASS_EVENTS_BUILT.with(std::cell::Cell::get);
         let sent = mpv.serial;
         assert!(tv.ass[BODY_LAYER].0.contains("12 views"));
-        assert!(tv.ass[TRANSPORT_LAYER].0.contains("Stereo"));
+        let transport = &tv.ass[TRANSPORT_LAYER].0;
+        assert!(transport.contains("Stereo") && transport.contains("The artist"));
+        assert!(!transport.contains("A song"));
 
         tv.update(
             &state,
@@ -5671,7 +5699,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(tv.ass[BODY_LAYER].0.contains("0:02  /  0:40"));
+        assert!(tv.ass[PROGRESS_LAYER].0.contains("0:02  /  0:40"));
         assert!(tv.ass[BODY_LAYER].0.contains("A song"));
         let added = ASS_EVENTS_BUILT.with(std::cell::Cell::get) - initial_events;
         assert!(
@@ -5720,6 +5748,27 @@ mod tests {
             built,
             "same canvas, new bitmap geometry"
         );
+
+        // mpv's bitmap overlays would cover a centered ASS menu, even if the
+        // new drawer event was submitted after the artwork.
+        let mut picker = state.clone();
+        picker["tv"] = picker_state();
+        for (view, open) in [(&picker, true), (&state, false)] {
+            tv.update(
+                view,
+                &queue,
+                Some(&active),
+                audio_playback(),
+                dims.into(),
+                &mut mpv,
+                streams,
+            )
+            .await
+            .unwrap();
+            assert_eq!(tv.images[0].is_none(), open);
+            assert_eq!(tv.ass[PLAYLIST_LAYER].0.contains("Evening"), open);
+            assert_eq!(tv.ass[BODY_LAYER].0.contains("A song"), !open);
+        }
     }
 
     #[tokio::test]
@@ -5768,11 +5817,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let body: Value =
+        let message: Value =
             serde_json::from_str(&messages.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(body["command"]["id"], BODY_LAYER);
-        let data = body["command"]["data"].as_str().unwrap();
-        assert!(data.contains("A song") && data.contains("0:07  /  0:40"));
+        assert_eq!(message["command"]["id"], PROGRESS_LAYER);
+        let data = message["command"]["data"].as_str().unwrap();
+        assert!(data.contains("0:07  /  0:40"));
+        assert!(!data.contains("A song"));
     }
 
     fn picker_state() -> Value {
@@ -5794,26 +5844,33 @@ mod tests {
 
     #[test]
     fn playlist_picker_scrolls_without_confusing_the_cursor_with_the_active_list() {
-        let mut tv = picker_state();
-        let draw = |tv: &Value| {
+        fn view(tv: &Value) -> PlaylistPicker<&str> {
             PlaylistWindow::new(tv)
                 .unwrap()
-                .view_video(Canvas::default(), Theme::Light, true)
-                .draw(Language::En)
-                .0
-        };
+                .view(Canvas::default(), Theme::Light, true)
+        }
 
+        let draw = |tv: &Value| view(tv).draw(Language::En).0;
+        let mut tv = picker_state();
         tv["playlist_focus"] = json!(1);
-        let head = draw(&tv);
-        assert!(head.contains("1–5 of 8"));
+        let picker = view(&tv);
+        let Rect(x, y, _, _) = picker.area;
+        let head = picker.draw(Language::En).0;
+        assert!(head.contains("1–6 of 8"));
         assert!(head.lines().any(|line| line.ends_with("}CLIPS")));
         assert!(head.contains("Evening") && head.contains("OK  Play"));
         assert!(head.lines().any(|line| line.ends_with("}11")));
-        assert_eq!(
+        let top = y + PLAYLIST_TOP;
+        let dot = format!(r"\pos({},{})", x + 31, top + PLAYLIST_ROW / 2 - 5);
+        let focus = format!(r"\pos({},{})", x + 16, top + PLAYLIST_ROW_STEP);
+        let ring = head
+            .lines()
+            .find(|line| line.contains(r"\bord3\") && line.contains(r"\p1}"))
+            .unwrap();
+        assert!(ring.contains(&focus));
+        assert!(
             head.lines()
-                .filter(|line| line.ends_with("}ACTIVE"))
-                .count(),
-            2
+                .any(|line| line.contains(&dot) && line.contains(r"\p1}"))
         );
         assert!(head.lines().any(|line| line.ends_with("}Empty")));
         assert!(!head.contains("Nights"));
@@ -5831,17 +5888,11 @@ mod tests {
 
         tv["playlist_focus"] = json!(6);
         let tail = draw(&tv);
-        assert!(tail.contains("4–8 of 8") && tail.contains("Nights"));
+        assert!(tail.contains("3–8 of 8") && tail.contains("Nights"));
         assert!(tail.contains("Offline") && tail.contains("Unavailable"));
         assert!(tail.contains("No playable clips") && tail.contains("Back  Close"));
-        assert_eq!(
-            tail.lines()
-                .filter(|line| line.ends_with("}ACTIVE"))
-                .count(),
-            1
-        );
-        assert!(tail.lines().any(|line| line.ends_with("}Queue")));
-        assert!(!tail.contains("Evening") && !tail.contains("OK  Play"));
+        assert!(!tail.contains(&dot));
+        assert!(!tail.contains("Queue") && !tail.contains("Evening") && !tail.contains("OK  Play"));
     }
 
     #[tokio::test]
@@ -5874,11 +5925,7 @@ mod tests {
         update(&mut tv, &mut mpv, &state).await;
         let ass = &tv.ass[PLAYLIST_LAYER].0;
         assert!(ass.lines().any(|line| line.ends_with("}Listes de lecture")));
-        // Both views of the active playlist keep its stored title.
-        assert_eq!(
-            ass.lines().filter(|line| line.ends_with("}Queue")).count(),
-            2
-        );
+        assert!(ass.lines().any(|line| line.ends_with("}Queue")));
         let serial = mpv.serial;
         update(&mut tv, &mut mpv, &state).await;
         assert_eq!(mpv.serial, serial);
@@ -5894,7 +5941,7 @@ mod tests {
     }
 
     #[test]
-    fn video_playlist_picker_keeps_distinguishing_suffixes_visible() {
+    fn playlist_picker_keeps_distinguishing_suffixes_visible() {
         let tv = json!({
             "interacting":true, "control":"playlists", "playlist_focus":1,
             "playlists":[
@@ -5908,7 +5955,7 @@ mod tests {
         });
         let picker = PlaylistWindow::new(&tv)
             .unwrap()
-            .view_video(Canvas::default(), Theme::Dark, true)
+            .view(Canvas::default(), Theme::Dark, true)
             .draw(Language::En);
         let labels = picker
             .0
@@ -5924,25 +5971,28 @@ mod tests {
         }
         let count = crate::library::LIMIT.to_string();
         assert!(labels.clone().any(|label| label == count));
-        assert!(labels.clone().any(|label| label == "ACTIVE"));
     }
 
     #[test]
-    fn video_playlist_picker_does_not_cover_video_with_unused_rows() {
+    fn playlist_picker_stays_centered_as_its_visible_rows_change() {
         let mut tv = picker_state();
-        let height = |tv: &Value| {
+        let area = |tv: &Value| {
             PlaylistWindow::new(tv)
                 .unwrap()
-                .view_video(Canvas::default(), Theme::Dark, false)
+                .view(Canvas::default(), Theme::Dark, false)
                 .area
-                .3
         };
-        let full = height(&tv);
+        let full = area(&tv);
         tv["playlists"].as_array_mut().unwrap().truncate(1);
-        assert!(height(&tv) < full);
+        let single = area(&tv);
+        assert!(single.3 < full.3);
+        for Rect(x, y, w, h) in [full, single] {
+            assert_eq!(2 * x + w, WIDTH);
+            assert!((2 * y + h).abs_diff(HEIGHT) <= 1);
+        }
         let picker = PlaylistWindow::new(&tv)
             .unwrap()
-            .view_video(Canvas::default(), Theme::Dark, false)
+            .view(Canvas::default(), Theme::Dark, false)
             .draw(Language::En);
         assert!(picker.0.contains("Add clips in browser"));
         assert!(!picker.0.contains("Browse"));
@@ -5950,7 +6000,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn video_playlist_picker_leaves_the_bottom_clear_and_restores_transport_on_close() {
+    async fn video_playlist_picker_hides_the_playback_panel_and_restores_it_on_close() {
         for (yu12, status) in [(true, "playing"), (true, "paused"), (false, "playing")] {
             let (_runtime, mut tv, mut mpv, _messages) = tv_with_ipc(yu12).await;
             let mut active =
@@ -5966,13 +6016,12 @@ mod tests {
                 settled: true,
             };
             let streams = || StreamInfo {
-                quality: "1080p".into(),
+                resolution: "1920×1080".into(),
                 ..StreamInfo::default()
             };
             let mut state = json!({"queue":[{"title":"Another video"}],"tv":picker_state()});
             let dims = (1920, 1080);
-            let band_pos = format!(r"\pos(0,{TRANSPORT_Y})");
-            let footer = usize::from(!yu12);
+            let transport = if yu12 { BODY_LAYER } else { TRANSPORT_LAYER };
 
             tv.update(
                 &state,
@@ -5985,10 +6034,11 @@ mod tests {
             )
             .await
             .unwrap();
-            let hud = &tv.ass[0].0;
-            assert!(hud.contains("Current video") && hud.contains("0:10  /  0:40"));
-            assert!(!tv.ass[footer].0.contains(&band_pos));
-            assert!(!tv.ass[footer].0.contains("1080p"));
+            let body = &tv.ass[BODY_LAYER].0;
+            assert!(!body.contains("Current video") && !body.contains("0:10  /  0:40"));
+            assert!(tv.ass[TRANSPORT_LAYER].0.is_empty());
+            let progress = if yu12 { BODY_LAYER } else { PROGRESS_LAYER };
+            assert!(tv.ass[progress].0.contains(r"\pos(0,0)"));
             assert!(tv.ass[PLAYLIST_LAYER].0.contains("Back  Close"));
             assert_eq!(tv.caption_pos, 100, "captions can stay below the picker");
 
@@ -6005,11 +6055,73 @@ mod tests {
             .await
             .unwrap();
             assert!(tv.ass[PLAYLIST_LAYER].0.is_empty());
-            assert!(tv.ass[footer].0.contains(&band_pos));
-            assert!(tv.ass[footer].0.contains("1080p"));
-            assert!(tv.ass[footer].0.contains("OK  Playlists"));
-            assert!(tv.caption_pos < 100, "captions must clear the transport");
+            let body = &tv.ass[BODY_LAYER].0;
+            assert!(body.contains("Current video"));
+            assert!(body.contains("0:10  /  0:40"));
+            assert!(tv.ass[transport].0.contains("1920×1080"));
+            assert!(tv.ass[transport].0.contains("Playlists"));
+            let canvas = Canvas::for_display(dims.into());
+            assert_eq!(
+                tv.caption_pos,
+                canvas.position(0, VIDEO_CAPTION_Y).1 * 100 / canvas.1
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn video_quality_picker_keeps_the_focused_resolution_during_replacement() {
+        let (_runtime, mut tv, mut mpv, _messages) = tv_with_ipc(true).await;
+        let mut active = Active::new(json!({"video":"test.mp4","item":{"title":"Current video"}}));
+        active.position = 10.0;
+        let playback = |video, status| Playback {
+            status,
+            video,
+            duration: 40.0,
+            volume: 95.0,
+            sample: false,
+            gpu: false,
+            settled: true,
+        };
+        let mut state = json!({"tv": {
+            "focus": -1, "interacting":true, "control":"video_quality",
+            "quality_available":true, "quality_heights":[2160,1440,1080,720,480,360,240],
+            "quality_focus":7, "quality_selected":0
+        }});
+        for (video, status) in [
+            (Video::Ready, "playing"),
+            (Video::Loading { hint: false }, "loading"),
+            (Video::Ready, "playing"),
+        ] {
+            tv.update(
+                &state,
+                &[],
+                Some(&active),
+                playback(video, status),
+                (1920, 1080).into(),
+                &mut mpv,
+                StreamInfo::default,
+            )
+            .await
+            .unwrap();
+            let drawer = &tv.ass[PLAYLIST_LAYER].0;
+            assert!(drawer.contains("Video quality") && drawer.contains("360p"));
+            assert!(!drawer.contains("Auto · Resolution"));
+            assert!(!tv.ass[BODY_LAYER].0.contains("Current video"));
+        }
+        state["tv"]["quality_focus"] = Value::Null;
+        tv.update(
+            &state,
+            &[],
+            Some(&active),
+            playback(Video::Ready, "playing"),
+            (1920, 1080).into(),
+            &mut mpv,
+            StreamInfo::default,
+        )
+        .await
+        .unwrap();
+        assert!(tv.ass[PLAYLIST_LAYER].0.is_empty());
+        assert!(tv.ass[BODY_LAYER].0.contains("Video quality"));
     }
 
     #[tokio::test]
@@ -6061,7 +6173,9 @@ mod tests {
         let picker = &tv.ass[PLAYLIST_LAYER].0;
         assert!(picker.contains("Evening") && picker.contains("Add clips in browser"));
         assert!(!picker.contains("←  Clips"));
-        assert!(tv.ass[1].0.is_empty());
+        assert!(tv.ass[TRANSPORT_LAYER].0.is_empty());
+        assert!(!tv.ass[BODY_LAYER].0.contains("LineUp"));
+        assert!(!tv.ass[BODY_LAYER].0.contains("No clips yet"));
 
         let built = ASS_EVENTS_BUILT.with(std::cell::Cell::get);
         state["tv"]["playlists"][7]["name"] = json!("Renamed off-screen");
@@ -6106,7 +6220,8 @@ mod tests {
         .await
         .unwrap();
         assert!(tv.ass[PLAYLIST_LAYER].0.is_empty());
-        assert!(tv.ass[1].0.contains("OK  Playlists"));
+        assert!(tv.ass[BODY_LAYER].0.contains("No clips yet"));
+        assert!(tv.ass[TRANSPORT_LAYER].0.contains("OK  Playlists"));
     }
 
     #[tokio::test]
@@ -6182,7 +6297,7 @@ mod tests {
             let command: Value = serde_json::from_str(&line).unwrap();
             let ass = command["command"]["data"].as_str().unwrap();
             assert!(ass.contains("Current video"));
-            assert!(ass.contains("↓  Clips"));
+            assert!(!ass.contains("↓  Clips") && !ass.contains("95%"));
             assert!(ass.lines().any(|line| line.ends_with(time)));
             assert!(ass.lines().any(|line| line.ends_with(action)));
         }
@@ -6382,14 +6497,18 @@ mod tests {
             playback("playing", Video::Ready),
             dims.into(),
             &mut mpv,
-            StreamInfo::default,
+            || StreamInfo {
+                resolution: "1920×1080".into(),
+                audio: "Stereo".into(),
+                ..StreamInfo::default()
+            },
         )
         .await
         .unwrap();
         let ass = &tv.ass[0].0;
         assert!(ass.contains("Front camera"));
-        assert!(ass.lines().any(|line| line.ends_with("}Cameras")));
-        assert!(ass.contains("Live · RTSP"));
+        assert!(!ass.contains("Cameras") && !ass.contains("Live · RTSP"));
+        assert!(ass.contains("1920×1080") && ass.contains("Stereo"));
         assert!(ass.contains("Feed exceeds the tested video limit"));
         assert!(ass.lines().any(|line| line.ends_with("}LIVE")));
         assert!(ass.lines().any(|line| line.ends_with("}Pause")));
@@ -6413,12 +6532,26 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(tv.ass[0].0.contains("Paused · Play reconnects"));
-        assert!(tv.ass[0].0.lines().any(|line| line.ends_with("}Cameras")));
-        assert!(tv.ass[0].0.lines().any(|line| line.ends_with("}LIVE")));
-        assert!(!tv.ass[0].0.contains("0:00"));
-        assert!(tv.ass[1].0.lines().any(|line| line.ends_with("}Play live")));
-        assert!(tv.ass[PROGRESS_LAYER].0.is_empty());
+        assert!(
+            tv.ass[TRANSPORT_LAYER]
+                .0
+                .contains("Paused · Play reconnects")
+        );
+        assert!(
+            tv.ass[BODY_LAYER]
+                .0
+                .lines()
+                .any(|line| line.ends_with("}Cameras"))
+        );
+        let clock = &tv.ass[PROGRESS_LAYER].0;
+        assert!(clock.lines().any(|line| line.ends_with("}LIVE")));
+        assert!(!clock.contains(r"\p1}") && !clock.contains("0:00"));
+        assert!(
+            tv.ass[TRANSPORT_LAYER]
+                .0
+                .lines()
+                .any(|line| line.ends_with("}Play live"))
+        );
 
         state["tv"]["interacting"] = json!(false);
         tv.update(
@@ -6579,10 +6712,7 @@ mod tests {
         assert_eq!(reload[0], "drm-photo-load");
         assert_eq!(reload[1], load[1]);
         assert_eq!(restore, pause);
-        assert_eq!(
-            resume,
-            &json!(["drm-photo-pan", elapsed, interval, 0, 0])
-        );
+        assert_eq!(resume, &json!(["drm-photo-pan", elapsed, interval, 0, 0]));
         assert_eq!(center, &json!(["drm-photo-pan", 1, 2, 0, 1]));
     }
 
@@ -6933,12 +7063,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let image = tv.images[0].as_ref().unwrap();
-        assert_eq!(image.path, path);
-        assert!(image.pixels == Rect(0, 0, dims.0, 465));
-        let picker = &tv.ass[PLAYLIST_LAYER];
-        assert!(picker.0.contains("Evening"));
-        assert!(image.pixels.3 < PLAYLIST_STILL.pixels(picker.1, dims).1);
+        assert!(
+            tv.images[0].is_none(),
+            "the bitmap must not cover the picker"
+        );
+        assert!(tv.images[STILL_BADGE_LAYER].is_some());
+        assert!(!tv.ass[BODY_LAYER].0.contains("Front camera"));
+        assert!(tv.ass[PLAYLIST_LAYER].0.contains("Evening"));
         assert!(tv.ass[CHANNEL_LAYER].0.is_empty());
 
         state["tv"] = json!({"interacting":false,"focus":-1,"control":"toggle"});
@@ -7030,7 +7161,7 @@ mod tests {
 
     fn drawing_geometry(event: &str) -> (&str, &str) {
         let (style, path) = event.split_once(r"\p1}").unwrap();
-        (style.split_once(r"\1c").unwrap().0, path)
+        (style.split_once(r"\bord").unwrap().0, path)
     }
 
     fn drawing_position(tags: &str) -> (i32, i32) {
@@ -7185,6 +7316,26 @@ mod tests {
                     .await
                     .unwrap();
                     let events = composed(&tv);
+                    if video {
+                        let canvas = Canvas::for_display(display);
+                        let (x, y) = canvas.position(PANEL_X, VIDEO_PANEL_Y);
+                        let old = canvas.position(PANEL_X, PANEL_Y).1;
+                        let pos = format!(r"{{\an7\pos({x},{y})");
+                        let old_pos = format!(r"{{\an7\pos({x},{old})");
+                        let mut surfaces = events.lines().filter(|line| line.starts_with(&pos));
+                        let (_, path) = drawing_geometry(surfaces.next().unwrap());
+                        assert_eq!(
+                            glyph_bounds(path),
+                            (
+                                0,
+                                0,
+                                PANEL_WIDTH as i32,
+                                (PANEL_BOTTOM - VIDEO_PANEL_Y) as i32
+                            )
+                        );
+                        assert!(surfaces.next().is_none());
+                        assert!(!events.lines().any(|line| line.starts_with(&old_pos)));
+                    }
                     assert!(events.lines().any(|line| {
                         line.rsplit_once('}')
                             .is_some_and(|(_, text)| text == action)
@@ -7197,14 +7348,35 @@ mod tests {
                         let (old_circle, old_icon) =
                             rendered_button(&stopped, control.icon(false, Mode::Audio));
                         let (circle, icon) = rendered_button(&events, control.icon(playing, mode));
+                        let shift = if video {
+                            (VIDEO_CONTROL_Y - CONTROL_Y) as i32
+                        } else {
+                            0
+                        };
+                        let shifted = |(x, y)| (x, y + shift);
+                        let (old_shell, old_path) = drawing_geometry(old_circle);
+                        let (shell, path) = drawing_geometry(circle);
                         assert_eq!(
-                            drawing_geometry(old_circle),
-                            drawing_geometry(circle),
+                            shifted(drawing_position(old_shell)),
+                            drawing_position(shell),
                             "{case} {status} {control:?}"
                         );
+                        assert_eq!(
+                            old_shell.split_once(r"\pos(").unwrap().0,
+                            shell.split_once(r"\pos(").unwrap().0,
+                        );
+                        assert_eq!(old_path, path);
                         let (old_anchor, old_path) = drawing_geometry(old_icon);
                         let (anchor, path) = drawing_geometry(icon);
-                        assert_eq!(old_anchor, anchor, "{case} {status} {control:?}");
+                        assert_eq!(
+                            old_anchor.split_once(r"\pos(").unwrap().0,
+                            anchor.split_once(r"\pos(").unwrap().0,
+                        );
+                        assert_eq!(
+                            shifted(drawing_position(old_anchor)),
+                            drawing_position(anchor),
+                            "{case} {status} {control:?}"
+                        );
                         assert_eq!(
                             glyph_bounds(old_path),
                             glyph_bounds(path),
@@ -7217,8 +7389,10 @@ mod tests {
                         let language =
                             rendered_button(&events, Control::Language.icon(false, mode)).0;
                         let toggle = rendered_button(&events, Control::Toggle.icon(false, mode)).0;
-                        assert_eq!(fill_color(language), fill_color(selected));
-                        assert_ne!(fill_color(toggle), fill_color(selected));
+                        assert!(language.contains(r"\bord3") && selected.contains(r"\bord3"));
+                        assert!(!toggle.contains(r"\bord3"));
+                        assert_eq!(fill_color(toggle), fill_color(selected));
+                        assert_ne!(fill_color(language), fill_color(selected));
                     }
                     dump_transport_osd(&tv, &format!("{case}-{status}-{focus}"));
                 }
@@ -7333,22 +7507,40 @@ mod tests {
             gpu: false,
             settled: true,
         };
-        for (power, music, interacting, expected) in [
-            ("unavailable", false, true, &["Photos", "Language"][..]),
-            ("on", false, true, &["Photos", "Language", "TV power"][..]),
+        for (power, music, interacting, focus, action, expected) in [
+            (
+                "unavailable",
+                false,
+                true,
+                "photos",
+                Some("Resume"),
+                &["Photos", "Language"][..],
+            ),
+            (
+                "on",
+                false,
+                true,
+                "language",
+                Some("English"),
+                &["Photos", "Language", "TV power"][..],
+            ),
             (
                 "unavailable",
                 true,
                 true,
+                "music",
+                Some("Play"),
                 &["Photos", "Music", "Language"][..],
             ),
             (
                 "on",
                 true,
                 true,
+                "power",
+                Some("Standby"),
                 &["Photos", "Music", "Language", "TV power"][..],
             ),
-            ("on", true, false, &[][..]),
+            ("on", true, false, "power", None, &[][..]),
         ] {
             state["queue"] = if music {
                 json!([{"key":"song"}])
@@ -7357,6 +7549,7 @@ mod tests {
             };
             state["tv"]["power"] = json!(power);
             state["tv"]["interacting"] = json!(interacting);
+            state["tv"]["control"] = json!(focus);
             tv.update(
                 &state,
                 queue_items(&state),
@@ -7376,9 +7569,12 @@ mod tests {
                 .collect();
             assert_eq!(labels, expected);
             let has_label = |text| ass.lines().any(|line| line.ends_with(text));
-            assert_eq!(has_label("}Standby"), interacting && power == "on");
-            assert_eq!(has_label("}Resume"), interacting);
-            assert_eq!(has_label("}English"), interacting);
+            let actions: Vec<_> = ass
+                .lines()
+                .filter_map(|line| line.rsplit_once('}').map(|(_, label)| label))
+                .filter(|label| matches!(*label, "Standby" | "Resume" | "English" | "Play"))
+                .collect();
+            assert_eq!(actions, action.as_slice());
             assert_eq!(
                 has_label("}← / →  Focus     ↑ / ↓  Change photo     Back  Hide"),
                 interacting
@@ -7389,13 +7585,20 @@ mod tests {
     #[test]
     fn a_long_audio_label_does_not_displace_frame_rate_or_subtitles() {
         let streams = StreamInfo {
-            quality: "2160p · VP9".into(),
+            resolution: "3840×2160".into(),
             frame_rate: "119.881 fps".into(),
+            dynamic_range: "SDR",
             audio: format!("Opus · 48 kHz · {}", "Alternate recording ".repeat(20)),
             subtitles: "English (automatic)".into(),
         };
         let mut ass = Ass::default();
-        stream_badges(
+        let tv = json!({"focus": -1, "control": "subtitle_track", "subtitle_track": true});
+        let panel = VideoPanel {
+            warning: "",
+            status: "",
+            buttons: Buttons::new(&tv, "playing", ControlRow::Video, Mode::Audio, true, false),
+        };
+        panel.draw(
             &mut ass,
             &streams,
             Overlay {
@@ -7408,14 +7611,57 @@ mod tests {
         let mut labels = ass
             .0
             .lines()
-            .filter(|line| !line.contains("\\p1}"))
-            .map(|line| line.split_once('}').unwrap().1);
-        assert_eq!(labels.next(), Some("2160p · VP9"));
+            .filter_map(|line| {
+                let (_, label) = line.rsplit_once('}')?;
+                (line.starts_with(r"{\an7") && !line.contains(r"\p1}")).then_some(label)
+            })
+            .skip_while(|label| *label != "3840×2160");
+        assert_eq!(labels.next(), Some("3840×2160"));
         assert_eq!(labels.next(), Some("119.881 fps"));
+        assert_eq!(labels.next(), Some("SDR"));
         let audio = labels.next().unwrap();
-        assert!(audio.starts_with("Opus · 48 kHz · Alternate"));
+        assert!(audio.starts_with("Opus · 48 kHz"));
         assert!(audio.ends_with('…'));
         assert_eq!(labels.next(), Some("English (automatic)"));
+
+        let streams = StreamInfo {
+            subtitles: "French subtitles for the director’s cut ".repeat(20),
+            ..streams
+        };
+        let canvas = Canvas::for_display((640, 480).into());
+        let mut ass = Ass::new(canvas);
+        let overlay = Overlay {
+            p: Theme::Dark.palette(),
+            alpha: 0,
+            video: true,
+            lang: Language::En,
+        };
+        panel.draw(&mut ass, &streams, overlay);
+        panel_clock(&mut ass, PlaybackTime::new(7200.0, 10800.0), overlay);
+        let line = |prefix| {
+            ass.0
+                .lines()
+                .find(|line| {
+                    line.rsplit_once('}')
+                        .is_some_and(|(_, text)| text.starts_with(prefix))
+                })
+                .unwrap()
+        };
+        let audio = line("Opus · 48 kHz");
+        let subtitles = line("French subtitles");
+        assert!(audio.ends_with('…') && subtitles.ends_with('…'));
+        assert_video_line(
+            [
+                line("3840×2160"),
+                line("119.881 fps"),
+                line("SDR"),
+                audio,
+                subtitles,
+                line("Next subtitle track"),
+                line("2:00:00  /  3:00:00"),
+            ],
+            canvas,
+        );
     }
 
     #[test]
@@ -7427,7 +7673,7 @@ mod tests {
     }
 
     #[test]
-    fn action_circles_and_labels_stay_inside_safe_areas_without_stretching() {
+    fn action_circles_stay_inside_safe_areas_without_stretching() {
         for dims in [(1280, 720), (640, 480), (2560, 1080)] {
             let canvas = Canvas::for_display(dims.into());
             for row in [
@@ -7440,29 +7686,29 @@ mod tests {
                     matches!(row, ControlRow::Audio | ControlRow::Video),
                     row == ControlRow::Video,
                 ];
-                let items = row.items(tracks, row == ControlRow::Still, true);
+                let quality = row == ControlRow::Video;
+                let items = row.items(tracks, row == ControlRow::Still, true, quality);
                 let mut last_right = 0;
                 for (i, control) in items.enumerate() {
-                    let button = row.button(i, control);
+                    let button = row.button(i, control, quality);
                     let Rect(x, y, w, h) = button.pixels(canvas, dims);
                     assert!(w.abs_diff(h) <= 1);
                     assert!(x > last_right + 3 && x + w < dims.0 - 20);
                     assert!(y + h < dims.1 - 20);
                     last_right = x + w;
-                    let label = row.label(button, "Put TV in standby");
-                    if matches!(row, ControlRow::Idle | ControlRow::Still) {
-                        assert!(label.1 + label.3 <= 662);
-                        if row == ControlRow::Still {
-                            assert!(label.0 > MARGIN + 370 && label.0 + label.2 < 848);
-                            assert!(button.1 - 3 > STILL_DRAWER_Y);
-                            assert!(button.0 - 3 > MARGIN + 370 && button.0 + button.2 + 3 < 848);
-                        }
+                    let ring = u32::from(CONTROL_RING);
+                    if row == ControlRow::Still {
+                        assert!(button.1 - ring > STILL_ACTION.1 + STILL_ACTION.3);
+                        assert!(button.0 - ring > MARGIN + 370 && button.0 + button.2 + ring < 848);
                     } else {
-                        assert!(button.1 - 3 > TRANSPORT_Y);
-                        assert!(label.1 + label.3 < BADGE_Y);
+                        let text_bottom = if row == ControlRow::Video {
+                            VIDEO_BASELINE + 8
+                        } else {
+                            PANEL_STREAM_Y + 27
+                        };
+                        assert!(button.1 - ring >= text_bottom);
+                        assert!(button.1 + button.3 + ring < PANEL_BOTTOM);
                     }
-                    let Rect(x, y, w, h) = label.pixels(canvas, dims);
-                    assert!(x > 20 && x + w < dims.0 - 20 && y + h < dims.1 - 20);
                 }
             }
         }

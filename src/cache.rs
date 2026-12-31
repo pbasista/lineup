@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io,
     net::{Ipv4Addr, SocketAddr},
     os::unix::fs::FileExt,
@@ -796,6 +796,7 @@ impl Cache {
         id: &str,
         mode: Replay,
         priority: impl Fn(Kind, &Value) -> Option<u8> + Send + 'static,
+        video_choice: impl Fn(Kind, &Value) -> bool + Send + 'static,
     ) -> Option<Value> {
         let _lock = self.0.control.lock().await;
         let id = id.to_owned();
@@ -805,9 +806,21 @@ impl Cache {
                 .disk({
                     let id = id.clone();
                     move |store| {
-                        let found = store.lookup(&id, mode, priority)?;
+                        let mut heights = BTreeSet::new();
+                        let found = store.lookup(&id, mode, |kind, track| {
+                            // Replay only calls this for complete, eligible
+                            // streams, including a usable audio partner.
+                            if mode.is_video()
+                                && kind != Kind::Audio
+                                && let Some(height @ 1..=8640) = track["height"].as_u64()
+                                && video_choice(kind, track)
+                            {
+                                heights.insert(height);
+                            }
+                            priority(kind, track)
+                        })?;
                         store.pin(&id);
-                        Some((found, store.epoch))
+                        Some((found, store.epoch, heights))
                     }
                 })
                 .await
@@ -816,7 +829,7 @@ impl Cache {
         } else {
             None
         };
-        let Some(((video, audio), epoch)) = found else {
+        let Some(((video, audio), epoch, heights)) = found else {
             self.0.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -854,6 +867,9 @@ impl Cache {
             media["preview_url"] = localize(video, true);
         } else {
             media["video"] = localize(video, false);
+        }
+        if !heights.is_empty() {
+            media["video_heights"] = json!(heights);
         }
         self.0.hits.fetch_add(1, Ordering::Relaxed);
         Some(media)

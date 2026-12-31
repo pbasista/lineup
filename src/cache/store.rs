@@ -856,7 +856,7 @@ impl Store {
         &self,
         id: &str,
         mode: Replay,
-        priority: impl Fn(Kind, &Value) -> Option<u8>,
+        priority: impl FnMut(Kind, &Value) -> Option<u8>,
     ) -> Option<(Option<Snapshot>, Option<Snapshot>)> {
         let (video, audio) = self.replay(id, mode, priority)?;
         Some((video.map(Entry::snapshot), audio.map(Entry::snapshot)))
@@ -881,7 +881,7 @@ impl Store {
         &self,
         id: &str,
         mode: Replay,
-        priority: impl Fn(Kind, &Value) -> Option<u8>,
+        mut priority: impl FnMut(Kind, &Value) -> Option<u8>,
     ) -> Option<(Option<&Entry>, Option<&Entry>)> {
         if !self.enabled() {
             return None;
@@ -953,7 +953,7 @@ impl Store {
                     0
                 };
                 let rank = e.video_rank(priority, mode == Replay::VideoFps);
-                (rank.0.frame_rate, audio_rank, rank)
+                (rank.0.preference, audio_rank, rank)
             })?;
         Some((
             Some(video),

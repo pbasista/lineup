@@ -19,7 +19,7 @@ final class TvPaint {
 
     static final class Palette {
         final boolean light;
-        final int page, panel, raised, text, muted, accent, well, outline, rail, markerMute, ink;
+        final int page, panel, raised, text, muted, accent, well, outline, markerMute, ink;
         private final int[] colors;
 
         Palette(boolean light) {
@@ -33,23 +33,22 @@ final class TvPaint {
             accent = colors[5];
             well = colors[6];
             outline = colors[7];
-            rail = colors[8];
-            markerMute = colors[9];
-            ink = colors[10];
+            markerMute = colors[8];
+            ink = colors[9];
         }
 
         int marker(String category, boolean skip) {
             int index;
             switch (category) {
-                case "sponsor": index = 11; break;
-                case "intro": index = 12; break;
-                case "outro": index = 13; break;
-                case "selfpromo": index = 14; break;
-                case "interaction": index = 15; break;
-                case "filler": index = 16; break;
-                case "preview": index = 17; break;
-                case "music_offtopic": index = 18; break;
-                case "hook": index = 19; break;
+                case "sponsor": index = 10; break;
+                case "intro": index = 11; break;
+                case "outro": index = 12; break;
+                case "selfpromo": index = 13; break;
+                case "interaction": index = 14; break;
+                case "filler": index = 15; break;
+                case "preview": index = 16; break;
+                case "music_offtopic": index = 17; break;
+                case "hook": index = 18; break;
                 default: index = 4; break;
             }
             int color = colors[index];
@@ -294,11 +293,35 @@ final class TvPaint {
         image(canvas, bitmap, x + (w - width) / 2, y + (h - height) / 2, width, height, true);
     }
 
+    void labelBox(Canvas canvas, String text, float x, float y, float width, float height, float padding,
+                  float baseline, float radius, float size, int color, int fill) {
+        type(size, color, true);
+        float available = width - 2 * padding;
+        float natural = paint.measureText(text);
+        box(canvas, x, y, Math.min(natural, available) + 2 * padding, height, radius, fill);
+        paint.setColor(color);
+        canvas.drawText(natural <= available ? text : ellipsize(text, available), x + padding, y + baseline, paint);
+    }
+
     void text(Canvas canvas, String text, float x, float baseline, float size, int color,
               boolean bold, float maxWidth) {
         if (text.isEmpty()) return;
         type(size, color, bold);
         canvas.drawText(fit(text, maxWidth), x, baseline, paint);
+    }
+
+    void right(Canvas canvas, String text, float x, float baseline, float size, int color,
+               boolean bold, float maxWidth) {
+        if (text.isEmpty()) return;
+        type(size, color, bold);
+        paint.setTextAlign(Paint.Align.RIGHT);
+        canvas.drawText(fit(text, maxWidth), x, baseline, paint);
+        paint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    float textWidth(String text, float size, boolean bold) {
+        type(size, paint.getColor(), bold);
+        return paint.measureText(text);
     }
 
     void center(Canvas canvas, String text, float x, float y, float size, int color,

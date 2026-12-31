@@ -8,7 +8,9 @@ use crate::{
     immich::Photos,
     library::{
         self, Clips, LIMIT, Library, Playback, Playlist,
-        history::{Entry, Journal, PlaybackOptions as Options, Side, client_name, seek_label, timestamp},
+        history::{
+            Entry, Journal, PlaybackOptions as Options, Side, client_name, seek_label, timestamp,
+        },
         media_permitted, number,
         operations::insertion_index,
         resume, set_resume, text,
@@ -147,7 +149,11 @@ impl ResumeReset {
         if items[index]["resume"].as_f64() != redo.then_some(self.before) {
             return false;
         }
-        let position = if redo { number(&items[index], "start") } else { self.before };
+        let position = if redo {
+            number(&items[index], "start")
+        } else {
+            self.before
+        };
         set_resume(&mut items[index], position)
     }
 }
@@ -237,7 +243,8 @@ impl OptionChange {
     fn apply(&self, lib: &mut Library, side: Side) {
         if saved(lib, &self.playlist).is_some() {
             let playback = lib.playback.entry(self.playlist.clone()).or_default();
-            side.get(&self.states).restore(playback, Some(side.opposite().get(&self.states)));
+            side.get(&self.states)
+                .restore(playback, Some(side.opposite().get(&self.states)));
         }
     }
 }
@@ -537,7 +544,12 @@ impl Placement {
     }
 
     fn index(&self, items: &[Value]) -> usize {
-        insertion_index(items, self.after.as_deref(), self.before.as_deref(), self.at)
+        insertion_index(
+            items,
+            self.after.as_deref(),
+            self.before.as_deref(),
+            self.at,
+        )
     }
 }
 
@@ -946,7 +958,14 @@ impl Controller {
                         .filter(|_| is_import)
                         .into_iter()
                         .chain(result_keys(result, "import_keys"))
-                        .filter(|key| !self.history.undo.iter().rev().any(|action| action.owns_import(key)))
+                        .filter(|key| {
+                            !self
+                                .history
+                                .undo
+                                .iter()
+                                .rev()
+                                .any(|action| action.owns_import(key))
+                        })
                         .map(str::to_owned),
                 );
                 let deliberate = before.transport;

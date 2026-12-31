@@ -162,6 +162,7 @@ fn select(
         let youtube = item["provider"].is_null() || item["provider"] == "youtube";
         (youtube
             && item["local"] != true
+            && item["youtube_live"] != true
             && id.len() == 11
             && valid_key(id)
             && downloads[id].is_object())
@@ -446,7 +447,8 @@ mod tests {
             {"key":"main","name":"Travel","items":[
                 {"key":"missing","id":"uncached123"},
                 {"key":"saved","id":"abcdefghijk"},
-                {"key":"immich","id":"abcdefghijk","provider":"immich"}
+                {"key":"immich","id":"abcdefghijk","provider":"immich"},
+                {"key":"broadcast","id":"abcdefghijk","youtube_live":true}
             ]},
             {"key":"other","name":"Other","items":[{"key":"foreign","id":"abcdefghijk"}]}
         ]);
@@ -464,6 +466,8 @@ mod tests {
             select("main", &downloads, &lists, selection),
             Err((StatusCode::BAD_REQUEST, _))
         ));
+        let broadcast = parse(b"clip=broadcast", false).unwrap();
+        assert!(select("main", &downloads, &lists, broadcast).is_err());
         let single = parse(b"clip=saved&mode=audio", false).unwrap();
         let (name, clips) = select("other", &downloads, &lists, single).unwrap();
         assert_eq!(name, None);

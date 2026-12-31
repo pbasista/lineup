@@ -6,7 +6,7 @@ use tempfile::TempPath;
 
 use super::{Controller, Job, Phase, Update, media, remote::Focus};
 use crate::{
-    library::{text, youtube},
+    library::{live_playback, text, youtube},
     settings::tracks::promote,
     source,
 };
@@ -505,7 +505,10 @@ async fn download(track: &Value, dir: PathBuf) -> Result<TempPath> {
 
 impl Controller {
     pub(super) fn track_controls(&self) -> (bool, bool) {
-        let audio = self.phase.wants_media() && self.current().is_some_and(youtube);
+        let audio = self.phase.wants_media()
+            && self
+                .current()
+                .is_some_and(|item| youtube(item) && !live_playback(item));
         (audio, audio && self.tracks.video)
     }
 
@@ -539,7 +542,7 @@ impl Controller {
             .index()
             .filter(|&index| {
                 let item = &self.lib.queue[index];
-                item["key"] == command["key"] && youtube(item)
+                item["key"] == command["key"] && youtube(item) && !live_playback(item)
             })
             .context("Choose the currently playing YouTube video")?;
         let kind = match text(command, "op") {
@@ -704,7 +707,9 @@ impl Controller {
             || self.lib.settings["subtitle_preferences"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
-            || !self.current().is_some_and(youtube)
+            || !self
+                .current()
+                .is_some_and(|item| youtube(item) && !live_playback(item))
         {
             return;
         }

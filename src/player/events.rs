@@ -569,7 +569,7 @@ fn track_error(active: &Active, mpv: &Mpv, tracks: &Value) -> Option<&'static st
         return Some(LIVE_VIDEO_LIMIT_ERROR);
     }
     let external = active.expects_external_audio(mpv);
-    if !(external || active.snapshot_audio()) {
+    if !(external || active.snapshot_audio() || active.youtube_live()) {
         return None;
     }
     // mpv can report file-loaded even if a separate audio URL failed.
@@ -583,7 +583,7 @@ fn track_error(active: &Active, mpv: &Mpv, tracks: &Value) -> Option<&'static st
             })
         })
     };
-    if active.snapshot_audio() && !selected_audio(false) {
+    if (active.snapshot_audio() || active.youtube_live()) && !selected_audio(false) {
         Some("No playable audio track in the live stream")
     } else if external && !selected_audio(true) {
         Some("mpv could not open the separate audio stream")

@@ -619,7 +619,7 @@ mod tests {
         fixture.server.abort();
         let replay = fixture
             .cache
-            .lookup("paired", Replay::Video, |_, _| Some(0))
+            .lookup("paired", Replay::Video, |_, _| Some(0), |_, _| false)
             .await
             .unwrap();
         for stream in ["audio", "video"] {

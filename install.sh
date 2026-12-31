@@ -3,7 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 export PATH="$PATH:/usr/sbin:/sbin"
-version=0.2.0
+version=0.2.1
 
 info() { printf '%s\n' "$*" >&2; }
 die() { info "LineUp: $*"; exit 1; }

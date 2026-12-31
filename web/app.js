@@ -1,8 +1,9 @@
 import { html, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
-import { command, preloadMedia, useController } from './api.js';
+import { command, isLiveItem, preloadMedia, useController } from './api.js';
 import { Icon, IconButton, Notice, clientIdLabel } from './ui.js';
 import { ActivityLog } from './activity.js';
 import { Transport } from './playback.js';
+import { hasPreviousClip } from './queue.js';
 import { PlaybackHome } from './home.js';
 import { usePlaylistBrowser } from './lists.js';
 import { ScreenPreview, TvPowerButton, useScreenPreview } from './screen.js';
@@ -83,6 +84,11 @@ function Brand({ snapshot: { version, hostname, local_hostname, address, base_ur
     }
     return { instance, title: lines.join('\n') };
   }, [hostname, local_hostname, address, base_url, name, model, arch, description]);
+
+  useLayoutEffect(() => {
+    const controller = t('LineUp — Playback controller');
+    document.title = instance ? `${instance} · ${controller}` : controller;
+  }, [instance]);
 
   return html`<div class="brand">
     <img src="./lineup.svg" width="36" height="36" alt="" />
@@ -375,12 +381,14 @@ function App() {
   }, [notice]);
   const { queue = empty, current, player = {}, settings, device, tools, message, benchmark_running, benchmark_error, presentation } = snapshot;
   const item = useMemo(() => queue.find(({ key }) => key === current), [queue, current]);
+  const repeat = snapshot.playback?.[snapshot.active_playlist]?.repeat;
+  const canGoBack = useMemo(() => hasPreviousClip(queue, current, repeat), [queue, current, repeat]);
   const clientLabel = connected
     ? n('{count} connected client. Open Clients', '{count} connected clients. Open Clients', clients.length)
     : t('{status}. Open Clients', { status: statusCopy[connection] });
   const screen = useScreenPreview(connected, device?.display, active === 'playback' || active === 'tv', captureRequest, snapshot);
   const toolsError = !android && tools?.status === 'error' && t('YouTube setup failed. See Hardware for details.');
-  const inlineError = active === 'playback' && player.status === 'error' && !player.live_still;
+  const inlineError = active === 'playback' && player.status === 'error' && !(item?.provider === 'live' && player.live_still);
   const powerError = !android && snapshot.tv?.power_error;
   const status = toolsError || (!inlineError && !benchmark_running && message !== benchmark_error
     && message !== device?.reason && message !== powerError && translateMessage(message))
@@ -395,17 +403,19 @@ function App() {
       case 'playlists': return html`<${LazyView} load=${loadLibrary} ...${{ browser, snapshot, run, notify, connected }} active=${active === 'playlists'} />`;
       case 'photos': return html`<${LazyView} load=${loadPhotos} ...${{ snapshot, run, notify, connected, showPhotoSettings, showTV, showPlaylists }} active=${active === 'photos'} />`;
       case 'tv': return html`<${ScreenPreview} ...${{ screen, run, power }} active=${active === 'tv'} tvTheme=${settings?.tv_theme} />`;
-      case 'hardware': return html`<${LazyView} load=${loadDiagnostics} ...${{ snapshot, run, captureTV, connected }} screenAvailable=${screen.canCapture} />`;
-      case 'settings': return html`<${LazyView} load=${loadSettings} ...${{ snapshot, run, notify, connected, showDiagnostics, theme, setTheme, photoSetupRequest }} active=${active === 'settings'} />`;
+      case 'hardware': return html`<${LazyView} load=${loadDiagnostics} ...${{ snapshot, run, captureTV, connected }}
+        screenAvailable=${screen.canCapture} youtubeLive=${item?.youtube_live === true} />`;
+      case 'settings': return html`<${LazyView} load=${loadSettings} ...${{ snapshot, run, notify, connected, showDiagnostics, theme, setTheme, photoSetupRequest }}
+        active=${active === 'settings'} youtubeLive=${item?.youtube_live === true} />`;
       case 'clients': return html`<${Clients} ...${{ clients, selfId, connection }} />`;
     }
   }
   return html`
     <header class="topbar"><div class="topbar-inner">
       <${Brand} snapshot=${snapshot} />
-      <${Transport} ...${{ item, player, settings, receivedAt, run, connected, showPhotos, presentation }} queueLength=${queue.length} segments=${snapshot.segments} />
+      <${Transport} ...${{ item, player, settings, receivedAt, run, connected, showPhotos, presentation, canGoBack }} queueLength=${queue.length} segments=${snapshot.segments} />
       <div class="topbar-end">
-        ${snapshot.undo_skip && item?.provider !== 'immich' && item?.provider !== 'live' && !presentation?.active && html`<${IconButton} icon="undo" className="skip-button" label=${t('Undo SponsorBlock skip')} onClick=${() => run('undo_skip')} />`}
+        ${snapshot.undo_skip && item && item.provider !== 'immich' && !isLiveItem(item) && !presentation?.active && html`<${IconButton} icon="undo" className="skip-button" label=${t('Undo SponsorBlock skip')} onClick=${() => run('undo_skip')} />`}
         ${tvPower !== 'unavailable' && html`<${TvPowerButton} power=${power} />`}
         <${ControllerLanguage} />
         <${IconButton} icon=${themeIcon} className="theme-cycle" label=${t('Browser theme: {current}. Switch to {next}', { current: currentTheme, next: browserThemes[nextTheme].label })} onClick=${() => setTheme(nextTheme)} />

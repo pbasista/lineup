@@ -71,18 +71,33 @@ impl Order {
         self.choose_step(lib, current, false, true)
     }
 
-    fn choose_step(&self, lib: &Library, current: Option<usize>, eof: bool, osd: bool) -> Option<(usize, Advance)> {
-        next_step(lib, current, eof, osd, RepeatOne::PlayableStopAtLimit, |items, current, reshuffle| {
-            if reshuffle {
-                items.iter().enumerate()
-                    .filter(|(index, item)| Some(*index) != current && available(item))
-                    .map(|(index, _)| index)
-                    .choose(&mut StdRng::seed_from_u64(self.seed))
-                    .or_else(|| current.filter(|&index| available(&items[index])))
-            } else {
-                items.iter().position(available)
-            }
-        })
+    fn choose_step(
+        &self,
+        lib: &Library,
+        current: Option<usize>,
+        eof: bool,
+        osd: bool,
+    ) -> Option<(usize, Advance)> {
+        next_step(
+            lib,
+            current,
+            eof,
+            osd,
+            RepeatOne::PlayableStopAtLimit,
+            |items, current, reshuffle| {
+                if reshuffle {
+                    items
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, item)| Some(*index) != current && available(item))
+                        .map(|(index, _)| index)
+                        .choose(&mut StdRng::seed_from_u64(self.seed))
+                        .or_else(|| current.filter(|&index| available(&items[index])))
+                } else {
+                    items.iter().position(available)
+                }
+            },
+        )
     }
 
     fn reshuffle(&mut self, items: &mut [Value], first: usize) {
@@ -116,7 +131,6 @@ impl Order {
             (0..before).rev().chain((before..len).rev()).find(playable)
         }
     }
-
 }
 
 #[derive(Default)]
@@ -137,7 +151,12 @@ impl Slot {
         }
     }
     fn index(&self, items: &[Value]) -> usize {
-        insertion_index(items, self.after.as_deref(), self.before.as_deref(), self.index)
+        insertion_index(
+            items,
+            self.after.as_deref(),
+            self.before.as_deref(),
+            self.index,
+        )
     }
     // Preserve the reserved boundary even when another add lands in the same slot.
     fn inserted(&mut self, items: &[Value], at: usize, key: &str, follows: bool) {
@@ -1058,7 +1077,9 @@ impl Controller {
             "remove_many" => {
                 let keys = requested_keys(command)?;
                 let active = self.lib.is_active(playlist);
-                let before = self.lib.remove_entries(playlist, &keys, old_index.filter(|_| active))?;
+                let before =
+                    self.lib
+                        .remove_entries(playlist, &keys, old_index.filter(|_| active))?;
                 if active && let Some(index) = &mut old_index {
                     *index -= before;
                 }
@@ -1179,12 +1200,12 @@ impl Controller {
         };
         let item = &self.lib.queue[index];
         let key = text(item, "key").to_owned();
-        // Manual Next can also wrap (notably a single-item list). Starting
-        // a new pass must never seek back to the just-interrupted position.
-        let position = if advance == Advance::OsdWrap {
-            Some(number(item, "start"))
+        let position = if eof {
+            advance.restart_position(&self.lib, item, true)
         } else {
-            advance.restart_position(&self.lib, item, eof)
+            // A manual wrap to another clip is still navigation. Only a
+            // wrap back to the same clip starts it over.
+            (Some(index) == current).then(|| number(item, "start"))
         };
         advance.record(&mut self.lib);
         let reshuffle = advance.reshuffles();
@@ -1250,7 +1271,13 @@ fn copy_entries(
     destination: &str,
     keys: &HashSet<&str>,
 ) -> Result<()> {
-    lib.copy_entries(source, destination, keys, portable, "Local entries cannot be copied")
+    lib.copy_entries(
+        source,
+        destination,
+        keys,
+        portable,
+        "Local entries cannot be copied",
+    )
 }
 
 fn transfer_entries(
@@ -1260,13 +1287,19 @@ fn transfer_entries(
     keys: &HashSet<&str>,
     current: Option<usize>,
 ) -> Result<usize> {
-    ensure!(lib.playlist_key(source) != lib.playlist_key(destination), "Choose a different playlist");
+    ensure!(
+        lib.playlist_key(source) != lib.playlist_key(destination),
+        "Choose a different playlist"
+    );
     lib.items_view(destination)?;
     ensure!(
-        lib.selected_items(source, keys)?.all(|item| portable(item) && item["presentation_music"] != true),
+        lib.selected_items(source, keys)?
+            .all(|item| portable(item) && item["presentation_music"] != true),
         "Temporary entries cannot be moved between playlists"
     );
-    let before = if lib.is_active(source) && let Some(index) = current {
+    let before = if lib.is_active(source)
+        && let Some(index) = current
+    {
         selected_before(&lib.queue, index, keys)
     } else {
         0
@@ -1301,7 +1334,14 @@ pub(super) fn copy_metadata(item: &mut Value, known: &Value) {
     if !youtube(item) {
         return;
     }
-    for key in ["title", "channel", "duration", "thumbnail", "status"] {
+    for key in [
+        "title",
+        "channel",
+        "duration",
+        "thumbnail",
+        "status",
+        "youtube_live",
+    ] {
         if let Some(value) = known.get(key) {
             item[key] = value.clone();
         }
@@ -1311,12 +1351,42 @@ pub(super) fn copy_metadata(item: &mut Value, known: &Value) {
             item[key] = value.clone();
         }
     }
+    if item["youtube_live"] == true {
+        item["start"] = 0.into();
+        item.as_object_mut().unwrap().remove("resume");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{immich::Photos, library::Playlist};
+
+    #[test]
+    fn youtube_live_metadata_disables_resume_without_changing_provider() {
+        let mut item = library::entry("abcdefghijk", 26.);
+        item["resume"] = json!(72.);
+        copy_metadata(
+            &mut item,
+            &json!({
+                "youtube_live":true, "title":"Broadcast", "duration":0,
+                "stream_url":"https://manifest.googlevideo.com/api/manifest/hls_playlist/signed",
+            }),
+        );
+
+        let public = json!(library::PublicItem(&item));
+        assert_eq!(public["youtube_live"], true);
+        assert_eq!(public["id"], "abcdefghijk");
+        assert!(public.get("stream_url").is_none());
+        assert!(!library::live(&public));
+        assert!(library::live_playback(&public));
+        assert_eq!(library::resume(&item), 0.);
+        assert!(item.get("resume").is_none());
+        copy_metadata(&mut item, &json!({"youtube_live":false,"duration":600}));
+        assert!(!library::live_playback(&item));
+        assert!(library::set_resume(&mut item, 72.));
+        assert_eq!(library::resume(&item), 72.);
+    }
 
     #[test]
     fn kodi_middle_insert_rejects_the_whole_group_before_editing_a_saved_list() {
@@ -1714,7 +1784,9 @@ mod tests {
         let missing = json!({"keys":["a","missing"]});
         let keys = requested_keys(&missing).unwrap();
         assert_eq!(
-            lib.remove_entries(&saved, &keys, None).unwrap_err().to_string(),
+            lib.remove_entries(&saved, &keys, None)
+                .unwrap_err()
+                .to_string(),
             "Entry missing"
         );
         assert_eq!(lib.items_view(&saved).unwrap(), original);
@@ -1967,6 +2039,26 @@ mod tests {
         lib.current = Some("a".into());
         assert_eq!(order.next(&lib, true), Some("c"));
         assert_eq!(order.previous(&lib, false).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn osd_previous_wraps_to_a_distinct_playable_entry() {
+        let mut lib = Library {
+            queue: vec![
+                json!({"key":"first"}),
+                json!({"key":"last-playable"}),
+                json!({"key":"private","status":"private"}),
+            ]
+            .into(),
+            current: Some("first".into()),
+            ..Library::default()
+        };
+        let order = Order::default();
+        assert_eq!(order.previous(&lib, false), None);
+        assert_eq!(order.previous(&lib, true).as_deref(), Some("last-playable"));
+
+        lib.queue.remove(1);
+        assert_eq!(order.previous(&lib, true), None);
     }
 
     #[test]

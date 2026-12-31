@@ -1,5 +1,5 @@
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
-import { cachedMediaFor, command, photoRequest, usePhotoQuery } from './api.js';
+import { cachedMediaFor, command, isLiveItem, photoRequest, usePhotoQuery } from './api.js';
 import { Artwork, CachedDownload, Choice, Details, DynamicRangePicker, Icon, IconButton, LiveBadge, PlaybackCache, PlaybackModePicker, time, VideoPriorityPicker } from './ui.js';
 import { activeAudioOutput, androidPlaybackMetrics, codecName, hasPlayback, join, playbackDecoding, playbackVideo, playerStatus, recommendationTitle, videoTier } from './capability.js';
 import { previewArtworkHint, usePreviewStage } from './screen.js';
@@ -25,6 +25,12 @@ const englishLanguageNames = new Intl.DisplayNames('en', { type: 'language', lan
 const itemStatuses = new Map([
   ['queued', t('queued')], ['playing', t('playing')], ['ready', t('ready')],
   ['private', t('private')], ['deleted', t('deleted')], ['unavailable', t('unavailable')],
+]);
+const qualityNotices = new Map([
+  ['timeout', t('Higher quality check timed out.')],
+  ['unavailable', t('Could not check higher qualities.')],
+  ['limited', t('YouTube offered only lower quality this time.')],
+  ['rejected', t('The higher-quality stream was unavailable.')],
 ]);
 
 // Keep links and <time> elements in their translated sentence positions.
@@ -91,7 +97,8 @@ function VideoFacts({ item, uploadDate, youtubeUrl }) {
   const views = reportedCount(item.view_count);
   const reportedLikes = reportedCount(item.like_count);
   const reportedDislikes = reportedCount(item.dislike_count);
-  const estimate = reportedDislikes == null ? ratings.estimate : null;
+  const allowEstimate = item.youtube_live !== true && reportedDislikes == null;
+  const estimate = allowEstimate ? ratings.estimate : null;
   const likes = reportedLikes ?? estimate?.likes;
   const dislikes = reportedDislikes ?? estimate?.dislikes;
   const total = likes != null && dislikes != null ? likes + dislikes : 0;
@@ -134,6 +141,7 @@ function VideoFacts({ item, uploadDate, youtubeUrl }) {
     }
   }
 
+  if (!allowEstimate && !uploadDate && views == null && likes == null && dislikes == null) return null;
   return html`<div class="now-facts">
     <div class="now-facts-list">
       ${uploadDate && html`<a class="now-fact now-youtube" href=${youtubeUrl} target="_blank" rel="noreferrer"
@@ -143,7 +151,7 @@ function VideoFacts({ item, uploadDate, youtubeUrl }) {
       </a>`}
       ${views != null && html`<${CountFact} icon="eye" count=${views} label=${n('{count} view', '{count} views', views)} />`}
       ${likes != null && html`<${CountFact} icon="thumbUp" count=${likes} label=${likeLabel} />`}
-      ${dislikes == null ? html`<button ref=${dislikeControl} type="button" class="now-fact now-dislike-estimate"
+      ${dislikes == null ? allowEstimate && html`<button ref=${dislikeControl} type="button" class="now-fact now-dislike-estimate"
         title=${estimateConsent} aria-label=${estimateConsent} aria-disabled=${Boolean(ratings.pending)} onClick=${estimateDislikes}>
         <${Icon} name="thumbDown" />?
       </button>` : estimate ? html`<a ref=${dislikeControl} class="now-fact now-ratings-source" href=${ratingsSource}
@@ -153,9 +161,9 @@ function VideoFacts({ item, uploadDate, youtubeUrl }) {
       ${ratio && html`<${Fact} icon="percent" label=${ratioLabel}>${ratio}<//>`}
     </div>
     <div class="now-ratings-status" role="status">
-      ${dislikes == null && ratings.pending && html`<span class="sr-only">${t('Looking up dislike estimate…')}</span>`}
+      ${allowEstimate && ratings.pending && html`<span class="sr-only">${t('Looking up dislike estimate…')}</span>`}
       ${estimate && html`<span class="sr-only">${t('{estimate}. Estimates from {provider}.', { estimate: dislikeLabel, provider: ratingsProvider })}</span>`}
-      ${dislikes == null && ratings.error && html`<p class="now-error">${ratings.error}</p>`}
+      ${allowEstimate && ratings.error && html`<p class="now-error">${ratings.error}</p>`}
     </div>
   </div>`;
 }
@@ -286,8 +294,9 @@ function AndroidStats({ player }) {
 
 export function NowPlaying({ item, player = {}, settings = {}, device, connected, cache = {}, cacheDownloads, segments = emptySegments, tracks, message, run }) {
   const android = device?.android === true;
-  const live = item?.provider === 'live';
-  const still = live && player.live_still;
+  const camera = item?.provider === 'live';
+  const live = isLiveItem(item);
+  const still = camera && player.live_still;
   const active = !still && hasPlayback(player.status);
   const video = active && (playbackVideo(player) || (android && Boolean(player.video)));
   const media = cachedMediaFor(item, cacheDownloads);
@@ -296,8 +305,11 @@ export function NowPlaying({ item, player = {}, settings = {}, device, connected
   const sink = !android && activeAudioOutput(player);
   const title = item?.title || (item ? item.id : t('Nothing playing'));
   const immich = item?.provider === 'immich';
-  const liveWarning = live && (player.status === 'playing' || player.status === 'buffering') && player.live_warning;
-  const youtubeUrl = item && !item.local && !immich && !live ? `https://www.youtube.com/watch?v=${encodeURIComponent(item.id)}` : null;
+  const liveWarning = camera && (player.status === 'playing' || player.status === 'buffering') && player.live_warning;
+  const youtubeUrl = item && !item.local && !immich && !camera ? `https://www.youtube.com/watch?v=${encodeURIComponent(item.id)}` : null;
+  const qualityNotice = youtubeUrl && !live && video && qualityNotices.get(player.quality_notice);
+  const error = !still && player.status === 'error' && message;
+  const youtubePosition = error && !live && player.position >= 1 ? Math.floor(player.position) : 0;
   const date = item?.upload_date;
   const uploadDate = useMemo(() => {
     const timestamp = date ? Date.parse(`${date}T00:00:00Z`) : NaN;
@@ -319,6 +331,8 @@ export function NowPlaying({ item, player = {}, settings = {}, device, connected
             <${Icon} name="screen" />${quality}
           </span>`}
           ${item && android && video && typeof player.hdr === 'boolean' && html`<span class="tag">${player.hdr ? t('HDR') : t('SDR')}</span>`}
+          <span role="status" class=${qualityNotice ? 'tag tag-warn now-quality-notice' : 'sr-only'}>${qualityNotice
+            && html`<${Icon} name="alert" /><span>${qualityNotice}</span>`}</span>
           ${item && android && active && player.tunnel && html`<span class="tag">${t('Tunneled')}</span>`}
         </div>
         <h2>${youtubeUrl && !uploadDate ? html`<a class="now-youtube" href=${youtubeUrl} target="_blank" rel="noreferrer"
@@ -337,20 +351,20 @@ export function NowPlaying({ item, player = {}, settings = {}, device, connected
       <${VideoPriorityPicker} preferFps=${settings.prefer_fps} connected=${connected} update=${(prefer_fps) => run('settings', { patch: { prefer_fps } })} />
       ${media && html`<${CachedDownload} ...${{ item, media }} showSaved=${true} />`}
     </div>
-    ${youtubeUrl && active && (tracks || player.status === 'loading') && html`<${MediaTracks}
+    ${youtubeUrl && !live && active && (tracks || player.status === 'loading') && html`<${MediaTracks}
       key=${`tracks:${item.key}`} opening=${player.status === 'loading'} ...${{ item, tracks, run }} />`}
     ${immich && player.status === 'loading' && html`<p class="now-tracks now-track-status" role="status">${t('Opening Immich video…')}</p>`}
     ${still && html`<${StillDetails} player=${player} />`}
     ${live && !still && html`<p class=${`now-tracks now-track-status${liveWarning ? ' now-live-warning' : ''}`} role="status">${liveWarning ? systemMessage(liveWarning) : player.status === 'loading' ? t('Connecting to live stream…') : null}</p>`}
-    ${!still && player.status === 'error' && message && html`<div class="now-tracks now-track-status now-error" role="alert">
-      <span>${systemMessage(message)}</span>
+    ${error && html`<div class="now-tracks now-track-status now-error" role="alert">
+      <span>${systemMessage(error)}</span>
       ${youtubeUrl && html`<a class="now-youtube" target="_blank" rel="noreferrer"
-        href=${player.position >= 1 ? `${youtubeUrl}&t=${Math.floor(player.position)}s` : youtubeUrl}
-        title=${t('Open this clip in a new tab on this device')}>${player.position >= 1 ? t('Watch on YouTube at {time}', { time: time(player.position) }) : t('Watch on YouTube')}</a>`}
+        href=${youtubePosition ? `${youtubeUrl}&t=${youtubePosition}s` : youtubeUrl}
+        title=${t('Open this clip in a new tab on this device')}>${youtubePosition ? t('Watch on YouTube at {time}', { time: time(youtubePosition) }) : t('Watch on YouTube')}</a>`}
     </div>`}
     ${item && android && active && (player.video || player.audio || player.playing) && html`<${AndroidStats} player=${player} />`}
     ${youtubeUrl && html`<${VideoFacts} key=${`facts:${item.key}`} ...${{ item, uploadDate, youtubeUrl }} />`}
-    ${youtubeUrl && segments.length > 0 && html`<${SegmentDetails} key=${item.key} segments=${segments} />`}
+    ${youtubeUrl && !live && segments.length > 0 && html`<${SegmentDetails} key=${item.key} segments=${segments} />`}
   </section>`;
 }
 
@@ -559,12 +573,12 @@ export function PlaybackScreen({ screen, device, presentation, immich, active, s
   </section>`;
 }
 
-export function Transport({ item, player = {}, settings = {}, queueLength, segments = emptySegments, connected, receivedAt, run, presentation, showPhotos }) {
+export function Transport({ item, player = {}, settings = {}, queueLength, canGoBack, segments = emptySegments, connected, receivedAt, run, presentation, showPhotos }) {
   const active = ['playing', 'loading', 'buffering'].includes(player.status);
   const volume = player.volume ?? settings.volume ?? 100;
-  const live = item?.provider === 'live';
-  const still = live && player.live_still;
-  const resumable = item && (player.status === 'idle' || player.status === 'paused')
+  const live = isLiveItem(item);
+  const still = item?.provider === 'live' && player.live_still;
+  const resumable = !live && item && (player.status === 'idle' || player.status === 'paused')
     && (player.position ?? 0) !== (item.start ?? 0);
   const playLabel = still ? active ? t('Pause snapshots') : t('Resume snapshots')
     : active ? t('Pause') : live ? t('Play at the live edge') : resumable ? t('Resume') : t('verb|Play');
@@ -594,9 +608,9 @@ export function Transport({ item, player = {}, settings = {}, queueLength, segme
         ${presentation.count > 0 && html`<small>${slideNumber(presentation)}</small>`}
       </button>` : html`
       <div class="play-group">
-        <${IconButton} icon="previous" label=${t('Previous')} disabled=${!connected || !item || (live && queueLength < 2)} onClick=${() => run('previous')} />
-        <${IconButton} icon="rewind" label=${t('Rewind to clip start')} disabled=${!connected || !item || live}
-          onClick=${() => run('seek', { position: item.start ?? 0, key: item.key })} />
+        <${IconButton} icon="previous" label=${t('Previous')} disabled=${!connected || !item || !canGoBack} onClick=${() => run('previous')} />
+        ${item?.youtube_live !== true && html`<${IconButton} icon="rewind" label=${t('Rewind to clip start')} disabled=${!connected || !item || live}
+          onClick=${() => run('seek', { position: item.start ?? 0, key: item.key })} />`}
         <${IconButton} icon=${active ? 'pause' : 'play'} className="play-button" label=${playLabel}
           disabled=${!connected || (!item && !queueLength)} onClick=${togglePlayback} />
         <${IconButton} icon="next" label=${t('Next')} disabled=${!connected || !item || (live && queueLength < 2)} onClick=${() => run('next')} />

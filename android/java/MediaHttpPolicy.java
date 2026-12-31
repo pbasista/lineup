@@ -1,6 +1,9 @@
 package org.lineup.tv;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.List;
+import java.util.Locale;
 
 /** Decisions shared by Media3's loader and the player's signed-URL renewal path. */
 final class MediaHttpPolicy {
@@ -16,6 +19,35 @@ final class MediaHttpPolicy {
             }
         }
         return status == 403 || status == 404 || status == 410 ? Action.RENEW : Action.DEFAULT;
+    }
+
+    /** Check the initial URL, HLS child requests, and every redirect before opening them. */
+    static URI youtubeLiveUri(URI base, String target) {
+        if (target == null) return null;
+        URI uri;
+        try {
+            if (base != null && target.startsWith("?")) {
+                // URI.resolve replaces the last path component for query-only references.
+                uri = new URI(base.getScheme() + "://" + base.getRawAuthority() + base.getRawPath() + target);
+            } else {
+                uri = new URI(target);
+                if (base != null) uri = base.resolve(uri);
+            }
+        } catch (URISyntaxException invalid) {
+            return null;
+        }
+        String host = uri.getHost(), authority = uri.getRawAuthority();
+        if (!"https".equalsIgnoreCase(uri.getScheme()) || host == null || uri.getRawFragment() != null
+                || !(host.equalsIgnoreCase(authority) || (host + ":443").equalsIgnoreCase(authority))) {
+            return null;
+        }
+        String dns = host.toLowerCase(Locale.ROOT);
+        return dns.equals("googlevideo.com") || dns.endsWith(".googlevideo.com") ? uri : null;
+    }
+
+    static boolean renewLive(int status, Iterable<String> headers) {
+        // Forbidden may be an access restriction, not a stale live signing session.
+        return (status == 404 || status == 410) && onFailure(status, headers) == Action.RENEW;
     }
 
     static String initialAudioHeader(String contentLength) {

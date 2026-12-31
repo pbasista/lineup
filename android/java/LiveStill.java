@@ -29,6 +29,7 @@ final class LiveStill {
     private final ImageView picture;
     private final TextView badge;
     private final TvStrings strings;
+    private final Runnable badgeChanged;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable finishFade = this::finishFade;
     private HandlerThread thread;
@@ -38,8 +39,9 @@ final class LiveStill {
     private boolean reducedMotion;
     private String language = "en";
 
-    LiveStill(FrameLayout root) {
+    LiveStill(FrameLayout root, Runnable badgeChanged) {
         this.root = root;
+        this.badgeChanged = badgeChanged;
         Context context = root.getContext();
         strings = new TvStrings();
         layer = new FrameLayout(context);
@@ -66,6 +68,9 @@ final class LiveStill {
         corner.topMargin = px(24);
         corner.setMarginEnd(px(28));
         layer.addView(badge, corner);
+        badge.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (active() && (l != oldL || t != oldT || r != oldR || b != oldB)) badgeChanged.run();
+        });
         root.addView(layer, new FrameLayout.LayoutParams(-1, -1));
     }
 
@@ -80,6 +85,14 @@ final class LiveStill {
     }
 
     boolean active() { return current != null; }
+
+    float badgeLeft(float top, float bottom) {
+        float y = layer.getY() + badge.getY();
+        return active() && y < bottom && top < y + badge.getHeight()
+                ? layer.getX() + badge.getX() : Float.POSITIVE_INFINITY;
+    }
+
+    float badgeBottom() { return active() ? layer.getY() + badge.getY() + badge.getHeight() : 0; }
 
     void show(JSONObject still) {
         String path = still.optString("path");
@@ -118,6 +131,7 @@ final class LiveStill {
         }
         updateBadge();
         layer.setVisibility(View.VISIBLE);
+        if (before == null) badgeChanged.run();
     }
 
     private void finishFade() {
@@ -132,9 +146,11 @@ final class LiveStill {
     void clear() {
         ++generation;
         if (decoder != null) decoder.removeCallbacksAndMessages(null);
+        boolean wasActive = active();
         current = null;
         finishFade();
         layer.setVisibility(View.GONE);
+        if (wasActive) badgeChanged.run();
     }
 
     void release() {

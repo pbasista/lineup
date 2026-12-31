@@ -100,6 +100,7 @@ impl Controller {
             "dimmed": self.tv_dimmed()
         });
         playlists::tv_playlist_view(&self.lib, tv_focus, &mut tv);
+        self.quality_view(tv_focus, &mut tv);
         tv
     }
 
@@ -217,6 +218,14 @@ impl Controller {
             None
         } else if self.device["display"] == true {
             view["current"] = json!(self.lib.current);
+            // Use the same prediction as playback, including unavailable clips,
+            // repeat limits and the pinned first clip of a reshuffle.
+            if self.lib.current.is_some()
+                && self.player.height_pixels().unwrap_or_default() == 0
+                && let Some(next) = self.order.next_item(&self.lib, true)
+            {
+                view["next_title"] = json!(text(next, "title"));
+            }
             view["player"] =
                 snapshot.map_or_else(|| self.player.snapshot(), |s| s["player"].clone());
             view["segments"] = json!(self.skips.segments());

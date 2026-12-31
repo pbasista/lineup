@@ -47,9 +47,12 @@ impl SponsorSegment {
     }
 
     pub fn bounds(&self, duration: f64) -> Option<(f64, f64)> {
-        SkipRange { start: self.start, end: self.end }
-            .clip(self.video_duration, duration, 1.)
-            .map(|range| (range.start, range.end))
+        SkipRange {
+            start: self.start,
+            end: self.end,
+        }
+        .clip(self.video_duration, duration, 1.)
+        .map(|range| (range.start, range.end))
     }
 }
 
@@ -118,7 +121,10 @@ fn parse_segments(rows: &[Value], id: &str) -> Vec<SponsorSegment> {
                 return None;
             }
             let category = segment["category"].as_str()?;
-            let category = SPONSOR_CATEGORIES.iter().copied().find(|&c| c == category)?;
+            let category = SPONSOR_CATEGORIES
+                .iter()
+                .copied()
+                .find(|&c| c == category)?;
             let video_duration = match &segment["videoDuration"] {
                 Value::Null => 0.,
                 v => v.as_f64()?,

@@ -34,13 +34,14 @@ pub(super) const RECOVERY_TIMEOUT: Duration = Duration::from_secs(17);
 const MAX_ENTRIES: usize = 1001;
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 const PLAYLIST_FIELDS: &str = "%(.{id,ie_key,title,channel,uploader,duration,availability,thumbnail,thumbnails,live_status,upload_date,view_count,like_count,dislike_count,playlist_title,playlist_channel,playlist_uploader})j";
-const VIDEO_FIELDS: &str = "%(.{id,ie_key,title,channel,uploader,duration,availability,thumbnail,thumbnails,live_status,upload_date,view_count,like_count,dislike_count,subtitles,automatic_captions})j";
-const FORMAT_FIELDS: &str = "%(formats.:.{format_id,format_note,url,protocol,ext,acodec,vcodec,width,height,fps,filesize,abr,tbr,language,language_preference,http_headers,dynamic_range,has_drm,rows,columns,fragments})j";
+const VIDEO_FIELDS: &str = "%(.{id,ie_key,title,fulltitle,channel,uploader,duration,availability,age_limit,has_drm,thumbnail,thumbnails,live_status,upload_date,view_count,like_count,dislike_count,subtitles,automatic_captions})j";
+const FORMAT_FIELDS: &str = "%(formats.:.{format_id,format_note,url,protocol,ext,acodec,vcodec,width,height,fps,filesize,abr,tbr,language,language_preference,http_headers,dynamic_range,has_drm,is_from_start,rows,columns,fragments})j";
 static PLAYBACK: Semaphore = Semaphore::const_new(1);
 static IMPORT: Semaphore = Semaphore::const_new(1);
 
 enum Mode {
     Video(Profile),
+    Live,
     Playlist,
 }
 
@@ -63,6 +64,8 @@ impl Terminal {
     const BOT_SIGN_IN: Self =
         Self("YouTube requires this player to sign in to confirm it isn't a bot.");
     pub(super) const RESTRICTED: Self = Self("This YouTube item is unavailable or restricted");
+    pub(super) const LIVE_UNAVAILABLE: Self =
+        Self("YouTube has not provided a compatible direct stream for this live or upcoming item");
 
     pub(super) fn limits_speculation(self) -> bool {
         matches!(self, Self::BOT_SIGN_IN | Self::RATE_LIMITED)
@@ -185,7 +188,11 @@ async fn prepare(
         ])
         .arg(format!("http://{}", listener.local_addr()?));
     match mode {
-        Mode::Video(profile) => {
+        Mode::Video(_) | Mode::Live => {
+            let (profile, hls) = match mode {
+                Mode::Video(profile) => (profile, false),
+                _ => (Profile::Full, true),
+            };
             if profile != Profile::Fast {
                 // Discovery can find captions even without a direct stream.
                 command.arg("--ignore-no-formats-error");
@@ -213,6 +220,7 @@ async fn prepare(
                     // The built-in iOS Producer client offers direct H.264/AAC
                     // without a JS runtime. Recovery checks the selected tracks.
                     Profile::Recovery => "youtube:player_client=ios_producer;skip=hls,dash",
+                    Profile::Full if hls => "youtube:skip=dash",
                     Profile::Full => "youtube:skip=hls,dash",
                 },
                 "--print",
@@ -463,12 +471,7 @@ pub(super) async fn video(
             {
                 return result;
             }
-            let (output, stderr, status) = Job::start(&tool, url, Mode::Video(profile))
-                .await?
-                .run(async |reader| bounded(reader, MAX_VIDEO_OUTPUT).await)
-                .await?;
-            video_status(&stderr, profile, status.success(), status.code().is_some())?;
-            decode_video(&output, stderr)
+            video_cli(&tool, url, Mode::Video(profile), profile).await
         }
         .await;
         if let Some(trace) = trace.as_mut() {
@@ -478,6 +481,26 @@ pub(super) async fn video(
     })
     .await
     .context("YouTube extraction timed out")?
+}
+
+pub(super) async fn live_video(tool: &Path, url: &str) -> Result<(Value, Vec<u8>)> {
+    let _slot = PLAYBACK.acquire().await?;
+    let tool = canonical_tool(tool).await?;
+    video_cli(&tool, url, Mode::Live, Profile::Full).await
+}
+
+async fn video_cli(
+    tool: &Path,
+    url: &str,
+    mode: Mode,
+    profile: Profile,
+) -> Result<(Value, Vec<u8>)> {
+    let (output, stderr, status) = Job::start(tool, url, mode)
+        .await?
+        .run(async |reader| bounded(reader, MAX_VIDEO_OUTPUT).await)
+        .await?;
+    video_status(&stderr, profile, status.success(), status.code().is_some())?;
+    decode_video(&output, stderr)
 }
 
 fn decode_video(output: &[u8], stderr: Vec<u8>) -> Result<(Value, Vec<u8>)> {
@@ -500,6 +523,12 @@ fn decode_video(output: &[u8], stderr: Vec<u8>) -> Result<(Value, Vec<u8>)> {
         lines.next().is_none(),
         "Unexpected extra YouTube extractor output"
     );
+    // yt-dlp appends a download timestamp to the title of a live broadcast.
+    if info_map.get("live_status").is_some_and(|s| s == "is_live")
+        && let Some(title) = info_map.remove("fulltitle").filter(|v| v.is_string())
+    {
+        info_map.insert("title".into(), title);
+    }
     info_map.insert("formats".into(), Value::Array(formats));
     Ok((info, stderr))
 }

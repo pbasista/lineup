@@ -83,10 +83,8 @@ pub(super) struct Policy {
 
 impl Policy {
     pub(super) fn new(item: &Value, mode: Mode) -> Self {
-        // Rotated streams can have the largest long-edge size as their height.
-        let requested_height = i64_at(item, "max_height");
-        let max_height = if mode != Mode::Audio && (1..3840).contains(&requested_height) {
-            requested_height
+        let max_height = if mode != Mode::Audio {
+            i64_at(item, "max_height").max(0)
         } else {
             0
         };
@@ -140,10 +138,7 @@ impl Policy {
         if self.matches(candidate) != preferred {
             return false;
         }
-        if self.max_height > 0
-            && (i64_at(candidate, "height") > self.max_height
-                || width(candidate) > 2 * self.max_height)
-        {
+        if self.max_height > 0 && i64_at(candidate, "height") > self.max_height {
             return false;
         }
         if let Some(track) = self.track.as_deref().filter(|track| !track.is_empty()) {
@@ -247,6 +242,35 @@ impl Cache {
         0
     }
 
+    pub(super) fn observed_video(
+        &self,
+        saved: Option<&Value>,
+        spec: &super::Resolve,
+    ) -> Option<Value> {
+        if spec.mode != Mode::Video || spec.policy.max_height > 0 {
+            return None;
+        }
+        let saved = saved?;
+        // Expiration/rejection invalidates the signed URL, not the fact that
+        // this item played at this quality under the same playback policy.
+        let row = saved_rows(saved)
+            .filter(|row| {
+                spec.policy.matches(row)
+                    && bool_at(row, "_checked")
+                    && !str_at(row, "video").is_empty()
+                    && i64_at(row, "height") > 0
+            })
+            .max_by(|a, b| {
+                compare_video_quality(a, b, &spec.policy).then_with(|| {
+                    (self.rejected_status(a) == 0).cmp(&(self.rejected_status(b) == 0))
+                })
+            })?;
+        Some(json!({
+            "width":width(row), "height":i64_at(row,"height"), "fps":video_rate(row),
+            "hdr":bool_at(row,"hdr"), "rejected":self.rejected_status(row) != 0,
+        }))
+    }
+
     pub(super) fn denied(
         &self,
         mut supplied: Option<Vec<Value>>,
@@ -279,8 +303,42 @@ impl Cache {
             ..
         } = spec;
         let mode = *mode;
-        let retain = for_policy(disk.as_ref(), policy).filter(|saved| {
-            can_retain && mode.matches(saved) && fresh(saved) && self.rejected_status(saved) == 0
+        if bool_at(&result, "_broadcast") {
+            result.as_object_mut().unwrap().remove("_broadcast");
+            if mode == Mode::Sdr && result["errorKind"] == "no-streams" {
+                result = no_sdr();
+            }
+            return Selection {
+                result,
+                source: "failure",
+            };
+        }
+        if bool_at(&result, "live") {
+            if !mode.matches(&result) {
+                return Selection {
+                    result: no_sdr(),
+                    source: "failure",
+                };
+            }
+            // A signed live playlist has no offline or retained representation.
+            return Selection {
+                result,
+                source: "worker",
+            };
+        }
+        let retain = disk.as_ref().filter(|_| can_retain).and_then(|saved| {
+            let now = now_ms();
+            saved_rows(saved)
+                .enumerate()
+                .filter(|(_, row)| {
+                    policy.matches(row)
+                        && mode.matches(row)
+                        && fresh_at(row, now)
+                        && self.rejected_status(row) == 0
+                })
+                .max_by(|(ai, a), (bi, b)| {
+                    compare_playback(a, b, mode, policy).then_with(|| bi.cmp(ai))
+                })
         });
         if result.get("error").is_none() {
             if !mode.matches(&result) {
@@ -299,19 +357,20 @@ impl Cache {
                     }
                 }
                 if status == 0 {
-                    if let Some(saved) = retain {
-                        let preferred =
-                            i64_at(saved, "audioPriority").cmp(&i64_at(&result, "audioPriority"));
-                        if preferred == Ordering::Greater
-                            || (preferred == Ordering::Equal
-                                && mode != Mode::Audio
-                                && compare_quality(saved, &result, policy.prefer_fps).is_gt())
+                    if let Some((index, row)) = retain
+                        && (policy.max_height == 0 || row.get("video_options").is_some())
+                        && compare_playback(row, &result, mode, policy).is_gt()
+                    {
+                        let mut saved = take_row(disk.unwrap(), index);
+                        if saved.get("video_options").is_none()
+                            && let Some(options) = result.get_mut("video_options").map(Value::take)
                         {
-                            return Selection {
-                                result: take_for_policy(disk.unwrap(), policy),
-                                source: "retained",
-                            };
+                            saved["video_options"] = options;
                         }
+                        return Selection {
+                            result: saved,
+                            source: "retained",
+                        };
                     }
                     save_fields(&mut result, policy, disk);
                     self.write(id, mode, &result);
@@ -334,9 +393,11 @@ impl Cache {
             result = no_sdr();
         }
         let error = str_at(&result, "errorKind");
-        if retain.is_some() && matches!(error, "network" | "timeout" | "solver") {
+        if let Some((index, _)) = retain
+            && matches!(error, "network" | "timeout" | "solver")
+        {
             return Selection {
-                result: take_for_policy(disk.unwrap(), policy),
+                result: take_row(disk.unwrap(), index),
                 source: "retained",
             };
         }
@@ -365,6 +426,9 @@ impl Cache {
 
     /// Keep signed subtitle sources available for subsequent selections, not for the catalog consumer.
     pub(super) fn catalog(&self, id: &str, discovered: &Value) -> Value {
+        if bool_at(discovered, "live") {
+            return public_catalog(discovered);
+        }
         let mut catalog = None;
         for mode in MODES {
             let Some(mut saved) = self.read(id, mode) else {
@@ -430,8 +494,29 @@ fn read(path: &Path, id: &str) -> io::Result<Option<Value>> {
     if body.len() as u64 > MAX_METADATA {
         return Ok(None);
     }
-    let value: Value = serde_json::from_slice(&body)?;
-    Ok((str_at(&value, "id") == id).then_some(value))
+    let mut value: Value = serde_json::from_slice(&body)?;
+    if str_at(&value, "id") != id || bool_at(&value, "live") {
+        return Ok(None);
+    }
+    if let Some(previous) = value.get_mut("_previous").and_then(Value::as_array_mut) {
+        previous.retain(|row| !bool_at(row, "live"));
+    }
+    Ok(Some(value))
+}
+
+fn saved_rows(saved: &Value) -> impl Iterator<Item = &Value> {
+    std::iter::once(saved).chain(saved["_previous"].as_array().into_iter().flatten())
+}
+
+fn take_row(mut saved: Value, index: usize) -> Value {
+    if index == 0 {
+        saved
+    } else {
+        saved["_previous"]
+            .as_array_mut()
+            .unwrap()
+            .swap_remove(index - 1)
+    }
 }
 
 pub(super) fn for_policy<'a>(saved: Option<&'a Value>, policy: &Policy) -> Option<&'a Value> {
@@ -503,6 +588,7 @@ fn offline(
 
 fn cache_only(mut candidate: Value, failure: &Value, alternate: Option<Value>) -> Value {
     visible(&mut candidate);
+    candidate.as_object_mut().unwrap().remove("qualityNotice");
     candidate["_fallbackError"] = failure.clone();
     if let Some(alternate) = alternate {
         candidate["_alternate"] = alternate;
@@ -511,6 +597,16 @@ fn cache_only(mut candidate: Value, failure: &Value, alternate: Option<Value>) -
 }
 
 pub(super) fn visible(result: &mut Value) {
+    if result.get("video_options").is_none() && !str_at(result, "video").is_empty() {
+        let height = i64_at(result, "height");
+        if height > 0 {
+            let fps = f64_at(result, "fps")
+                .filter(|fps| fps.is_finite() && *fps > 0.)
+                .unwrap_or(30.);
+            result["video_options"] =
+                json!([{"height":height,"fps":fps,"hdr":bool_at(result,"hdr")}]);
+        }
+    }
     if let Some(info) = result.as_object_mut() {
         for key in [
             "_previous",
@@ -535,37 +631,51 @@ pub(super) fn width(result: &Value) -> i64 {
     }
 }
 
-fn compare_quality(left: &Value, right: &Value, prefer_fps: bool) -> Ordering {
-    fn video_rate(row: &Value) -> f64 {
-        // The resolver assumes 30 fps for video without a rate, but an
-        // audio-only fallback must never outrank playable video on fps.
-        if str_at(row, "video").is_empty() {
-            0.0
-        } else {
-            nominal_fps(f64_at(row, "fps").filter(|fps| *fps > 0.0).unwrap_or(30.0))
-        }
+fn video_rate(row: &Value) -> f64 {
+    // The resolver assumes 30 fps for video without a rate, but an
+    // audio-only fallback must never outrank playable video on fps.
+    if str_at(row, "video").is_empty() {
+        0.0
+    } else {
+        nominal_fps(f64_at(row, "fps").filter(|fps| *fps > 0.0).unwrap_or(30.0))
     }
-    let rate_order = if prefer_fps {
+}
+
+fn compare_video_quality(left: &Value, right: &Value, policy: &Policy) -> Ordering {
+    let fps_first = policy.prefer_fps && policy.max_height == 0;
+    let priority = if policy.max_height > 0 {
+        i64_at(left, "height").cmp(&i64_at(right, "height"))
+    } else if fps_first {
         video_rate(left).total_cmp(&video_rate(right))
     } else {
         Ordering::Equal
     };
-    rate_order
+    priority
         .then_with(|| bool_at(left, "hdr").cmp(&bool_at(right, "hdr")))
         .then_with(|| {
             (i128::from(width(left)) * i128::from(i64_at(left, "height")))
                 .cmp(&(i128::from(width(right)) * i128::from(i64_at(right, "height"))))
         })
         .then_with(|| {
-            if prefer_fps {
+            if fps_first {
                 Ordering::Equal
             } else {
-                f64_at(left, "fps")
-                    .unwrap_or(0.0)
-                    .total_cmp(&f64_at(right, "fps").unwrap_or(0.0))
+                video_rate(left).total_cmp(&video_rate(right))
             }
         })
-        .then_with(|| codec_preference(left).cmp(&codec_preference(right)))
+}
+
+fn compare_playback(left: &Value, right: &Value, mode: Mode, policy: &Policy) -> Ordering {
+    i64_at(left, "audioPriority")
+        .cmp(&i64_at(right, "audioPriority"))
+        .then_with(|| {
+            if mode == Mode::Audio {
+                Ordering::Equal
+            } else {
+                compare_video_quality(left, right, policy)
+                    .then_with(|| codec_preference(left).cmp(&codec_preference(right)))
+            }
+        })
 }
 
 fn codec_preference(row: &Value) -> u8 {
@@ -615,14 +725,15 @@ fn now_ms() -> i64 {
         .map_or(0, |time| time.as_millis() as i64)
 }
 
-fn fresh(result: &Value) -> bool {
-    fresh_at(result, now_ms())
-}
-
 fn fresh_at(result: &Value, now: i64) -> bool {
     bool_at(result, "_checked")
         && integer(result, "_saved").is_some_and(|saved| now >= saved)
         && now < i64_at(result, "_expires")
+}
+
+pub(super) fn degraded_quality(result: &Value) -> bool {
+    !str_at(result, "qualityNotice").is_empty()
+        || !matches!(str_at(result, "qualityDowngrade"), "" | "inventory-limited")
 }
 
 pub(super) fn fresh_quality(result: &Value, spec: &super::Resolve) -> bool {
@@ -637,20 +748,24 @@ pub(super) fn fresh_quality(result: &Value, spec: &super::Resolve) -> bool {
     if spec.mode == Mode::Audio {
         return true;
     }
+    // Older capped results might have chosen a lower height for HDR or FPS.
+    if spec.policy.max_height > 0 && result.get("video_options").is_none() {
+        return false;
+    }
     // Legacy metadata does not distinguish an exhausted inventory from a fallback.
     let Some(reason) = result.get("qualityDowngrade") else {
         return false;
     };
-    match reason.as_str() {
-        Some("") => true,
-        Some("inventory-limited") => age < INVENTORY_FRESH_MS,
-        // A timed-out optional upgrade doesn't invalidate the verified streams.
-        // Don't repeat extraction just to preload them during the solver backoff.
-        Some("full-timeout" | "cooldown") if spec.priority == super::Priority::Next => {
-            age < INVENTORY_FRESH_MS
-        }
-        _ => age < FALLBACK_FRESH_MS,
+    if !degraded_quality(result) {
+        return match reason.as_str() {
+            Some("") => true,
+            Some("inventory-limited") => age < INVENTORY_FRESH_MS,
+            _ => false,
+        };
     }
+    // A just-verified fallback is usable to fill the gapless queue. A
+    // completed speculative resolve must not pin that quality for a new play.
+    spec.priority == super::Priority::Next && age < FALLBACK_FRESH_MS
 }
 
 fn save_fields(result: &mut Value, policy: &Policy, saved: Option<Value>) {
@@ -798,21 +913,136 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_reuses_verified_tracks_after_upgrade_timeout_but_not_after_expiry() {
+    fn live_playlists_never_replace_or_inherit_vod_disk_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into());
+        let spec = resolve(Mode::Video, json!({}));
+        let vod = json!({
+            "id":ID, "video":"https://example.test/uhd","height":2160,
+            "_policy":spec.policy.key,"_checked":true,"_saved":0,"_expires":i64::MAX,
+            "audioPriority":255,
+        });
+        cache.write(ID, Mode::Video, &vod);
+        let live = json!({
+            "id":ID,"live":true,"live_kind":"hls","height":480,"hdr":false,
+            "video":"https://manifest.googlevideo.com/api/manifest/hls_playlist/live-signed-url"
+        });
+        for mode in MODES {
+            let spec = resolve(mode, json!({}));
+            let selection = cache.finish(&spec, cache.read(ID, mode), live.clone(), true);
+            assert_eq!(selection.result, live);
+            assert_eq!(
+                cache.read(ID, mode),
+                (mode == Mode::Video).then(|| vod.clone())
+            );
+        }
+        let unavailable = cache.finish(
+            &spec,
+            cache.read(ID, Mode::Video),
+            json!({"_broadcast":true,"errorKind":"network","error":"Broadcast unavailable"}),
+            true,
+        );
+        assert_eq!(
+            unavailable.result,
+            json!({"errorKind":"network","error":"Broadcast unavailable"})
+        );
+    }
+
+    #[test]
+    fn live_track_catalog_does_not_read_or_update_cached_vod_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into());
+        let vod = json!({
+            "id":ID,
+            "subtitles":[{"id":"sub_manual_en","language":"en","label":"English","url":"https://example.test/sub"}],
+        });
+        let tracks = json!([{"id":"audio_en_main","language":"en","label":"English"}]);
+        cache.write(ID, Mode::Video, &vod);
+        let live = cache.catalog(
+            ID,
+            &json!({"live":true,"audio_tracks":tracks,"subtitles":[]}),
+        );
+        assert_eq!(live, json!({"audio_tracks":tracks,"subtitles":[]}));
+        assert_eq!(cache.read(ID, Mode::Video), Some(vod));
+    }
+
+    #[test]
+    fn degraded_preloads_are_not_current_hits_or_long_lived_next_hits() {
         let now = now_ms();
         let mut saved = json!({
-            "_checked":true, "_saved":now - 132_000, "_expires":now + 600_000,
-            "qualityDowngrade":"full-timeout",
+            "_checked":true, "_saved":now - 100, "_expires":now + 600_000,
+            "qualityDowngrade":"inventory-limited", "qualityNotice":"limited",
         });
         let mut spec = resolve(Mode::Video, json!({}));
         assert!(!fresh_quality(&saved, &spec));
+        spec.priority = Priority::Intent;
+        assert!(!fresh_quality(&saved, &spec));
         spec.priority = Priority::Next;
         assert!(fresh_quality(&saved, &spec));
-        saved["_expires"] = json!(now);
+        saved["_saved"] = json!(now - FALLBACK_FRESH_MS);
         assert!(!fresh_quality(&saved, &spec));
-        saved["_expires"] = json!(now + 600_000);
-        saved["_saved"] = json!(now - INVENTORY_FRESH_MS);
-        assert!(!fresh_quality(&saved, &spec));
+        saved.as_object_mut().unwrap().remove("qualityNotice");
+        spec.priority = Priority::Current;
+        assert!(fresh_quality(&saved, &spec));
+    }
+
+    #[test]
+    fn a_degraded_preload_cannot_supersede_a_still_valid_better_cached_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into());
+        let spec = resolve(Mode::Video, json!({}));
+        let lower = json!({
+            "video":"https://example.test/hd","height":1080,"fps":30,
+            "qualityDowngrade":"inventory-limited","qualityNotice":"limited",
+        });
+        let mut saved = lower.clone();
+        saved["_policy"] = json!(spec.policy.key);
+        saved["_previous"] = json!([{
+            "video":"https://example.test/uhd","height":2160,"fps":60,"hdr":true,
+            "_policy":spec.policy.key,"_checked":true,"_saved":0,"_expires":i64::MAX,
+        }]);
+
+        let selected = cache.finish(&spec, Some(saved), lower, true);
+        assert_eq!(selected.result["video"], "https://example.test/uhd");
+        assert!(selected.result.get("qualityNotice").is_none());
+    }
+
+    #[test]
+    fn quality_history_preserves_verified_stronger_rejected_video_for_the_same_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into());
+        let spec = resolve(Mode::Video, json!({}));
+        let capped = resolve(Mode::Video, json!({"max_height":1080}));
+        let sdr = resolve(Mode::Sdr, json!({}));
+        let fps_first = resolve(Mode::Video, json!({"prefer_fps":true}));
+        let saved = json!({
+            "video":"https://example.test/hd","height":1080,"fps":30,
+            "_policy":spec.policy.key,"_checked":true,
+            "_previous":[
+                {
+                    "video":"https://example.test/uhd","height":2160,"fps":59.94,"hdr":true,
+                    "_policy":spec.policy.key,"_checked":true,"_expires":0,"_videoRejected":403,
+                },
+                {
+                    "video":"https://example.test/8k","height":4320,"fps":60,"hdr":true,
+                    "_policy":spec.policy.key,"_checked":false,
+                },
+                {
+                    "video":"https://example.test/hd60","height":1080,"fps":60,
+                    "_policy":fps_first.policy.key,"_checked":true,
+                },
+            ],
+        });
+        assert_eq!(
+            cache.observed_video(Some(&saved), &spec),
+            Some(json!({"width":3840,"height":2160,"fps":60.,"hdr":true,"rejected":true})),
+        );
+        assert_eq!(
+            cache.observed_video(Some(&saved), &fps_first),
+            Some(json!({"width":1920,"height":1080,"fps":60.,"hdr":false,"rejected":false})),
+        );
+        assert!(cache.observed_video(Some(&saved), &capped).is_none());
+        assert!(cache.observed_video(Some(&saved), &sdr).is_none());
     }
 
     #[test]
@@ -873,6 +1103,41 @@ mod tests {
                     .finish(&spec, Some(saved), hi_rate.clone(), true)
                     .source,
                 expected,
+            );
+        }
+    }
+
+    #[test]
+    fn capped_cache_does_not_keep_lower_hdr_over_a_taller_eligible_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into());
+        for prefer_fps in [false, true] {
+            let spec = resolve(
+                Mode::Video,
+                json!({"max_height":1000,"prefer_fps":prefer_fps}),
+            );
+            let saved = json!({
+                "id": ID, "video":"https://example.test/hd", "height":720, "fps":60, "hdr":true,
+                "_policy":spec.policy.key, "_checked":true, "_saved":0, "_expires":i64::MAX,
+                "video_options":[{"height":720,"fps":60,"hdr":true}],
+            });
+            let wide = json!({
+                "id": ID, "video":"https://example.test/wide", "width":2560, "height":1000,
+                "fps":30, "hdr":false, "video_options":[{"height":1000,"fps":30,"hdr":false}],
+            });
+            let selected = cache.finish(&spec, Some(saved), wide, true);
+            assert_eq!(selected.result["video"], "https://example.test/wide");
+
+            let offline = cache.finish(
+                &spec,
+                cache.read(ID, Mode::Video),
+                failure("offline", "Offline"),
+                false,
+            );
+            assert_eq!(offline.result["video"], "https://example.test/wide");
+            assert_eq!(
+                offline.result["video_options"],
+                json!([{"height":1000,"fps":30,"hdr":false}])
             );
         }
     }

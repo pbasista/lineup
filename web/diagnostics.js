@@ -149,13 +149,13 @@ function androidPlaybackFacts(player) {
   ];
 }
 
-function CurrentPlayback({ player, cache, active, message: statusMessage, segments, presentation, android }) {
+function CurrentPlayback({ player, cache, active, message: statusMessage, segments, presentation, android, youtubeLive }) {
   const video = !android && playbackVideo(player);
   const decoding = !android && playbackDecoding(player, video);
   const buffer = join(measure(player.buffer_percent, (value) => percentage.format(value / 100)),
     measure(player.buffer_seconds, (value) => t('{value} s buffered', { value: decimal.format(value) })));
   const note = /^(Video playback is overloaded|Video output failed|No compatible video format)/.test(statusMessage) ? message(statusMessage) : '';
-  const still = player.live_still;
+  const still = !youtubeLive && player.live_still;
   const detail = still ? t('The camera resolution is too high for live video on this device.')
     : player.status === 'error' ? (statusMessage ? message(statusMessage) : t('Press Play to retry.'))
     : presentation?.audio_sink ? ''
@@ -180,11 +180,12 @@ function CurrentPlayback({ player, cache, active, message: statusMessage, segmen
           [t('A/V offset'), video && Number.isFinite(player.avsync) ? ms(player.avsync * 1000) : ''],
         ]),
         [t('Buffer'), buffer || (player.status === 'buffering' ? t('Buffering') : '')],
-        [t('Playback adjustment'), note], [t('Replay cache'), player.cache_status, () => html`<${PlaybackCache} ...${{ player, cache }} />`],
+        [t('Playback adjustment'), note],
+        [t('Replay cache'), youtubeLive ? null : player.cache_status, () => html`<${PlaybackCache} ...${{ player, cache }} />`],
         [t('Audio scene preview'), player.preview && message(player.preview)],
       ] : []),
     ]} />
-    ${active && segments.length > 0 && html`<details><summary>${n('{count} SponsorBlock segment', '{count} SponsorBlock segments', segments.length)}</summary><ul>${segments.map(({ start, end, category }) => html`<li key=${`${start}:${end}:${category}`}>${time(start)}–${time(end)} · ${sponsorLabel(category)}</li>`)}</ul></details>`}
+    ${active && !youtubeLive && segments.length > 0 && html`<details><summary>${n('{count} SponsorBlock segment', '{count} SponsorBlock segments', segments.length)}</summary><ul>${segments.map(({ start, end, category }) => html`<li key=${`${start}:${end}:${category}`}>${time(start)}–${time(end)} · ${sponsorLabel(category)}</li>`)}</ul></details>`}
   </section>`;
 }
 
@@ -274,7 +275,7 @@ function AndroidDisplay({ device, player, baseUrl, captureTV, screenAvailable })
   </section>`;
 }
 
-export default function Diagnostics({ snapshot, run, captureTV, screenAvailable, connected }) {
+export default function Diagnostics({ snapshot, run, captureTV, screenAvailable, connected, youtubeLive }) {
   const {
     cpu, device = {}, player = {}, cache, settings = {}, tools = {}, remote, base_url, message: statusMessage = '', segments = [],
     presentation, tv, playback_active, benchmark_running, benchmark_error, benchmark_history: history = [],
@@ -338,7 +339,7 @@ export default function Diagnostics({ snapshot, run, captureTV, screenAvailable,
     </section>
     ${history.length > 0 && html`<${TestHistory} history=${history} running=${running}
       latestTests=${!device.benchmark_retained && tests.length > 0 && tests} />`}`}
-    <${CurrentPlayback} ...${{ player, cache, segments, presentation, android }} message=${statusMessage} active=${playback_active} />
+    <${CurrentPlayback} ...${{ player, cache, segments, presentation, android, youtubeLive }} message=${statusMessage} active=${playback_active} />
     ${!android && cpu && html`<${CpuPower} cpu=${cpu} />`}
     </div>
     <div class="settings-stack">

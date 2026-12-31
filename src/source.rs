@@ -9,7 +9,7 @@ mod subtitles;
 mod youtube;
 
 pub(crate) use media::{VideoPolicy, VideoRank, audio_codec, h264_codec};
-pub(crate) use network::PublicDns;
+pub(crate) use network::{PublicDns, open_youtube_live};
 pub(crate) use preferences::{
     audio_preference, audio_priority, preferred_subtitle, valid_audio_preference,
     valid_subtitle_preference,
@@ -35,11 +35,11 @@ use tokio::{
 };
 
 use extract::Profile;
+pub(crate) use youtube::policy::VIDEO_DETAIL_FIELDS;
 use youtube::{
     Link, MAX_URL, parse_link, playlist_id,
-    policy::{Fallback, TextStyle, public_vod, video_metadata},
+    policy::{Fallback, TextStyle, on_demand, public_vod, video_metadata},
 };
-pub(crate) use youtube::policy::VIDEO_DETAIL_FIELDS;
 
 const TABLE_TTL: Duration = Duration::from_secs(300);
 const SPECULATION_BACKOFF: Duration = Duration::from_secs(120);
@@ -133,6 +133,9 @@ pub(crate) fn blocks_speculation(error: &anyhow::Error) -> bool {
 }
 
 pub(crate) fn reusable_media(media: &Value, allow_unknown_expiry: bool) -> bool {
+    if media["live"] == true {
+        return false;
+    }
     let Ok(now) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
         return false;
     };
@@ -186,7 +189,9 @@ impl<'a> Selection<'a> {
     }
 
     fn rank(&self, selected: &Value) -> (bool, u32, u8, Option<VideoRank>) {
-        let video = if self.settings["prefer_fps"] == true {
+        let video = if self.settings["prefer_fps"] == true
+            || self.settings["max_height"].as_u64().unwrap_or_default() > 0
+        {
             self.policy
                 .and_then(|policy| policy.selected_rank(&selected["video"]))
         } else {
@@ -194,7 +199,7 @@ impl<'a> Selection<'a> {
         };
         (
             self.enough(selected),
-            video.map_or(0, |rank| rank.frame_rate),
+            video.map_or(0, |rank| rank.preference),
             media::audio_score(self.settings, selected),
             video,
         )
@@ -315,12 +320,13 @@ impl Resolver {
     }
 
     fn remember(&self, info: Value, profile: Profile) {
-        if info["live_status"] == "is_live" {
-            return;
-        }
         let id = info["id"].as_str().unwrap();
         let mut state = self.state.lock().unwrap();
         let tables = &mut state.tables;
+        if !on_demand(&info) {
+            tables.retain(|video| video.id != id);
+            return;
+        }
         let mut video = if let Some(index) = tables.iter().position(|video| video.id == id) {
             tables.remove(index).unwrap()
         } else {
@@ -394,11 +400,18 @@ impl Resolver {
             .context("YouTube extraction timed out")
             .and_then(|result| result)
             .and_then(|(info, diagnostic)| {
-                ensure!(
-                    info["id"].as_str() == Some(link.id.as_str()),
-                    "YouTube did not return the requested video"
-                );
-                reject_restricted_output(&info, &diagnostic)?;
+                validate_extraction(link, &info, &diagnostic)?;
+                if !on_demand(&info) {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .tables
+                        .retain(|table| table.id != link.id);
+                    ensure!(
+                        info["live_status"] == "is_live",
+                        extract::Terminal::LIVE_UNAVAILABLE
+                    );
+                }
                 Ok((info, diagnostic))
             });
         if let Some(started) = started {
@@ -427,6 +440,51 @@ impl Resolver {
             _ => (),
         }
         result
+    }
+
+    async fn resolve_live(
+        &self,
+        tool: &Path,
+        selection: &Selection<'_>,
+        info: &Value,
+        deadline: Deadline,
+        explicit: bool,
+    ) -> Result<Value> {
+        let link = selection.link;
+        ensure!(public_live(info), extract::Terminal::RESTRICTED);
+        ensure!(explicit, "Live streams are only opened for playback");
+        if let Ok(media) = media::select_live(link, info, selection.policy) {
+            return Ok(media);
+        }
+        let info = Self::live_inventory(tool, link, deadline).await?;
+        media::select_live(link, &info, selection.policy)
+    }
+
+    async fn live_inventory(tool: &Path, link: &Link, deadline: Deadline) -> Result<Value> {
+        let (info, diagnostic) = timeout_at(deadline, extract::live_video(tool, &link.url))
+            .await
+            .context("YouTube extraction timed out")??;
+        validate_extraction(link, &info, &diagnostic)?;
+        Ok(info)
+    }
+
+    /// Rejoin with a fresh HLS manifest, not two VOD probes first. The saved
+    /// live flag is only a hint: the channel may have published an archive.
+    pub(crate) async fn rejoin(
+        &self,
+        tool: &Path,
+        url: &str,
+        settings: &Value,
+        device: &Value,
+    ) -> Result<Value> {
+        let link = parse_link(url, false)?;
+        let info =
+            Self::live_inventory(tool, &link, Deadline::now() + extract::VIDEO_TIMEOUT).await?;
+        if on_demand(&info) {
+            return self.resolve(tool, url, settings, device, false).await;
+        }
+        let policy = VideoPolicy::new(settings, device);
+        media::select_live(&link, &info, policy.as_ref())
     }
 
     pub(crate) async fn tracks(&self, tool: &Path, id: &str) -> Result<Value> {
@@ -519,8 +577,24 @@ impl Resolver {
             .await
     }
 
+    pub(crate) fn recent_video_heights(
+        &self,
+        id: &str,
+        settings: &Value,
+        policy: &VideoPolicy,
+        heights: &mut std::collections::BTreeSet<u64>,
+    ) {
+        if let Some(recent) = self.recent(id, false) {
+            for profile in PROFILES {
+                if let Some(info) = recent.get(profile) {
+                    media::video_heights(info, settings, policy, heights);
+                }
+            }
+        }
+    }
+
     // Compare a complete disk replay with already-known online formats without
-    // launching an extractor solely because frame-rate priority is enabled.
+    // launching an extractor solely because the preferred video goal changed.
     pub(crate) fn recent_video_rank(
         &self,
         id: &str,
@@ -600,6 +674,12 @@ impl Resolver {
                     let (info, diagnostic) = self
                         .extract(tool, &link, profile, deadline, explicit)
                         .await?;
+                    if info["live_status"] == "is_live" {
+                        let selected = self
+                            .resolve_live(tool, &selection, &info, deadline, explicit)
+                            .await?;
+                        return Ok((info, selected));
+                    }
                     let selected = match selection.select(&info) {
                         Ok(selected)
                             if selection.enough(&selected) && reusable_media(&selected, true) =>
@@ -616,6 +696,9 @@ impl Resolver {
                 };
                 match timeout_at(recovery_deadline, recovery).await {
                     Ok(Ok((info, selected))) => {
+                        if selected["live"] == true {
+                            return Ok(selected);
+                        }
                         self.remember(info, profile);
                         return Ok(self.finish_selection(
                             &link.id,
@@ -653,6 +736,11 @@ impl Resolver {
                     .await
                 {
                     Ok((info, diagnostic)) => {
+                        if info["live_status"] == "is_live" {
+                            return self
+                                .resolve_live(tool, &selection, &info, deadline, explicit)
+                                .await;
+                        }
                         probe_safe = public_vod(&info);
                         let _ = selection.consider(Profile::Fast, &info, &diagnostic, true);
                         self.remember(info, Profile::Fast);
@@ -681,6 +769,11 @@ impl Resolver {
                     .await;
                 self.mark_probed(&link.id);
                 if let Ok((info, diagnostic)) = alternate {
+                    if info["live_status"] == "is_live" {
+                        return self
+                            .resolve_live(tool, &selection, &info, deadline, explicit)
+                            .await;
+                    }
                     let _ = selection.consider(profile, &info, &diagnostic, true);
                     self.remember(info, profile);
                 }
@@ -693,11 +786,13 @@ impl Resolver {
         // Full extraction is for real playback shortfalls, explicit missing
         // tracks, and manual discovery, not soft automatic preferences.
         let profile = Fallback::Playback.profiles()[0];
-        let failure = match self
-            .extract(tool, &link, profile, deadline, explicit)
-            .await
-        {
+        let failure = match self.extract(tool, &link, profile, deadline, explicit).await {
             Ok((info, diagnostic)) => {
+                if info["live_status"] == "is_live" {
+                    return self
+                        .resolve_live(tool, &selection, &info, deadline, explicit)
+                        .await;
+                }
                 let error = selection
                     .consider(profile, &info, &diagnostic, true)
                     .err()
@@ -741,6 +836,21 @@ fn clean_text(value: &str, limit: usize) -> String {
     youtube::policy::clean_text(value, limit, TextStyle::Plain)
 }
 
+fn validate_extraction(link: &Link, info: &Value, diagnostic: &[u8]) -> Result<()> {
+    ensure!(
+        info["id"].as_str() == Some(link.id.as_str()),
+        "YouTube did not return the requested video"
+    );
+    reject_restricted_output(info, diagnostic)
+}
+
+fn public_live(info: &Value) -> bool {
+    info["live_status"] == "is_live"
+        && matches!(info["availability"].as_str(), Some("public" | "unlisted"))
+        && info["age_limit"].as_f64().unwrap_or_default() < 18.
+        && matches!(info["has_drm"], Value::Null | Value::Bool(false))
+}
+
 fn reject_restricted_output(info: &Value, diagnostic: &[u8]) -> Result<()> {
     if extract::retryable_formats(info, diagnostic) {
         return Ok(());
@@ -769,7 +879,12 @@ fn item(id: &str, info: &Value, start: f64) -> Value {
             item[field] = "".into();
         }
     }
-    item["start"] = start.into();
+    let live = public_live(info);
+    item["youtube_live"] = live.into();
+    if live {
+        item["duration"] = 0.into();
+    }
+    item["start"] = if live { 0. } else { start }.into();
     item["status"] = status.into();
     item
 }
@@ -778,6 +893,73 @@ fn item(id: &str, info: &Value, start: f64) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn youtube_live_resolves_at_play_time_without_remembering_playlists() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("yt-dlp");
+        let invocations = dir.path().join("profiles");
+        fs::write(
+            &tool,
+            format!(
+                r#"#!/bin/sh
+for arg do
+    if [ "$arg" = 'youtube:skip=dash' ]; then
+        printf 'hls\n' >> '{}'
+        printf '%s\n' '{{"id":"abcdefghijk","title":"Fixture","availability":"public","live_status":"is_live","duration":180}}'
+        printf '%s\n' '[{{"format_id":"234","vcodec":"none","protocol":"m3u8_native","url":"https://manifest.googlevideo.com/api/manifest/hls_playlist/sig/test/file/index.m3u8"}}]'
+        exit 0
+    fi
+done
+printf 'metadata\n' >> '{}'
+printf '%s\n' '{{"id":"abcdefghijk","title":"Fixture","availability":"public","live_status":"is_live"}}'
+printf '%s\n' '[]'
+"#,
+                invocations.display(),
+                invocations.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let resolver = Resolver::default();
+        let url = "https://youtu.be/abcdefghijk?t=42";
+        let settings = json!({"mode":"audio"});
+        assert!(
+            resolver
+                .resolve_speculative(&tool, url, &settings, &Value::Null, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&invocations).unwrap(), "metadata\n");
+        for refresh in [false, true] {
+            let media = resolver
+                .resolve(&tool, url, &settings, &Value::Null, refresh)
+                .await
+                .unwrap();
+            assert_eq!(media["live"], true);
+            assert_eq!(media["live_kind"], "hls");
+            assert_eq!(media["video"]["format"], "234");
+            assert_eq!(media["item"]["id"], "abcdefghijk");
+            assert_eq!(media["item"]["youtube_live"], true);
+            assert_eq!(media["item"]["duration"], 0);
+            assert_eq!(media["item"]["start"].as_f64(), Some(0.));
+            assert!(resolver.recent("abcdefghijk", false).is_none());
+            assert!(!reusable_media(&media, true));
+        }
+        let rejoined = resolver
+            .rejoin(&tool, url, &settings, &Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(rejoined["live"], true);
+        assert_eq!(rejoined["video"]["format"], "234");
+        assert_eq!(
+            fs::read_to_string(&invocations).unwrap(),
+            "metadata\nmetadata\nhls\nmetadata\nhls\nhls\n"
+        );
+    }
 
     #[test]
     fn video_details_omit_impossible_dates_and_noninteger_counts() {

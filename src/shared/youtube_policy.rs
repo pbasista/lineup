@@ -306,6 +306,32 @@ pub(crate) fn https_format(format: &Value) -> Option<&str> {
         .then(|| format["format_id"].as_str().filter(|id| !id.is_empty()))?
 }
 
+/// yt-dlp returns a signed rendition playlist, not a downloadable media file.
+/// Never pass arbitrary extractor URLs to an HLS player.
+pub(crate) fn live_hls_url(format: &Value) -> Option<&str> {
+    if !matches!(format["protocol"].as_str(), Some("m3u8" | "m3u8_native"))
+        || !matches!(format["has_drm"], Value::Null | Value::Bool(false))
+        || format["is_from_start"] == true
+    {
+        return None;
+    }
+    let raw = format["url"].as_str()?;
+    let path = raw.strip_prefix("https://manifest.googlevideo.com/api/manifest/hls_playlist/")?;
+    if raw.len() > super::MAX_URL
+        || path.is_empty()
+        || path
+            .bytes()
+            .any(|b| !(33..127).contains(&b) || matches!(b, b'#' | b'\\'))
+    {
+        return None;
+    }
+    Url::parse(raw)
+        .ok()?
+        .path()
+        .starts_with("/api/manifest/hls_playlist/")
+        .then_some(raw)
+}
+
 const HEADER_NAMES: [&str; 5] = [
     "User-Agent",
     "Referer",
@@ -588,6 +614,33 @@ impl Fallback {
             Self::Playback => &[Profile::Full, Profile::Recovery],
             Self::Replacement => &[Profile::Recovery, Profile::Full],
             Self::Preference => &[Profile::Recovery],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_live_edge_google_video_renditions_reach_the_hls_player() {
+        let url = "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/abc";
+        let mut format = json!({"protocol":"m3u8_native", "url":url});
+        assert_eq!(live_hls_url(&format), Some(url));
+        for field in ["has_drm", "is_from_start"] {
+            format[field] = true.into();
+            assert!(live_hls_url(&format).is_none());
+            format[field] = false.into();
+        }
+        for bad in [
+            url.replace("https:", "http:"),
+            url.replace(".com/", ".com.example/"),
+            url.replace(".com/", ".com@localhost/"),
+            url.replace("/id/", "/%2e%2e/"),
+            url.replace("/id/", "/id/\r\n"),
+        ] {
+            format["url"] = bad.into();
+            assert!(live_hls_url(&format).is_none());
         }
     }
 }

@@ -28,7 +28,11 @@ static CLIENT: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
 });
 
 pub(super) fn tracks(info: &Value, id: &str) -> Vec<Value> {
-    captions([info], id, TextStyle::Plain, usize::MAX,
+    captions(
+        [info],
+        id,
+        TextStyle::Plain,
+        usize::MAX,
         |url, id| subtitle_url(url, Some(id)),
         |kind, _, lang, label, url| json!({"id": format!("sub_{}_{lang}", kind.name()), "label":label, "url":url}),
     )

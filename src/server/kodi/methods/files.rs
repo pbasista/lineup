@@ -1,10 +1,10 @@
 use serde_json::{Value, json};
 
-use super::{Params, RpcError, RpcResult, View, view};
 use super::super::backend::{
     catalog::{self, Playlist},
     linux_only, number, text, valid_key,
 };
+use super::{Params, RpcError, RpcResult, View, view};
 
 const ROOT: &str = "lineup://playlists";
 const SOURCE: &str = "LineUp Playlists";

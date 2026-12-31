@@ -68,6 +68,12 @@ impl Queue {
                 if field == "audio_preferences" {
                     self.audio_choice = None;
                 }
+                if matches!(
+                    field.as_str(),
+                    "mode" | "max_height" | "prefer_fps" | "prefer_sdr"
+                ) {
+                    self.player.quality_notice = None;
+                }
                 effects.plan = true;
             }
             self.library.settings[field] = value.clone();
@@ -93,7 +99,7 @@ impl Queue {
     pub(super) fn seek(&mut self, command: &Value, effects: &mut Effects) -> Result<()> {
         self.check_current(command)?;
         ensure!(
-            !self.current_item().is_some_and(live),
+            !self.current_item().is_some_and(live_playback),
             "Live streams have no seek history"
         );
         let mut position = nonnegative(command, "position")?;
@@ -146,6 +152,8 @@ impl Queue {
                     json!({"id":id,"label":label,"language":row.language})
                 })
                 .collect();
+        }
+        if tracks["subtitle_id"].is_null() {
             tracks["subtitle_id"] = json!(self.player.subtitle);
         }
         tracks
@@ -162,7 +170,7 @@ impl Queue {
             if let Some(rows) = tick[input].as_array()
                 && (!native || field == "audio" || rows.iter().any(|row| row["id"].is_string()))
             {
-                let rows = rows.iter().take(160).filter_map(|row| {
+                let rows = rows.iter().take(TRACK_LIMIT).filter_map(|row| {
                     let id = track_id(&row["id"])?;
                     if id.is_empty() {
                         return None;
@@ -201,6 +209,59 @@ impl Queue {
         }
     }
 
+    pub(super) fn restore_subtitle(&mut self, effects: &mut Effects) {
+        if self.subtitle_restore == SubtitleRestore::Done
+            || self.mode() != "video"
+            || self.settings()["subtitles_enabled"] != true
+        {
+            return;
+        }
+        let preferences = &self.settings()["subtitle_preferences"];
+        if preferences.as_array().is_none_or(Vec::is_empty) {
+            return;
+        }
+        let catalog = self.tracks["loading"].as_bool();
+        if catalog == Some(true)
+            || (catalog.is_none() && self.subtitle_restore == SubtitleRestore::Discovering)
+        {
+            return;
+        }
+        // A lazy catalog can arrive before the source is installed. Wait for
+        // actual playback tracks so the engine can load a catalog-only caption.
+        let ready =
+            self.player.playing || !self.player.video.is_empty() || !self.player.audio.is_empty();
+        if catalog.is_some() && !ready {
+            return;
+        }
+        let rows = self.tracks["subtitles"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if let Some((_, row)) =
+            tracks::preferred_subtitle(Platform::Android, preferences, rows.iter())
+        {
+            let id = text(row, "id");
+            if self.tracks["subtitle_id"] != id {
+                effects.transport = Some(json!({
+                    "op":"subtitles","key":self.library.current,"id":id,"automatic":true
+                }));
+            }
+            self.subtitle_restore = SubtitleRestore::Done;
+        } else if ready {
+            if catalog.is_none()
+                && rows.len() < TRACK_LIMIT
+                && self.current_item().is_some_and(commands::youtube_item)
+            {
+                self.subtitle_restore = SubtitleRestore::Discovering;
+                effects.transport = Some(json!({
+                    "op":"tracks","key":self.library.current,"automatic":true
+                }));
+            } else {
+                self.subtitle_restore = SubtitleRestore::Done;
+            }
+        }
+    }
+
     pub(super) fn track_command(&mut self, command: &Value, effects: &mut Effects) -> Result<()> {
         let op = text(command, "op");
         if op == "track_catalog" {
@@ -209,6 +270,7 @@ impl Queue {
                 && command["key"].as_str() == self.library.current.as_deref()
             {
                 self.update_tracks(command);
+                self.restore_subtitle(effects);
             }
             return Ok(());
         }
@@ -273,10 +335,8 @@ impl Queue {
             if !id.starts_with("media3:") && self.current_item().is_some_and(commands::youtube_item)
             {
                 if id != "original" && tracks::valid_audio(Platform::Android, &id) {
-                    effects.save |= tracks::promote(
-                        &mut self.library.settings["audio_preferences"],
-                        &id,
-                    );
+                    effects.save |=
+                        tracks::promote(&mut self.library.settings["audio_preferences"], &id);
                 }
                 if self.audio_choice.as_deref() != Some(id.as_str()) {
                     self.audio_choice = Some(id.clone());
@@ -288,13 +348,12 @@ impl Queue {
             self.tracks[selected] = json!(id);
             return Ok(());
         }
+        self.subtitle_restore = SubtitleRestore::Done;
         if !id.is_empty() {
             self.subtitle_choice.clone_from(&id);
             if tracks::valid_subtitle(Platform::Android, &id) {
-                effects.save |= tracks::promote(
-                    &mut self.library.settings["subtitle_preferences"],
-                    &id,
-                );
+                effects.save |=
+                    tracks::promote(&mut self.library.settings["subtitle_preferences"], &id);
             }
         } else if self.subtitle_choice.is_empty() {
             text(&view, selected).clone_into(&mut self.subtitle_choice);
@@ -311,11 +370,11 @@ impl Queue {
             .iter()
             .any(|row| row.id.is_empty() && row.language == id)
         {
-            effects.transport = Some(json!({"op":"subtitles","language":id}));
+            effects.transport =
+                Some(json!({"op":"subtitles","key":self.library.current,"language":id}));
         } else {
-            effects.transport = Some(json!({"op":"subtitles","id":id}));
+            effects.transport = Some(json!({"op":"subtitles","key":self.library.current,"id":id}));
         }
-        self.tracks[selected] = json!(id);
         Ok(())
     }
 }

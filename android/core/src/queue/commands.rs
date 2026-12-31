@@ -91,7 +91,9 @@ struct Intent<'a> {
 impl<'a> Intent<'a> {
     fn new(queue: &Queue, command: &'a Value) -> Result<Self> {
         let explicit = optional(command, "target")?;
-        let legacy = command["op"] == "add" && explicit.is_none() && !command["playlist"].is_boolean()
+        let legacy = command["op"] == "add"
+            && explicit.is_none()
+            && !command["playlist"].is_boolean()
             && command["position"].is_null();
         let target = if command["op"] == "immich_video" {
             let playlist = selector(command)?;
@@ -180,7 +182,7 @@ impl Queue {
             Some(&items[find(items, key)?])
         };
         Ok(item
-            .filter(|item| available(item) && youtube_item(item))
+            .filter(|item| available(item) && youtube_item(item) && item["youtube_live"] != true)
             .map_or(Value::Null, |item| {
                 self.plan_item(item, resume(item), false)
             }))
@@ -214,11 +216,11 @@ impl Queue {
 
     fn youtube_entry(&self, id: &str, start: f64) -> Value {
         let mut clip = entry(id, start);
-        if let Some(known) = self
-            .library
-            .all_items()
-            .find(|item| item["id"] == id && youtube_item(item) && item["title"] != id)
-        {
+        if let Some(known) = self.library.all_items().find(|item| {
+            item["id"] == id
+                && youtube_item(item)
+                && (item["title"] != id || item["youtube_live"] == true)
+        }) {
             for field in [
                 "title",
                 "channel",
@@ -229,6 +231,7 @@ impl Queue {
                 "like_count",
                 "dislike_count",
                 "status",
+                "youtube_live",
             ] {
                 if let Some(value) = known.get(field) {
                     clip[field] = value.clone();
@@ -438,7 +441,8 @@ impl Queue {
             )
         } else {
             let playlist = optional(command, "playlist")?;
-            self.library.check_capacity(usize::from(playlist.is_none()), 1)?;
+            self.library
+                .check_capacity(usize::from(playlist.is_none()), 1)?;
             let len = playlist
                 .map(|key| self.library.items_view(key).map(|items| items.len()))
                 .transpose()?
@@ -549,7 +553,8 @@ impl Queue {
             .as_array()
             .context("Missing playlist items")?;
         ensure!(!rows.is_empty(), "No videos in playlist");
-        self.library.check_capacity(usize::from(playlist.is_none()), rows.len())?;
+        self.library
+            .check_capacity(usize::from(playlist.is_none()), rows.len())?;
         let mut clips = Vec::with_capacity(rows.len());
         for row in rows {
             let id = required(row, "id")?;
@@ -576,7 +581,8 @@ impl Queue {
             self.library.items(playlist)?.splice(at..at, clips);
             if let Some(job) = job {
                 if let Some((placeholder, name)) = job.requested_name.as_ref().zip(name.as_ref()) {
-                    self.library.apply_import_title(playlist, placeholder, name)?;
+                    self.library
+                        .apply_import_title(playlist, placeholder, name)?;
                 }
                 if job.play
                     && let Some(first) = first
@@ -668,20 +674,30 @@ impl Queue {
         };
         const NOT_PORTABLE: &str = "Temporary entries cannot be copied or moved between playlists";
         if let Some(target) = target.filter(|_| !moving) {
-            self.library.copy_entries(source, target, &keys, portable, NOT_PORTABLE)?;
+            self.library
+                .copy_entries(source, target, &keys, portable, NOT_PORTABLE)?;
             effects.receipt = Some(json!({"count":keys.len()}));
             effects.plan = self.library.is_active(target);
             effects.dirty = true;
             return Ok(());
         }
         let active = self.library.is_active(source);
-        let current = if active && self.library.current.as_deref().is_some_and(|key| keys.contains(key)) {
+        let current = if active
+            && self
+                .library
+                .current
+                .as_deref()
+                .is_some_and(|key| keys.contains(key))
+        {
             self.library.index()
         } else {
             None
         };
         let before = if let Some(target) = target {
-            ensure!(self.library.selected_items(source, &keys)?.all(portable), NOT_PORTABLE);
+            ensure!(
+                self.library.selected_items(source, &keys)?.all(portable),
+                NOT_PORTABLE
+            );
             let before = current.map_or(0, |i| selected_before(&self.library.queue, i, &keys));
             if current.is_some() {
                 self.remember();
@@ -699,8 +715,15 @@ impl Queue {
             let next = if !self.armed {
                 None
             } else if legacy {
-                items[from..].iter().position(available).map(|i| from + i)
-                    .or_else(|| (self.repeat() == "all").then(|| items.iter().position(available)).flatten())
+                items[from..]
+                    .iter()
+                    .position(available)
+                    .map(|i| from + i)
+                    .or_else(|| {
+                        (self.repeat() == "all")
+                            .then(|| items.iter().position(available))
+                            .flatten()
+                    })
             } else {
                 replacement_index(items, from)
             };
@@ -739,7 +762,10 @@ impl Queue {
             .get("reshuffle")
             .map(|v| v.as_bool().context("Invalid reshuffle option"))
             .transpose()?;
-        if self.library.update_playlist_options(list, repeat, limit, reshuffle) {
+        if self
+            .library
+            .update_playlist_options(list, repeat, limit, reshuffle)
+        {
             effects.save = true;
             effects.plan |= self.library.is_active(list);
         }
@@ -844,27 +870,17 @@ impl Queue {
             self.next_index(current, false, osd)
                 .context("There are no more playable entries in the queue")?
         } else {
-            let Some(current) = current else {
-                return Ok(());
-            };
-            let start = number(&self.library.queue[current], "start");
-            if !live(&self.library.queue[current])
-                && command["skip_restart"] != true
-                && self.position > start + 3.
-            {
-                return self.seek(&json!({"position":start}), effects);
-            }
-            let Some(index) = previous_index(&self.library, Some(current), osd) else {
-                if !live(&self.library.queue[current]) {
-                    self.seek(&json!({"position":start}), effects)?;
-                }
+            let Some(index) = previous_index(&self.library, current, osd) else {
                 return Ok(());
             };
             (index, Advance::Next)
         };
+        if current == Some(next) {
+            return Ok(());
+        }
         effects.dirty |= self.remember();
-        let next = self.advance_index(next, advance, effects);
-        self.select(Some(next), true, true, advance.wraps(), effects);
+        let next = self.advance_index(next, advance, false, effects);
+        self.select(Some(next), true, true, false, effects);
         effects.playback_activity = true;
         Ok(())
     }

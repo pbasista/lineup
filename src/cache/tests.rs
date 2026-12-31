@@ -538,7 +538,7 @@ async fn expired_complete_media_replays_and_downloads_after_restart_while_partia
     );
 
     let media = cache
-        .lookup("split", Replay::Video, |_, _| Some(0))
+        .lookup("split", Replay::Video, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     assert_eq!(media["cache_status"], "Cached");
@@ -724,7 +724,7 @@ async fn interrupted_body_keeps_a_validated_prefix_for_the_next_range() {
     writers_done(&cache).await;
     assert!(
         cache
-            .lookup("interrupted", Replay::Audio, |_, _| Some(0))
+            .lookup("interrupted", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_some()
     );
@@ -742,7 +742,7 @@ async fn shutdown_drains_an_active_writer_and_releases_the_cache_lock() {
     writers_done(&cache).await;
     cache.release("complete").await;
     let hit = cache
-        .lookup("complete", Replay::Audio, |_, _| Some(0))
+        .lookup("complete", Replay::Audio, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     let cached_response = client
@@ -771,7 +771,7 @@ async fn shutdown_drains_an_active_writer_and_releases_the_cache_lock() {
     let reopened = fixture.open(&dir).await;
     assert!(
         reopened
-            .lookup("complete", Replay::Audio, |_, _| Some(0))
+            .lookup("complete", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_some()
     );
@@ -814,7 +814,7 @@ async fn streaming_coalesces_overlap_then_replays_offline_after_restart() {
     let cache = Cache::open(dir.path().join("cache")).await.unwrap();
     cache.configure(20, 0).await;
     let media = cache
-        .lookup("id", Replay::Audio, |_, _| Some(0))
+        .lookup("id", Replay::Audio, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     let url = media["audio"]["url"].as_str().unwrap();
@@ -856,7 +856,7 @@ async fn combined_video_without_extractor_size_replays_using_origin_size() {
     fixture.server.abort();
     let cache = fixture.open(&dir).await;
     let replay = cache
-        .lookup("movie", Replay::Video, |_, _| Some(0))
+        .lookup("movie", Replay::Video, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     assert_eq!(replay["video"]["size"], DATA.len());
@@ -884,7 +884,7 @@ async fn partial_seek_uses_only_validated_gaps_and_does_not_splice_new_revision(
     }
     assert!(
         cache
-            .lookup("id", Replay::Audio, |_, _| Some(0))
+            .lookup("id", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_none()
     );
@@ -913,7 +913,7 @@ async fn partial_seek_uses_only_validated_gaps_and_does_not_splice_new_revision(
     writers_done(&cache).await;
     assert!(
         cache
-            .lookup("id", Replay::Audio, |_, _| Some(0))
+            .lookup("id", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_some()
     );
@@ -935,7 +935,7 @@ async fn partial_seek_uses_only_validated_gaps_and_does_not_splice_new_revision(
     );
     writers_done(&cache).await;
     let media = cache
-        .lookup("changed", Replay::Audio, |_, _| Some(0))
+        .lookup("changed", Replay::Audio, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     let body = client
@@ -1362,7 +1362,7 @@ async fn last_modified_ranges_resume_after_restart_without_crossing_origin_varia
     let cache = Cache::open(dir.path().join("cache")).await.unwrap();
     cache.configure(20, 0).await;
     let hit = cache
-        .lookup(id, Replay::Audio, |_, _| Some(0))
+        .lookup(id, Replay::Audio, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     let (status, body) = fetch(&client, hit["audio"]["url"].as_str().unwrap(), "bytes=0-").await;
@@ -1384,7 +1384,7 @@ async fn ignores_unsound_ranges_and_honors_retention_and_source_errors() {
     writers_done(&cache).await;
     assert!(
         cache
-            .lookup("ignored", Replay::Audio, |_, _| Some(0))
+            .lookup("ignored", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_some()
     );
@@ -1430,7 +1430,7 @@ async fn ignores_unsound_ranges_and_honors_retention_and_source_errors() {
         writers_done(&cache).await;
         assert!(
             cache
-                .lookup(id, Replay::Audio, |_, _| Some(0))
+                .lookup(id, Replay::Audio, |_, _| Some(0), |_, _| false)
                 .await
                 .is_none()
         );
@@ -1453,7 +1453,7 @@ async fn ignores_unsound_ranges_and_honors_retention_and_source_errors() {
     writers_done(&cache).await;
     assert!(
         cache
-            .lookup("weak-full", Replay::Audio, |_, _| Some(0))
+            .lookup("weak-full", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_some()
     );
@@ -1504,13 +1504,13 @@ async fn protects_loopback_and_active_files_and_requires_both_video_tracks() {
     writers_done(&cache).await;
     assert!(
         cache
-            .lookup("pair", Replay::Audio, |_, _| Some(0))
+            .lookup("pair", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_some()
     );
     assert!(
         cache
-            .lookup("pair", Replay::Video, |_, _| Some(0))
+            .lookup("pair", Replay::Video, |_, _| Some(0), |_, _| false)
             .await
             .is_none()
     );
@@ -1522,7 +1522,7 @@ async fn protects_loopback_and_active_files_and_requires_both_video_tracks() {
     };
     assert!(
         cache
-            .lookup("pair", Replay::Video, below_480)
+            .lookup("pair", Replay::Video, below_480, |_, _| false)
             .await
             .is_none()
     );
@@ -1538,18 +1538,19 @@ async fn protects_loopback_and_active_files_and_requires_both_video_tracks() {
         assert_eq!(after[field], before[field]);
     }
     let hit = cache
-        .lookup("pair", Replay::Video, |_, _| Some(0))
+        .lookup("pair", Replay::Video, |_, _| Some(0), |_, _| true)
         .await
         .unwrap();
+    assert_eq!(hit["video_heights"], json!([720]));
     assert!(hit["audio"]["url"].is_string());
     let pinned = hit["video"]["url"].as_str().unwrap();
     let strict = cache
-        .lookup("pair", Replay::Audio, |_, _| Some(0))
+        .lookup("pair", Replay::Audio, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     assert!(strict["preview_url"].is_null());
     let scenes = cache
-        .lookup("pair", Replay::AudioScenes, |_, _| Some(0))
+        .lookup("pair", Replay::AudioScenes, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     assert!(scenes["video"].is_null());
@@ -1563,7 +1564,7 @@ async fn protects_loopback_and_active_files_and_requires_both_video_tracks() {
     cache.clear().await.unwrap();
     assert!(
         cache
-            .lookup("pair", Replay::Video, |_, _| Some(0))
+            .lookup("pair", Replay::Video, |_, _| Some(0), |_, _| false)
             .await
             .is_none()
     );
@@ -1630,7 +1631,12 @@ async fn replays_the_best_measured_complete_track_under_the_ceiling() {
         }
     };
     let hit = cache
-        .lookup("variants", Replay::Video, priority(&device, true))
+        .lookup(
+            "variants",
+            Replay::Video,
+            priority(&device, true),
+            |_, _| false,
+        )
         .await
         .unwrap();
     assert_eq!(hit["video"]["format"], "best");
@@ -1639,8 +1645,27 @@ async fn replays_the_best_measured_complete_track_under_the_ceiling() {
         fetch(&client, url, "bytes=-8").await.1.as_ref(),
         &DATA[DATA.len() - 8..]
     );
+    let target = VideoPolicy::new(&json!({"max_height":1080}), &device).unwrap();
+    let supported = VideoPolicy::uncapped(&Value::Null, &device).unwrap();
+    let explicit = cache
+        .lookup(
+            "variants",
+            Replay::Video,
+            move |_, track| target.track_priority(track),
+            move |_, track| supported.track_priority(track).is_some(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit["video"]["format"], "software");
+    assert_eq!(explicit["video_heights"], json!([360, 480, 1080]));
+
     let software = cache
-        .lookup("variants", Replay::Video, priority(&device, false))
+        .lookup(
+            "variants",
+            Replay::Video,
+            priority(&device, false),
+            |_, _| false,
+        )
         .await
         .unwrap();
     assert_eq!(software["video"]["format"], "software");
@@ -1651,20 +1676,30 @@ async fn replays_the_best_measured_complete_track_under_the_ceiling() {
         {"name":"h264","status":"failed","hardware":true,"height":1080,"fps":60},
     ]);
     let smooth = cache
-        .lookup("variants", Replay::Video, priority(&device, true))
+        .lookup(
+            "variants",
+            Replay::Video,
+            priority(&device, true),
+            |_, _| false,
+        )
         .await
         .unwrap();
     assert_eq!(smooth["video"]["format"], "fast");
 
     device["tests"][1]["status"] = json!("passed");
     let full_rate = cache
-        .lookup("variants", Replay::Video, priority(&device, true))
+        .lookup(
+            "variants",
+            Replay::Video,
+            priority(&device, true),
+            |_, _| false,
+        )
         .await
         .unwrap();
     assert_eq!(full_rate["video"]["format"], "full-rate");
 
     let audio = cache
-        .lookup("variants", Replay::Audio, |_, _| Some(0))
+        .lookup("variants", Replay::Audio, |_, _| Some(0), |_, _| false)
         .await
         .unwrap();
     assert!(audio["video"].is_null());
@@ -1718,9 +1753,12 @@ async fn offline_replay_prioritizes_nominal_fps_without_exceeding_decode_limits(
     let replay = async |mode, device: &Value| {
         let policy = VideoPolicy::new(&Value::Null, device).unwrap();
         let hit = cache
-            .lookup("variants", mode, move |_, track| {
-                policy.track_priority(track)
-            })
+            .lookup(
+                "variants",
+                mode,
+                move |_, track| policy.track_priority(track),
+                |_, _| false,
+            )
             .await
             .unwrap();
         cache.release("variants").await;
@@ -1766,7 +1804,7 @@ async fn recovers_abandoned_and_truncated_files_and_forwards_on_disk_error() {
     let cache = fixture.open(&dir).await;
     assert!(
         cache
-            .lookup("id", Replay::Audio, |_, _| Some(0))
+            .lookup("id", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_none()
     );
@@ -1782,7 +1820,7 @@ async fn recovers_abandoned_and_truncated_files_and_forwards_on_disk_error() {
     writers_done(&cache).await;
     assert!(
         cache
-            .lookup("broken", Replay::Audio, |_, _| Some(0))
+            .lookup("broken", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_none()
     );
@@ -1802,7 +1840,7 @@ async fn seed_ranges(cache: &Cache, client: &reqwest::Client, url: &str, ranges:
 async fn wait_for_replay(cache: &Cache, id: &str, mode: Replay) -> Value {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            if let Some(media) = cache.lookup(id, mode, |_, _| Some(0)).await {
+            if let Some(media) = cache.lookup(id, mode, |_, _| Some(0), |_, _| false).await {
                 return media;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2729,7 +2767,7 @@ async fn release_without_eof_repairs_only_small_played_gaps() {
     assert_eq!(cache.stats().await["limit"], 0);
     assert!(
         cache
-            .lookup("one-gap", Replay::Audio, |_, _| Some(0))
+            .lookup("one-gap", Replay::Audio, |_, _| Some(0), |_, _| false)
             .await
             .is_none()
     );

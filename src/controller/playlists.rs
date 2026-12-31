@@ -6,7 +6,9 @@ use super::{
     remote::{Focus, vertical},
 };
 use crate::library::{
-    Library, operations::{PinnedClip, preferred_index}, set_resume, text,
+    Library,
+    operations::{PinnedClip, preferred_index},
+    set_resume, text,
 };
 
 fn tv_playlist_index(lib: &Library, key: &str) -> Option<usize> {
@@ -161,7 +163,9 @@ impl Controller {
     }
 
     pub(super) fn shuffle_playlist(&mut self, selector: &str, first: Option<&str>) -> bool {
-        self.lib.shuffle_playlist(selector, PinnedClip::Explicit(first)).expect("validated playlist")
+        self.lib
+            .shuffle_playlist(selector, PinnedClip::Explicit(first))
+            .expect("validated playlist")
     }
 
     pub(super) fn update_playlist_options(
@@ -171,7 +175,10 @@ impl Controller {
         limit: Option<u64>,
         reshuffle: Option<bool>,
     ) {
-        if self.lib.update_playlist_options(selector, repeat, limit, reshuffle) {
+        if self
+            .lib
+            .update_playlist_options(selector, repeat, limit, reshuffle)
+        {
             if self.lib.is_active(selector) {
                 self.prefetch = None;
                 self.prefetch_attempted = false;

@@ -2,7 +2,10 @@ use serde_json::{Map, Value, json};
 
 use super::{
     RpcError, RpcResult,
-    backend::{Snapshot, linux_only, number, preferred_subtitle, queue, same_tracks, text, youtube},
+    backend::{
+        Snapshot, linux_only, live_playback, number, preferred_subtitle, queue, same_tracks, text,
+        youtube,
+    },
 };
 
 pub(super) const VIDEO: u64 = 1;
@@ -159,8 +162,9 @@ impl<'a> View<'a> {
                 "repeat" => json!(self.repeat()),
                 // LineUp shuffles the queue once, not as a persistent virtual order.
                 "partymode" | "shuffled" | "canchangespeed" | "canmove" | "canzoom"
-                | "canrotate" | "live" => json!(false),
-                "canseek" => json!(self.duration() > 0.0),
+                | "canrotate" => json!(false),
+                "live" => json!(self.item().is_ok_and(live_playback)),
+                "canseek" => json!(self.duration() > 0.0 && !self.item().is_ok_and(live_playback)),
                 "canshuffle" => json!(self.queue().len() >= 2),
                 "canrepeat" => json!(true),
                 "currentaudiostream" => self.current_track(Track::Audio),
@@ -204,10 +208,8 @@ impl<'a> View<'a> {
                 tracks.iter().position(|track| track["id"] == staged)
             })
             .or_else(|| {
-                let (_, preferred) = preferred_subtitle(
-                    &self.0["settings"]["subtitle_preferences"],
-                    tracks.iter(),
-                )?;
+                let (_, preferred) =
+                    preferred_subtitle(&self.0["settings"]["subtitle_preferences"], tracks.iter())?;
                 tracks
                     .iter()
                     .position(|track| std::ptr::eq(track, preferred))
@@ -687,6 +689,17 @@ linux_only! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_window_is_not_a_seekable_recording() {
+        let state = Snapshot::from_json(json!({
+            "current":"clip", "playback_active":true,
+            "queue":[{"key":"clip", "youtube_live":true}],
+            "player":{"status":"playing", "duration":30}
+        }));
+        let props = View(&state).player_properties(&["live", "canseek"]).unwrap();
+        assert_eq!(props, json!({"live":true,"canseek":false}));
+    }
 
     #[test]
     fn translated_captions_keep_their_language_and_index_in_large_catalogs() {

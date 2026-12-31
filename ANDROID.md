@@ -4,7 +4,7 @@ The experimental Android app runs directly on ARMv7 and ARM64 devices with Andro
 
 ## Download and install
 
-1. Download [lineup-0.2.0-android.apk](https://github.com/pbasista/lineup/releases/download/v0.2.0/lineup-0.2.0-android.apk) from the [0.2.0 release](https://github.com/pbasista/lineup/releases/tag/v0.2.0). Both ARM architectures are in the same file.
+1. Download [lineup-0.2.1-android.apk](https://github.com/pbasista/lineup/releases/download/v0.2.1/lineup-0.2.1-android.apk) from the [0.2.1 release](https://github.com/pbasista/lineup/releases/tag/v0.2.1). Both ARM architectures are in the same file.
 2. Open the APK on the device. On a TV, use a file manager to open it from a USB drive. If prompted, allow that file manager or browser to install unknown apps. You can revoke this permission after installation.
 3. Select **Install**, then open **LineUp** from the launcher. On a phone or computer on the same network, scan the QR code or open the displayed address.
 
@@ -13,15 +13,15 @@ The experimental Android app runs directly on ARMv7 and ARM64 devices with Andro
 To install from a computer instead, download `SHA256SUMS` beside the APK and connect the device with [ADB](https://developer.android.com/tools/adb):
 
 ```sh
-grep -F '  lineup-0.2.0-android.apk' SHA256SUMS | sha256sum --check - &&
-  adb install -r lineup-0.2.0-android.apk
+grep -F '  lineup-0.2.1-android.apk' SHA256SUMS | sha256sum --check - &&
+  adb install -r lineup-0.2.1-android.apk
 ```
 
 **Updates:** install the newer release APK over the existing app to preserve data. Unlike Linux, Android updates its YouTube tools with the app. A local or CI debug build has a different signing key. Export your playlists before uninstalling a debug build: uninstalling erases the app’s data.
 
 ## Playback
 
-Paste a YouTube video or playlist link in the browser. The TV remote, Android media controls and touchscreen operate the same player. During playback, **Back** shows the controls, closes an open menu or hides the controls. Use **Home** to leave LineUp. Video pauses when you leave; audio-only playback can continue in the background.
+Paste a YouTube video, [live broadcast](GUIDE.md#live-cameras-and-broadcasts) or playlist link in the browser. The TV remote, Android media controls and touchscreen operate the same player. During playback, **Back** shows the controls, closes an open menu or hides the controls. Use **Home** to leave LineUp. Video pauses when you leave; audio-only playback can continue in the background.
 
 Android forwards remote keys; direct HDMI-CEC power and input switching are not available to ordinary apps. The foreground playback service starts when the app opens, not at boot.
 
@@ -31,7 +31,11 @@ For a link containing both a video and a playlist, choose the clip or the entire
 
 **OSD** shows the resolution and refresh rate Android reports for the controls. **Video** shows the selected stream’s resolution and frame rate. A TV can present video independently of the controls; frames per second are not a measurement of the panel’s refresh rate.
 
-In **Playback** or **Settings**, **Auto** prefers compatible HDR video. **SDR only** requests a standard dynamic range stream from YouTube. Choose **Frame rate** to prioritize smoother motion over resolution and HDR. For example, on a TV limited to 4K30, this favors 1080p60 over 4K30. At the same frame rate, **Auto** still prefers HDR.
+During YouTube playback, press **Back** and select **Video quality**. Under **Resolution**, choose an available limit or let LineUp prioritize resolution or frame rate. For example, on a TV limited to 4K30, **Frame rate** favors 1080p60 over 4K30.
+
+**Dynamic range** is independent. **Auto** prefers compatible HDR when available. **SDR only** requests a standard dynamic range stream. Both preferences are shared with the browser controller. A change can briefly interrupt playback while LineUp switches streams.
+
+**Lower quality than expected?** The TV and browser show the stream actually playing. If a higher-quality check fails or YouTube no longer offers a previously available quality, LineUp can play a lower-quality stream and show the reason. Stop and play the clip again to request a fresh check. A 24 fps upload, an SDR recording or a resolution limit you selected is not itself a playback failure.
 
 **Experimental D65 white-point correction** is off by default. It changes the mastering display white point sent to the decoder from (0.3127, 0.3127) to (0.3127, 0.3290) when those exact duplicate coordinates occur. It does not change the stored video, pixel values, brightness, transfer function or TV settings. Changing it during affected playback can briefly restart the decoder. It does not fix a TV applying SDR processing to HDR video. For comparison, you can [prepare an HEVC video track](#prepare-an-hevc-video-track).
 
@@ -45,9 +49,17 @@ After 85 seconds of inactivity on a TV, LineUp replaces a paused or idle picture
 
 For tunneled or UHD playback, the browser preview shows the controls over artwork marked **No live frame**. Other supported surfaces use a scaled image of the player. Previews never start a second video decoder.
 
+## YouTube playback errors
+
+**HTTP 302 before playback** is a redirect, not a refusal. YouTube can route one stream through several media servers. Earlier Android builds stopped after three requests, so three redirects followed by a valid response were reported as a failure. LineUp now follows up to ten redirects between HTTPS Google Video servers within the existing time limit. If a route loops or exceeds that limit, LineUp can try another stream or request fresh links. Sign-in requirements and rate limits are separate errors.
+
+**A transfer that stops partway through** has already passed the initial check. For a temporary read failure, the Android player can request the remaining bytes instead of starting over. A successful second download alone does not establish why the first connection failed.
+
+For diagnostics, run `adb logcat -s LineUpResolver:I LineUpHttp:I LineUpPlayback:W`. `max_redirects` is the longest redirect chain followed during stream verification. After an interrupted read, a `get-open` entry with `status=206` and a nonzero `range_start` indicates that the server accepted a partial request.
+
 ## Build and install
 
-On **x86-64 Linux with glibc**, the build can provision its own toolchain without Gradle, Android Studio or `sudo`. The host needs Bash, GNU core utilities, a host C compiler and linker, `curl` with trusted CA certificates, `tar`, `unzip`, `xz`, `flock`, `gpg`, `gpgv`, `readelf` and `rsvg-convert`. On Debian or Ubuntu, the corresponding packages include `build-essential ca-certificates curl unzip xz-utils util-linux gnupg binutils librsvg2-bin`.
+On **x86-64 Linux with glibc**, the build can provision its own toolchain without Gradle, Android Studio or `sudo`. The host needs Bash, GNU core utilities, a host C compiler and linker, `curl` with trusted CA certificates, `tar`, `unzip`, `xz`, `flock`, `gpg`, `gpgv`, `patch`, `readelf` and `rsvg-convert`. On Debian or Ubuntu, the corresponding packages include `build-essential ca-certificates curl unzip xz-utils util-linux gnupg patch binutils librsvg2-bin`.
 
 Read the [Android SDK License Agreement](https://developer.android.com/studio#terms). If you accept it, run this from the repository root:
 
@@ -120,6 +132,18 @@ On this Android 8 TV, hardware playback of short 3840×2160 test clips at 30 fps
 ## Earlier diagnostic probe: Philips 65OLED873
 
 **HDR color.** On TPM171E `107.001.143.000` (`OC/4718`), Android's stock player and LineUp both sent PQ to the VP9 decoder, but the Philips picture processor logged gamma and BT.709. The stock player also logged gamma for [VP9 HLG](https://www.youtube.com/watch?v=YP_1IIQuKUc). The same footage in HEVC Main10 switched the processor to PQ or HLG respectively. HEVC PQ still switched correctly without static mastering or light-level SEI. The controller’s HDR label describes the stream, not measured panel output.
+
+**Offline VP9 experiment.** The APK does not modify the TV. The [driver experiment](scripts/android/tpm171e/patch.py) accepts only the original `dtv_driver.ko` from this build and writes a separate file. It supplies the existing Philips picture processor with VP9 PQ/HLG and BT.2020 information, following the [decoder-to-display metadata model](https://github.com/TCLOpenSource/mt9653/blob/main/drivers/media/platform/mtk-pq/mt5870/mtk-pq-display/mtk_pq_display_b2r.c#L800-L829) on newer MediaTek platforms. No vendor binary is included.
+
+```sh
+cd scripts/android/tpm171e
+uv run --with pyelftools --with ziglang==0.14.1 patch.py stock.ko hdr.ko
+uv run --with pyelftools --with unicorn test_patch.py stock.ko hdr.ko
+```
+
+The tests run the stock and patched ARM code in an emulator, including the Philips HDR mode decision and BT.2020 status. They check PQ, HLG, SDR, same-size stream changes and HEVC priority when two decoders share an output. They cannot verify live timing, tone mapping or panel output.
+
+On OC/4718, Android loads `/dtv_driver.ko` from the boot ramdisk, not `/system/vendor`. The experimental file is not a firmware update. Do not unload the running display driver or overwrite a boot image. A backup alone does not establish that the TV can restore it after a failed boot.
 
 The TPM171E runs Android 8 (API 26), **32-bit ARMv7** on a quad-core MT5891 with Mali-T860. It reported 1.82 GiB RAM, a 192 MiB app heap and 6.1 GiB free storage. An ARM64-only APK would exclude it.
 

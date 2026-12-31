@@ -56,7 +56,7 @@ impl<'a, const N: usize> QueueCard<&'a str, N> {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| view.lang.tr("Untitled")),
-                    channel: source_channel(item, library::live(item), view.lang),
+                    channel: source_channel(item, view.lang),
                 })
             }),
         }
@@ -467,7 +467,6 @@ struct SceneTile {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Gallery {
-    count: usize,
     total: usize,
     focus: Option<u64>,
     has_art: bool,
@@ -483,20 +482,23 @@ impl Gallery {
         animate: bool,
         images: &mut ImageChanges,
     ) -> (Self, Option<(usize, Rect)>) {
-        let window = tv.scenes.window(animate);
-        let count = window.len();
-        let total = tv.scenes.len();
-        let art = gallery_art(count);
+        // mpv's bitmap planes sit above ASS. Leave covered slots clear so the
+        // queue or preview can use the right column without clipping artwork.
+        let show_scenes = view.drawer.closed() && queue_focus(view.tv, view.queue.len()).is_none();
         images[0] = Bitmap::picture_change(
             tv.images[0].as_ref(),
             tv.art.as_deref(),
-            art.inset(10),
+            GALLERY.inset(7),
             view,
         );
         let mut veil = None;
         let mut tiles = [None; SCENE_TILES];
+        let window = tv
+            .scenes
+            .window(animate)
+            .take(if show_scenes { SCENE_TILES } else { 0 });
         for (i, scene) in window.enumerate() {
-            let (thumbnail, _, _) = scene_regions(scene_card(count, i), count);
+            let (thumbnail, _) = scene_regions(scene_card(i));
             let picture = scene.picture.map(|picture| picture.as_ref());
             let pixels = picture.map(|picture| {
                 thumbnail
@@ -520,8 +522,7 @@ impl Gallery {
         }
         (
             Self {
-                count,
-                total,
+                total: tv.scenes.len(),
                 focus: view.tv["scene_focus"].as_u64(),
                 has_art: tv.art.is_some(),
                 tiles,
@@ -532,44 +533,13 @@ impl Gallery {
 
     pub(super) fn draw(self, body: &mut Ass, p: &Palette, lang: Language) {
         let Rect(x, y, w, h) = GALLERY;
-        let art = gallery_art(self.count);
-        let art_width = art.2;
-        let count = self.count;
-        let total = self.total;
-        let focus = self.focus;
-        if count > 0 {
-            body.text(
-                Rect(x + SCENE_COLUMN, y - 25, w - SCENE_COLUMN, 24),
-                18,
-                lang.tr("RECENT SCENES"),
-                p.muted,
-                0,
-            );
-            if focus.is_some() {
-                body.right(
-                    Rect(x + w - 110, y - 25, 110, 24),
-                    17,
-                    lang.tr("OK  Jump"),
-                    p.accent,
-                    0,
-                );
-            }
-        }
-        body.text(
-            Rect(x, y - 25, art_width, 24),
-            18,
-            lang.tr("ARTWORK"),
-            p.muted,
-            0,
-        );
-        if self.has_art {
-            body.rounded(art, PANEL_RADIUS, p.panel, 0);
-        } else {
+        body.rounded(GALLERY, PANEL_RADIUS, p.panel, 0);
+        if !self.has_art {
             Mode::Audio
                 .icon()
-                .draw(body, x + art_width / 2, y + h / 2 - 16, p.accent, 0);
+                .draw(body, x + w / 2, y + h / 2 - 16, p.accent, 0);
             body.aligned_text(
-                Rect(x, y + h / 2 + 9, art_width, 30),
+                Rect(x, y + h / 2 + 9, w, 30),
                 21,
                 lang.tr("No artwork available"),
                 p.muted,
@@ -579,42 +549,38 @@ impl Gallery {
         }
 
         for (i, scene) in self.tiles.iter().flatten().enumerate() {
-            if i == 0 && total > count {
-                let x = x + w + 9;
-                let thumb = (h as usize * count / total).max(20) as u32;
-                let top = (h - thumb) as usize * scene.index / (total - count);
-                body.rounded(Rect(x, y, 4, h), 2, p.rail, 0);
-                body.rounded(
-                    Rect(x, y + top as u32, 4, thumb),
-                    2,
-                    if focus.is_some() { p.accent } else { p.outline },
-                    0,
-                );
-            }
-            let card = scene_card(count, i);
-            let focused = focus == Some(scene.index as u64);
-            let (thumbnail, caption, index) = scene_regions(card, count);
+            let card = scene_card(i);
+            let focused = self.focus == Some(scene.index as u64);
+            let (thumbnail, caption) = scene_regions(card);
             body.rounded_outline(
                 card,
-                PANEL_RADIUS,
+                12,
                 if focused { p.accent_well } else { p.panel },
                 0,
                 focused.then_some(Stroke(3, p.accent)),
             );
-            body.fit_text(
+            body.aligned_text(
                 caption,
-                22,
+                20,
                 &Clock(scene.second).to_string(),
                 if focused { p.accent } else { p.text },
                 0,
+                Align::Center,
             );
-            let number = format!("{} / {total}", scene.index + 1);
-            if count > 1 {
-                body.fit_text(index, 17, &number, p.muted, 0);
-            } else {
-                body.right(index, 17, &number, p.muted, 0);
+            if focused {
+                body.right(
+                    Rect(AUDIO_DETAIL.0 + AUDIO_DETAIL.2 - 245, 314, 245, 26),
+                    18,
+                    &format!(
+                        "{} / {}   ·   {}",
+                        scene.index + 1,
+                        self.total,
+                        lang.tr("OK  Jump")
+                    ),
+                    p.accent,
+                    0,
+                );
             }
-
             if !scene.has_picture {
                 let Rect(x, y, w, h) = thumbnail;
                 Mode::Video
@@ -625,26 +591,11 @@ impl Gallery {
     }
 }
 
-fn gallery_art(count: usize) -> Rect {
-    let Rect(x, y, w, h) = GALLERY;
-    Rect(x, y, if count == 0 { w } else { ART_WIDTH }, h)
-}
-
-fn scene_regions(Rect(x, y, w, h): Rect, count: usize) -> (Rect, Rect, Rect) {
-    if count > 1 {
-        let top = y + (h - 48) / 2;
-        (
-            Rect(x + 10, y + 8, 140, h - 16),
-            Rect(x + 164, top, w - 174, 27),
-            Rect(x + 164, top + 26, w - 174, 22),
-        )
-    } else {
-        (
-            Rect(x + 10, y + 10, w - 20, h - 48),
-            Rect(x + 14, y + h - 31, w / 2 - 14, 27),
-            Rect(x + w / 2, y + h - 29, w / 2 - 14, 25),
-        )
-    }
+fn scene_regions(Rect(x, y, w, h): Rect) -> (Rect, Rect) {
+    (
+        Rect(x + 5, y + 5, w - 10, h - 35),
+        Rect(x + 5, y + h - 31, w - 10, 28),
+    )
 }
 
 #[derive(PartialEq, Eq)]
@@ -698,16 +649,25 @@ impl<'a> StillHud<&'a str> {
     ) -> Self {
         let tv = view.tv;
         let controls = matches!(drawer, StillDrawer::Controls | StillDrawer::Channel);
+        let picker = drawer == StillDrawer::Playlists;
         Self {
             canvas: view.canvas,
             theme: view.theme,
             drawer,
-            unavailable,
-            title: current.map_or_else(
-                || view.lang.tr("Camera snapshot"),
-                |i| text(&view.queue[i], "title"),
-            ),
-            warning: live_warning(view.state, true, view.lang),
+            unavailable: if picker { None } else { unavailable },
+            title: if picker {
+                ""
+            } else {
+                current.map_or_else(
+                    || view.lang.tr("Camera snapshot"),
+                    |i| text(&view.queue[i], "title"),
+                )
+            },
+            warning: if picker {
+                ""
+            } else {
+                live_warning(view.state, true, view.lang)
+            },
             playlist: controls.then(|| text(tv, "playlist_name")),
             extra: (drawer == StillDrawer::Controls).then(|| {
                 if queue_focus(tv, view.queue.len()).is_some() {
@@ -742,64 +702,34 @@ impl<'a> StillHud<&'a str> {
             lang,
         };
         let drawer = self.drawer;
+        if drawer == StillDrawer::Playlists {
+            body.background(p.background);
+            return body;
+        }
         let title = self.title;
         let warning = self.warning;
-        if self.unavailable.is_some() {
+        if let Some(unavailable) = self.unavailable {
             body.background(p.background);
-            if drawer != StillDrawer::Playlists {
-                for (y, h, size, label, color) in [
-                    (169, 30, 22, lang.tr("STILL PREVIEW  /  NOT LIVE"), p.accent),
-                    (212, 55, 40, title, p.text),
-                    (294, 42, 28, self.unavailable.unwrap_or_default(), p.text),
-                    (349, 33, 22, warning, p.muted),
-                ] {
-                    body.aligned_text(
-                        Rect(MARGIN, y, CONTENT, h),
-                        size,
-                        &fit(label, CONTENT, size),
-                        color,
-                        0,
-                        Align::Center,
-                    );
-                }
+            for (y, h, size, label, color) in [
+                (169, 30, 22, lang.tr("STILL PREVIEW  /  NOT LIVE"), p.accent),
+                (212, 55, 40, title, p.text),
+                (294, 42, 28, unavailable, p.text),
+                (349, 33, 22, warning, p.muted),
+            ] {
+                body.aligned_text(
+                    Rect(MARGIN, y, CONTENT, h),
+                    size,
+                    &fit(label, CONTENT, size),
+                    color,
+                    0,
+                    Align::Center,
+                );
             }
         }
         if let Some(y) = drawer.cutoff() {
             photo_footer(&mut body, y, p.background, 0);
         }
-        if drawer == StillDrawer::Playlists {
-            body.text(
-                Rect(MARGIN, 353, 535, 28),
-                18,
-                lang.tr("STILL PREVIEW  /  NOT LIVE"),
-                p.accent,
-                0,
-            );
-            let title_height = body.paragraph(Rect(MARGIN, 383, 535, 80), 34, 40, title, p.text, 0);
-            let y = 391 + title_height;
-            if self.unavailable.is_some() {
-                body.text(
-                    Rect(MARGIN, y, 535, 32),
-                    22,
-                    self.unavailable.unwrap_or_default(),
-                    p.text,
-                    0,
-                );
-            }
-            body.paragraph(
-                Rect(
-                    MARGIN,
-                    y + if self.unavailable.is_some() { 36 } else { 0 },
-                    535,
-                    54,
-                ),
-                20,
-                27,
-                warning,
-                p.muted,
-                0,
-            );
-        } else if drawer != StillDrawer::Hidden {
+        if drawer != StillDrawer::Hidden {
             active_playlist(
                 &mut body,
                 Rect(MARGIN, 514, 370, 34),
@@ -828,6 +758,9 @@ impl<'a> StillHud<&'a str> {
                 }
             }
             if let Some(buttons) = &self.buttons {
+                if let Some(action) = buttons.action(lang) {
+                    action_text(&mut body, STILL_ACTION, &action, overlay);
+                }
                 buttons.draw(&mut body, overlay);
             }
         }

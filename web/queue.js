@@ -1,5 +1,5 @@
 import { createContext, html, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
-import { cachedMediaFor, command } from './api.js';
+import { cachedMediaFor, command, isLiveItem } from './api.js';
 import { frameRate, join } from './capability.js';
 import { clipAction, useClipDrag, useClipMarquee } from './clip-gestures.js';
 import { ConfirmAction } from './confirm.js';
@@ -26,6 +26,16 @@ const normalize = (text) => text.trim().toLocaleLowerCase(locale);
 const integer = new Intl.NumberFormat(locale);
 const playCount = (count) => n('{count} play', '{count} plays', count);
 const playable = ({ status }) => status !== 'private' && status !== 'deleted' && status !== 'unavailable';
+
+export function hasPreviousClip(queue, current, repeat) {
+  if (!current) return false;
+  for (const clip of queue) {
+    if (clip.key === current) {
+      if (repeat !== 'all') return false;
+    } else if (playable(clip)) return true;
+  }
+  return false;
+}
 
 export function scrollListRow(viewport, row) {
   if (!row || !viewport.clientHeight) return;
@@ -724,22 +734,23 @@ export function OrderedItems({ items, current, revision, playlist, activePlaylis
   const rows = useMemo(() => visible.map((item) => {
     const { key, id } = item;
     const title = item.title || id;
-    const live = item.provider === 'live';
-    const editingStream = live && active && editing?.key === key;
+    const camera = item.provider === 'live';
+    const live = isLiveItem(item);
+    const editingStream = camera && active && editing?.key === key;
     const editorId = editingStream ? `clip-stream-${key}` : null;
     const coverage = !live && cacheCoverage && Object.hasOwn(cacheCoverage, id) ? cacheCoverage[id] : 'none';
     const media = cachedMediaFor(item, cacheDownloads);
     const isCurrent = nowKey === key;
     const isLast = !isCurrent && lastKey === key;
     const checked = selection.has(key);
-    const still = live && isCurrent && liveStill;
+    const still = camera && isCurrent && liveStill;
     const playing = isCurrent && status === 'playing' && !presenting;
     const start = item.start || 0;
     const resumable = !live && ((item.resume ?? start) !== start || (isCurrent && status === 'paused'));
     const playLabel = still ? (playing ? t('Pause snapshots for {title}', { title }) : t('Resume snapshots for {title}', { title }))
       : live ? t('Play {title} at the live edge', { title })
         : resumable ? t('Resume {title}', { title }) : t('Play {title}', { title });
-    const reconnect = live && isCurrent && status !== 'idle';
+    const reconnect = camera && isCurrent && status !== 'idle';
     const currentLabel = playing ? null : status === 'paused' ? (still ? t('Snapshots paused') : t('Paused')) : t('Current');
     const details = join(isCurrent ? currentLabel : isLast ? t('Last played') : clipStatuses[item.status] ?? item.status,
       item.channel, !live && item.duration > 0 && time(item.duration),
@@ -765,18 +776,17 @@ export function OrderedItems({ items, current, revision, playlist, activePlaylis
         </button>
         <div class="clip-stats">
           ${playing && html`<span class="tag clip-playing" aria-hidden="true">${t('playing')}</span>`}
-          ${live ? html`<${LiveBadge} still=${still} />` : html`
-            ${item.plays > 0 || countReset?.key === key ? html`<span class="clip-plays">
-              ${resetPlayCounts(key, !(item.plays > 0), title, playCount(item.plays || 0))}
-            </span>` : html`<small>${playCount(0)}</small>`}
-            ${isCurrent ? html`<${CurrentTrackProgress} ...${{ item, rewind }} />` : html`<${TrackProgress} ...${{ item, rewind }} position=${item.resume} />`}
-            ${(isCurrent || isLast) && trackRepeat && html`<small class="clip-repeat"><${Icon} name="repeat" />${trackRepeat}</small>`}
-          `}
+          ${live && html`<${LiveBadge} still=${still} />`}
+          ${!camera && (item.plays > 0 || countReset?.key === key ? html`<span class="clip-plays">
+            ${resetPlayCounts(key, !(item.plays > 0), title, playCount(item.plays || 0))}
+          </span>` : html`<small>${playCount(0)}</small>`)}
+          ${!live && (isCurrent ? html`<${CurrentTrackProgress} ...${{ item, rewind }} />` : html`<${TrackProgress} ...${{ item, rewind }} position=${item.resume} />`)}
+          ${!live && (isCurrent || isLast) && trackRepeat && html`<small class="clip-repeat"><${Icon} name="repeat" />${trackRepeat}</small>`}
         </div>
       </div>
       ${!live && html`<${CacheIcon} coverage=${coverage} label=${cacheLabels[coverage]} />`}
       <div class="clip-actions" role="group" aria-label=${t('Actions for {title}', { title })}>
-        ${live && html`<${IconButton} className="clip-stream-details" icon="link" label=${t('Edit live stream: {title}', { title })}
+        ${camera && html`<${IconButton} className="clip-stream-details" icon="link" label=${t('Edit live stream: {title}', { title })}
           aria-expanded=${editingStream} aria-controls=${editorId}
           onClick=${(event) => editingStream ? closeStream() : setEditing({ key, control: event.currentTarget })} />`}
         ${media && html`<${CachedDownload} ...${{ item, media }} />`}

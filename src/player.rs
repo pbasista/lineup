@@ -94,6 +94,11 @@ const V4L2_START_QUEUE_FRAMES: usize = 2;
 const SEEK_EVENT_GRACE: Duration = Duration::from_millis(300);
 const LIVE_HTTP_IO: &str =
     "protocol_whitelist=[http,https,tcp,tls,crypto],http_proxy=[],reconnect=0";
+const YOUTUBE_LIVE_HTTP_IO: &str = "protocol_whitelist=[http,tcp],http_proxy=[],reconnect=0";
+const YOUTUBE_LIVE_HTTP_DEMUX: &str = concat!(
+    "format_whitelist=[hls,mpegts,mov,aac],",
+    "live_start_index=-1,m3u8_hold_counters=4,fpsprobesize=2",
+);
 const LIVE_HTTP_DEMUX: &str = concat!(
     "format_whitelist=[hls,mpegts,mpeg,mpjpeg,mjpeg,mov,mp3,aac,ogg,flac,wav,flv,ac3,eac3,matroska,webm,webvtt],",
     "live_start_index=-1,m3u8_hold_counters=4,fpsprobesize=2",
@@ -952,7 +957,7 @@ struct Active {
 impl Active {
     fn new(load: Value) -> Self {
         let generation = load["generation"].as_u64().unwrap_or_default();
-        let position = if crate::library::live(&load["item"]) {
+        let position = if crate::library::live_playback(&load["item"]) {
             0.0
         } else {
             seconds(&load["start"])
@@ -995,11 +1000,15 @@ impl Active {
     }
 
     fn live(&self) -> bool {
-        crate::library::live(&self.load["item"])
+        crate::library::live_playback(&self.load["item"])
+    }
+
+    fn youtube_live(&self) -> bool {
+        self.load["item"]["youtube_live"] == true
     }
 
     fn live_video_limit(&self) -> u64 {
-        if self.live() && !self.audio_only() {
+        if crate::library::live(&self.load["item"]) && !self.audio_only() {
             self.load["live_max_pixels"].as_u64().unwrap_or_default()
         } else {
             0
@@ -1263,6 +1272,14 @@ impl Active {
             opts["demuxer-readahead-secs"] = json!("0.3");
             opts["demuxer-lavf-analyzeduration"] = json!("0.5");
             opts["demuxer-lavf-probesize"] = json!("256KiB");
+            if self.youtube_live() {
+                opts["demuxer-lavf-format"] = json!("hls");
+                opts["gapless-audio"] = json!("no");
+                opts["stream-lavf-o"] = json!(YOUTUBE_LIVE_HTTP_IO);
+                opts["demuxer-lavf-o"] =
+                    json!(format!("{YOUTUBE_LIVE_HTTP_IO},{YOUTUBE_LIVE_HTTP_DEMUX}"));
+                return Some(json!(["loadfile", source, "replace", -1, opts]));
+            }
             let rtsp = source.starts_with("rtsp://");
             let mut lavf = if rtsp {
                 opts["rtsp-transport"] = json!("tcp");
@@ -1791,14 +1808,17 @@ impl Session {
             self.gl_renderer.as_deref(),
             self.drm_yu12,
         );
-        let position = self.active.as_ref().map_or(0.0, Active::resume_position);
-        let duration = self
-            .prop("duration")
-            .as_f64()
-            .or_else(|| {
-                self.active.as_ref().filter(|play| !play.live())?.load["item"]["duration"].as_f64()
-            })
-            .unwrap_or_default();
+        let (position, duration) = if self.active.as_ref().is_some_and(Active::live) {
+            (0., 0.)
+        } else {
+            let position = self.active.as_ref().map_or(0.0, Active::resume_position);
+            let duration = self
+                .prop("duration")
+                .as_f64()
+                .or_else(|| self.active.as_ref()?.load["item"]["duration"].as_f64())
+                .unwrap_or_default();
+            (position, duration)
+        };
         let ao = if audio.is_null() && self.active.as_ref().is_some_and(Active::snapshot_audio) {
             &Value::Null
         } else {
@@ -2553,6 +2573,7 @@ impl Session {
                 let Some(mpv) = mpv.filter(|mpv| {
                     mpv.output != Output::Headless
                         && !active.audio_only()
+                        && !active.live()
                         && crate::library::youtube(&active.load["item"])
                 }) else {
                     subtitles::report(
@@ -3887,6 +3908,21 @@ mod tests {
             })
             .unwrap();
 
+        for (paused, action, status) in [(true, "}Play", "paused"), (false, "}Pause", "playing")] {
+            let before = mpv.serial;
+            session
+                .controls(json!({"op":"pause","paused":paused}), Some(&mut mpv), &tx)
+                .await
+                .unwrap();
+            let commands = read_mpv_commands(&mut ipc, mpv.serial - before).await;
+            assert!(commands.iter().any(|command| {
+                command["data"]
+                    .as_str()
+                    .is_some_and(|ass| ass.lines().any(|line| line.ends_with(action)))
+            }));
+            assert_eq!(rx.try_recv().unwrap()["player"]["status"], status);
+        }
+
         let before = mpv.serial;
         session.active.as_mut().unwrap().position = 30.0;
         view["player"]["position"] = json!(30.0);
@@ -3910,21 +3946,6 @@ mod tests {
                 .as_str()
                 .is_some_and(|ass| ass.contains("A different queued video"))
         }));
-
-        for (paused, label, status) in [(true, "Paused", "paused"), (false, "Playing", "playing")] {
-            let before = mpv.serial;
-            session
-                .controls(json!({"op":"pause","paused":paused}), Some(&mut mpv), &tx)
-                .await
-                .unwrap();
-            let commands = read_mpv_commands(&mut ipc, mpv.serial - before).await;
-            assert!(commands.iter().any(|command| {
-                command["data"]
-                    .as_str()
-                    .is_some_and(|ass| ass.contains(label))
-            }));
-            assert_eq!(rx.try_recv().unwrap()["player"]["status"], status);
-        }
 
         view["tv"]["interacting"] = json!(false);
         view["tv"]["visible"] = json!(false);
@@ -5817,6 +5838,32 @@ mod tests {
             json!({"event":"end","generation":9})
         );
         assert_eq!(session.status(), "idle");
+    }
+
+    #[test]
+    fn youtube_live_mpv_opens_one_relay_source_without_a_vod_timeline() {
+        let source = "http://127.0.0.1:9911/opaque.m3u8";
+        for audio_only in [false, true] {
+            let active = Active::new(json!({
+                "video": (!audio_only).then_some(source),
+                "audio": audio_only.then_some(source),
+                "start": 60.,
+                "item": {"id":"abcdefghijk", "youtube_live":true},
+                "live_max_pixels": 12,
+            }));
+            assert_eq!(active.position, 0.);
+            let command = active.command(&Output::X11, &Value::Null).unwrap();
+            assert_eq!(command[1], source);
+            let options = &command[4];
+            assert_eq!(options["demuxer-lavf-format"], "hls");
+            assert_eq!(options["vid"], if audio_only { "no" } else { "auto" });
+            assert_eq!(options["cache"], "no");
+            assert_eq!(options["demuxer-seekable-cache"], "no");
+            assert_eq!(options["keep-open"], "no");
+            assert!(options.get("start").is_none());
+            assert!(options.get("audio-files-append").is_none());
+            assert!(options.get("vd-lavc-o").is_none());
+        }
     }
 
     #[tokio::test]

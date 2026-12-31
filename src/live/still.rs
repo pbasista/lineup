@@ -8,8 +8,8 @@ use tokio::{
     time::timeout,
 };
 
-use super::jpeg::jpeg_decoder;
 pub(crate) use super::jpeg::decode_jpeg;
+use super::jpeg::jpeg_decoder;
 
 const MAX_JPEG: usize = 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -49,7 +49,9 @@ impl Source {
     pub(crate) async fn capture(&mut self, item: Value) -> Option<Bytes> {
         if matches!(self, Self::Auto) {
             let discover = async {
-                let url = super::stream::camera(item["stream_url"].as_str()?).await.ok()?;
+                let url = super::stream::camera(item["stream_url"].as_str()?)
+                    .await
+                    .ok()?;
                 super::onvif::discover(&url).await
             };
             *self = match timeout(Duration::from_secs(4), discover).await {

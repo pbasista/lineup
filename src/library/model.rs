@@ -186,11 +186,20 @@ pub(crate) fn live(item: &Value) -> bool {
     item["provider"] == "live"
 }
 
+// A YouTube broadcast keeps its video ID for sharing and later archive playback.
+// Only the live provider owns camera credentials and editable stream URLs.
+pub(crate) fn live_playback(item: &Value) -> bool {
+    live(item) || item["youtube_live"] == true
+}
+
 pub(crate) fn available(item: &Value) -> bool {
     !matches!(text(item, "status"), "private" | "deleted" | "unavailable")
 }
 
 pub(crate) fn resume(item: &Value) -> f64 {
+    if live_playback(item) {
+        return 0.;
+    }
     item["resume"]
         .as_f64()
         .unwrap_or_else(|| number(item, "start"))
@@ -555,7 +564,7 @@ impl Library {
 }
 
 pub(crate) fn set_resume(item: &mut Value, position: f64) -> bool {
-    if live(item) || position == number(item, "start") {
+    if live_playback(item) || position == number(item, "start") {
         item.as_object_mut().unwrap().remove("resume").is_some()
     } else if item["resume"].as_f64() != Some(position) {
         item["resume"] = json!(position);

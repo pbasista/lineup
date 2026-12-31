@@ -229,8 +229,9 @@ impl Skips {
 
     fn advance(&mut self, position: f64) -> Option<f64> {
         let ranges = &self.ranges;
-        self.play
-            .advance(position, 1., |position| ranges.iter().copied().find(|r| r.contains(position)))
+        self.play.advance(position, 1., |position| {
+            ranges.iter().copied().find(|r| r.contains(position))
+        })
     }
 }
 

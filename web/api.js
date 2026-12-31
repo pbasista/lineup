@@ -1,7 +1,7 @@
 import { useEffect, useState } from './vendor/preact-htm.module.js';
 import { message, t } from './i18n.js';
 
-/** @typedef {{key: string, id: string, title?: string, channel?: string, duration?: number, thumbnail?: string, start?: number, resume?: number, plays?: number, status?: string, local?: boolean, provider?: string, album?: string}} Item */
+/** @typedef {{key: string, id: string, title?: string, channel?: string, duration?: number, thumbnail?: string, start?: number, resume?: number, plays?: number, status?: string, local?: boolean, provider?: string, album?: string, youtube_live?: boolean}} Item */
 /** @typedef {{key: string, name: string, items: Item[]}} Playlist */
 /** @typedef {{kind: 'audio'|'video', height: number, fps: number, bytes: number, codec: string}} CachedMedia */
 /** @typedef {{label:string, client:string, at:number, change_id:string}} Change */
@@ -154,9 +154,14 @@ export function downloadUrl(target, key, mode) {
   return `./api/download?${query}`;
 }
 
+/** @param {Item|undefined} item */
+export function isLiveItem(item) {
+  return item?.provider === 'live' || item?.youtube_live === true;
+}
+
 /** @param {Item|undefined} item @param {Snapshot['cache_downloads']} downloads */
 export function cachedMediaFor(item, downloads) {
-  return item && !item.local && item.provider !== 'immich' && item.provider !== 'live'
+  return item && !item.local && item.provider !== 'immich' && !isLiveItem(item)
     && downloads && Object.hasOwn(downloads, item.id) ? downloads[item.id] : undefined;
 }
 

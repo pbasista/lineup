@@ -4,11 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashSet,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 use crate::{
     immich::{Photos, api::valid_id},
@@ -18,7 +14,8 @@ use crate::{
 pub use model::{Clips, LIMIT, Library, Playback, Playlist, entry, key, number, text};
 use model::{DEFAULT_PLAYLIST, portability};
 pub(crate) use model::{
-    MAX_PLAYLISTS, PublicItem, available, history, live, operations, order, resume, set_resume,
+    MAX_PLAYLISTS, PublicItem, available, history, live, live_playback, operations, order, resume,
+    set_resume,
 };
 
 pub(crate) fn defaults() -> Value {
@@ -273,38 +270,52 @@ impl Library {
         Ok(())
     }
     pub fn export(&self, k: &str, m3u: bool) -> Result<String> {
-        portability::export(self, k, m3u, youtube, crate::source::video_id, immich_reference)
+        portability::export(
+            self,
+            k,
+            m3u,
+            youtube,
+            crate::source::video_id,
+            immich_reference,
+        )
     }
 
     pub fn import(&mut self, data: &str, confirm: bool, trusted_photos: &Value) -> Result<Value> {
-        portability::import(self, data, confirm, trusted_photos, portability::ImportReaders {
-            youtube: |item, start| {
-                let id = text(item, "id");
-                if !crate::source::video_id(id)
-                    || !(item["provider"].is_null() || item["provider"] == "youtube")
-                {
-                    return None;
-                }
-                let mut clip = entry(id, start);
-                let title = text(item, "title");
-                if !title.is_empty() {
-                    clip["title"] = json!(title.chars().take(400).collect::<String>());
-                }
-                Some(clip)
+        portability::import(
+            self,
+            data,
+            confirm,
+            trusted_photos,
+            portability::ImportReaders {
+                youtube: |item, start| {
+                    let id = text(item, "id");
+                    if !crate::source::video_id(id)
+                        || !(item["provider"].is_null() || item["provider"] == "youtube")
+                    {
+                        return None;
+                    }
+                    let mut clip = entry(id, start);
+                    let title = text(item, "title");
+                    if !title.is_empty() {
+                        clip["title"] = json!(title.chars().take(400).collect::<String>());
+                    }
+                    Some(clip)
+                },
+                link: |line| {
+                    let parsed = crate::source::parse(line, false)?;
+                    Ok((parsed["list"] != true)
+                        .then(|| entry(text(&parsed, "id"), number(&parsed, "start"))))
+                },
+                immich_reference,
+                immich: |asset, trusted, start| {
+                    let mut item = immich_item(asset, text(trusted, "scope"));
+                    item["start"] = json!(start);
+                    item
+                },
+                preserve_still_seconds: |_, seconds| seconds != crate::live::DEFAULT_STILL_SECONDS,
+                limit_to_capacity: false,
             },
-            link: |line| {
-                let parsed = crate::source::parse(line, false)?;
-                Ok((parsed["list"] != true).then(|| entry(text(&parsed, "id"), number(&parsed, "start"))))
-            },
-            immich_reference,
-            immich: |asset, trusted, start| {
-                let mut item = immich_item(asset, text(trusted, "scope"));
-                item["start"] = json!(start);
-                item
-            },
-            preserve_still_seconds: |_, seconds| seconds != crate::live::DEFAULT_STILL_SECONDS,
-            limit_to_capacity: false,
-        })
+        )
     }
 }
 
@@ -312,6 +323,20 @@ impl Library {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn broadcasts_ignore_saved_offsets_without_losing_youtube_identity() {
+        let mut clip = json!({"id":"abcdefghijk","start":12,"resume":34,"youtube_live":true});
+        assert!(youtube(&clip));
+        assert!(!live(&clip));
+        assert_eq!(resume(&clip), 0.);
+        assert!(set_resume(&mut clip, 90.));
+        assert!(clip.get("resume").is_none());
+        clip["youtube_live"] = false.into();
+        assert_eq!(resume(&clip), 12.);
+        assert!(set_resume(&mut clip, 42.));
+        assert_eq!(resume(&clip), 42.);
+    }
 
     #[test]
     fn live_credentials_are_redacted_from_public_views_and_playback_never_resumes() {
@@ -787,7 +812,11 @@ mod tests {
 
         let (store, mut lib, _) = Store::open(&db).unwrap();
         assert_eq!(lib.settings["sleep_seconds"], 0);
-        for seconds in [json!(-1), json!(1.5), json!(crate::settings::MAX_SLEEP_SECONDS + 1)] {
+        for seconds in [
+            json!(-1),
+            json!(1.5),
+            json!(crate::settings::MAX_SLEEP_SECONDS + 1),
+        ] {
             assert!(lib.configure(&json!({"sleep_seconds":seconds})).is_err());
         }
         lib.configure(&json!({"sleep_seconds":1})).unwrap();

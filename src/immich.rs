@@ -418,7 +418,10 @@ struct Access {
 
 impl Access {
     fn permit(&self, inventory: &Inventory) -> AssetPermit {
-        AssetPermit { scope: self.revoked.clone(), inventory: inventory.revoked.clone() }
+        AssetPermit {
+            scope: self.revoked.clone(),
+            inventory: inventory.revoked.clone(),
+        }
     }
 }
 
@@ -694,9 +697,15 @@ impl Photos {
     ) {
         let commands = commands.downgrade();
         let observer = move |changed, epoch| {
-            let Some(commands) = commands.upgrade() else { return };
+            let Some(commands) = commands.upgrade() else {
+                return;
+            };
             let (respond, _) = oneshot::channel();
-            let op = if changed { "photos_changed" } else { "photos_status" };
+            let op = if changed {
+                "photos_changed"
+            } else {
+                "photos_status"
+            };
             let command = (json!({"op":op, "epoch":epoch}).into(), respond);
             if let Err(mpsc::error::TrySendError::Full(command)) = commands.try_send(command)
                 && changed
@@ -1765,11 +1774,20 @@ impl Photos {
     }
 
     pub(crate) async fn image(&self, album: &str, id: &str, preview: bool) -> Result<Bytes> {
-        self.image_rendition(album, id, preview, |bytes, _, _| bytes).await
+        self.image_rendition(album, id, preview, |bytes, _, _| bytes)
+            .await
     }
 
-    pub(crate) async fn leased_image(&self, album: &str, id: &str, preview: bool) -> Result<(Bytes, AssetPermit)> {
-        self.image_rendition(album, id, preview, |bytes, access, inventory| (bytes, access.permit(inventory))).await
+    pub(crate) async fn leased_image(
+        &self,
+        album: &str,
+        id: &str,
+        preview: bool,
+    ) -> Result<(Bytes, AssetPermit)> {
+        self.image_rendition(album, id, preview, |bytes, access, inventory| {
+            (bytes, access.permit(inventory))
+        })
+        .await
     }
 
     async fn image_rendition<T>(
@@ -1786,7 +1804,9 @@ impl Photos {
         let inventory = self.inventory(&access, album).await?;
         let asset = inventory.get(id).ok_or(Error::Missing)?;
         let prefix = asset_prefix(&album_prefix(&access.scope, album), asset);
-        let image = self.get_image(&access, &inventory, asset, &prefix, preview, false).await?;
+        let image = self
+            .get_image(&access, &inventory, asset, &prefix, preview, false)
+            .await?;
         Ok(loaded(image, &access, &inventory))
     }
 
@@ -1866,7 +1886,10 @@ impl Photos {
             return Err(Error::Changed.into());
         }
         let inventory = self.inventory(&access, album).await?;
-        if !inventory.get(id).is_some_and(|asset| asset["type"] == "video") {
+        if !inventory
+            .get(id)
+            .is_some_and(|asset| asset["type"] == "video")
+        {
             return Err(Error::Missing.into());
         }
         self.pinned(&access, album)?;
@@ -2062,7 +2085,14 @@ impl Photos {
     pub(crate) async fn clear_photo_cache(&self) -> Result<()> {
         self.clear_offline().await?;
         let _gate = self.inner.cache_gate.lock().await;
-        let store = self.inner.state.lock().unwrap().store.clone().ok_or(Error::Setup)?;
+        let store = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .clone()
+            .ok_or(Error::Setup)?;
         store.remove_prefix("").await
     }
 
@@ -2661,7 +2691,10 @@ mod tests {
             .await
             .unwrap();
         let assets = photos.assets(ALBUM, 0, 1, None).await.unwrap();
-        let staged = photos.asset_permit(photos.epoch(), &assets["items"][0]).await.unwrap();
+        let staged = photos
+            .asset_permit(photos.epoch(), &assets["items"][0])
+            .await
+            .unwrap();
         mock.pause_image.store(true, Ordering::Relaxed);
         let pending = tokio::spawn({
             let photos = photos.clone();
@@ -2707,7 +2740,10 @@ mod tests {
             .unwrap()
             .to_owned();
         let assets = photos.assets(ALBUM, 0, 1, None).await.unwrap();
-        let staged = photos.asset_permit(photos.epoch(), &assets["items"][0]).await.unwrap();
+        let staged = photos
+            .asset_permit(photos.epoch(), &assets["items"][0])
+            .await
+            .unwrap();
         mock.pause_image.store(true, Ordering::Relaxed);
         let pending = tokio::spawn({
             let photos = photos.clone();

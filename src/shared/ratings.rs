@@ -159,7 +159,8 @@ impl Cache {
             self.entries.remove(index);
         }
         // Android can stop and restart its Tokio runtime without exiting the process.
-        self.pending.retain(|_, pending| pending.has_changed().is_ok());
+        self.pending
+            .retain(|_, pending| pending.has_changed().is_ok());
         if let Some(pending) = self.pending.get(id) {
             return Ok(Lookup::Wait(pending.clone()));
         }
@@ -207,7 +208,11 @@ impl Cache {
 
 pub(super) type Error = (StatusCode, &'static str);
 
-pub(super) fn current_id<'a>(current: &Value, queue: &'a Value, key: &str) -> Result<&'a str, Error> {
+pub(super) fn current_id<'a>(
+    current: &Value,
+    queue: &'a Value,
+    key: &str,
+) -> Result<&'a str, Error> {
     if current.as_str() != Some(key) {
         return Err((
             StatusCode::CONFLICT,

@@ -1253,11 +1253,7 @@ impl Drop for Server {
     }
 }
 
-pub(crate) async fn serve(
-    dir: &Path,
-    ip: Ipv4Addr,
-    web: Web,
-) -> anyhow::Result<(String, Server)> {
+pub(crate) async fn serve(dir: &Path, ip: Ipv4Addr, web: Web) -> anyhow::Result<(String, Server)> {
     anyhow::ensure!(
         ip.is_private() || ip.is_loopback(),
         "Choose a private LAN address"

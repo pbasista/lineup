@@ -35,7 +35,6 @@ const MAX_ENTRIES: usize = 384;
 const PREVIEW_FRESH_MS: i64 = 5 * 60_000;
 const PREVIEW_RETRY_MS: i64 = 30_000;
 const PREVIEW_QUEUE_MS: i64 = 6_000;
-const FULL_RETRY_MS: i64 = 120_000;
 const SPONSOR_POLLS: u8 = 20;
 const SPONSOR_DELAY: Duration = Duration::from_millis(250);
 const STARTUP_LIMIT: Duration = Duration::from_secs(40);
@@ -718,19 +717,23 @@ impl Service {
             None
         };
         let denied = cache.denied(supplied, saved);
+        // Rechecking a degraded preload must also bypass the worker's recent
+        // inventories. Unlike renewal of a rejected URL, this still permits
+        // retaining an unexpired, better stream if the new check fares worse.
+        let retry_degraded = spec.mode != Mode::Audio && saved.is_some_and(cache::degraded_quality);
+        let observed_video = cache.observed_video(disk.as_ref(), &spec);
         self.work.push(spec.priority, move |service, work| {
             if service.cancelled(Some(delivery.cancel())) { return; }
             let renew = spec.refresh || denied.is_some();
             let result = if let Some(caps) = service.caps() {
-                let mut request = json!({ "op": "resolve", "id": spec.id, "mode": spec.mode.wire(), "refresh": renew, "caps": *caps });
-                if spec.mode == Mode::Sdr {
-                    for key in ["hdr10", "hlg", "dolby", "hdr10plus"] { request["caps"][key] = json!(false); }
-                }
+                let mut request = json!({ "op": "resolve", "id": spec.id, "mode": spec.mode.wire(),
+                    "refresh": renew || retry_degraded, "caps": *caps, "prefer_sdr": spec.mode == Mode::Sdr });
                 spec.policy.apply(&mut request);
+                if let Some(video) = observed_video { request["observedVideo"] = video; }
                 let quality = format!("{}-{}{}", spec.id, spec.mode.cache(), spec.policy.key);
                 if spec.probe_hdr {
                     request["probeHdr"] = json!(true);
-                } else if (!spec.refresh || denied.is_some()) && work.cooling_down(&quality) {
+                } else if !retry_degraded && (!spec.refresh || denied.is_some()) && work.cooling_down(&quality) {
                     request["skipFull"] = json!(true);
                 }
                 if let Some(denied) = denied { request["rejected"] = Value::Array(denied); }
@@ -781,13 +784,14 @@ impl Service {
         };
         let downgrade = token(str_at(&result, "qualityDowngrade"));
         if video {
+            let notice = token(str_at(&result, "qualityNotice"));
             let range = match str_at(&result, "hdrType") {
                 hdr @ ("hdr10" | "hlg") => hdr,
                 _ if bool_at(&result, "hdr") => "hdr",
                 _ => "sdr",
             };
             info(format_args!(
-                "request={purpose} selected={source} layout={layout} video={}x{}@{:?} codec={} range={range} quality={downgrade}",
+                "request={purpose} selected={source} layout={layout} video={}x{}@{:?} codec={} range={range} quality={downgrade} quality_notice={notice}",
                 cache::width(&result),
                 i64_at(&result, "height"),
                 f64_at(&result, "fps")
@@ -1159,27 +1163,20 @@ impl Work {
     }
 
     fn note_full(&mut self, key: String, result: &Value, timing: Option<&Value>) {
-        if timing
-            .and_then(|timing| timing.get("full"))
-            .and_then(Value::as_i64)
-            .unwrap_or(-1)
-            < 0
+        let checked = timing.is_some_and(|timing| timing.get("full").is_some());
+        if timing.is_some_and(|timing| timing["fullOutcome"] == "inventory-limited")
+            && result["qualityDowngrade"] == "inventory-limited"
+            && !cache::degraded_quality(result)
         {
-            return;
-        }
-        let downgrade = str_at(result, "qualityDowngrade");
-        if downgrade.is_empty()
-            && !bool_at(result, "audioFallback")
-            && (result.get("error").is_none() || result["errorKind"] == "access")
+            // Only a completed inventory without evidence of better video
+            // justifies skipping full extraction for this item and policy.
+            self.retries
+                .insert(key, elapsed_ms() + cache::INVENTORY_FRESH_MS, false);
+        } else if checked
+            || !str_at(result, "qualityNotice").is_empty()
+            || (result.get("error").is_none() && str_at(result, "qualityDowngrade").is_empty())
         {
             self.retries.remove(&key);
-        } else {
-            let wait = if downgrade == "inventory-limited" {
-                cache::INVENTORY_FRESH_MS
-            } else {
-                FULL_RETRY_MS
-            };
-            self.retries.insert(key, elapsed_ms() + wait, false);
         }
     }
 }
@@ -1306,6 +1303,9 @@ impl fmt::Display for PhaseTimings<'_> {
         phase!("fresh");
         phase!("full");
         phase!("recovery");
+        if let Some(redirects) = timing["maxRedirects"].as_u64().filter(|n| *n > 0) {
+            write!(out, " max_redirects={redirects}")?;
+        }
         write!(
             out,
             " playlist_ms={} preview_ms={} fast_availability={} full_solver_runs={} profile={} audio_profile={} fallback={} worker_ms={}",
@@ -1363,6 +1363,7 @@ fn token(value: &str) -> &str {
         | "cooldown"
         | "audio-track-unavailable"
         | "inventory-limited"
+        | "limited"
         | "full-timeout"
         | "full-solver"
         | "full-network"
@@ -1377,17 +1378,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn weaker_inventory_with_quality_evidence_does_not_set_a_full_extraction_cooldown() {
+        let mut work = Work::default();
+        let timing = json!({"full":10,"fullOutcome":"inventory-limited"});
+        let mut result = json!({"qualityDowngrade":"inventory-limited"});
+        work.note_full("video".into(), &result, Some(&timing));
+        assert!(work.cooling_down("video"));
+
+        result["qualityNotice"] = "limited".into();
+        work.note_full("video".into(), &result, Some(&timing));
+        assert!(!work.cooling_down("video"));
+    }
+
+    #[test]
     fn timing_separates_extraction_denial_from_media_failure_without_logging_worker_text() {
         let timing = json!({
             "fastOutcome":"rate", "fastExtractStatus":429, "fastExtractWarning":"client-sign-in",
             "fullOutcome":"selected", "fullVideoHead":403, "fullVideoHeadLast":200, "fullVideoHeadCount":2,
             "fullExtractWarning":"https://example.test/secret", "freshExtractStatus":123456,
+            "maxRedirects":3,
         });
         let log = PhaseTimings(Some(&timing)).to_string();
-        assert!(
-            log.contains("fast_outcome=rate fast_extract_status=429 fast_extract_warning=client-sign-in")
-        );
+        assert!(log.contains(
+            "fast_outcome=rate fast_extract_status=429 fast_extract_warning=client-sign-in"
+        ));
         assert!(log.contains("head_full=403/0 full_outcome=selected head_full_last=200/0"));
+        assert!(log.contains(" max_redirects=3 "));
         assert!(!log.contains("secret") && !log.contains("123456"));
     }
 }

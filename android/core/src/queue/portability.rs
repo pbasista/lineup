@@ -1,10 +1,16 @@
 use super::*;
-use crate::{library_model::{entry, portability as exchange}, live as camera};
+use crate::{
+    library_model::{entry, portability as exchange},
+    live as camera,
+};
 
 impl Queue {
     pub(super) fn export(&self, command: &Value) -> Result<String> {
         let format = required(command, "format")?;
-        ensure!(matches!(format, "json" | "m3u"), "Choose json or m3u export");
+        ensure!(
+            matches!(format, "json" | "m3u"),
+            "Choose json or m3u export"
+        );
         exchange::export(
             &self.library,
             text(command, "key"),
@@ -16,9 +22,11 @@ impl Queue {
     }
 
     pub(super) fn import_text(&mut self, command: &Value, effects: &mut Effects) -> Result<()> {
-        let data = exchange::import_text(command["text"]
-            .as_str()
-            .context("Supply a JSON or M3U playlist document")?);
+        let data = exchange::import_text(
+            command["text"]
+                .as_str()
+                .context("Supply a JSON or M3U playlist document")?,
+        );
         ensure!(data.len() <= 2 * 1024 * 1024, "Import too large");
         let confirm = flag(command, "confirm")?;
         effects.receipt = Some(exchange::import(
@@ -42,14 +50,15 @@ impl Queue {
                 },
                 immich_reference,
                 immich: |asset, trusted, start| {
-                    let (album, id) = (text(asset,"album"), text(asset,"id"));
+                    let (album, id) = (text(asset, "album"), text(asset, "id"));
                     json!({"provider":"immich","key":key(),"id":id,"album":album,
                         "scope":trusted["scope"],"title":title(text(asset,"title"),"Immich video",400),
                         "channel":"Immich","duration":number(asset,"duration"),"start":start,"status":"queued",
                         "thumbnail":format!("/api/photos/image/{album}/{id}")})
                 },
                 preserve_still_seconds: |item, seconds| {
-                    item.get("still_seconds").is_some() && camera::validate_still_seconds(seconds).is_ok()
+                    item.get("still_seconds").is_some()
+                        && camera::validate_still_seconds(seconds).is_ok()
                 },
                 limit_to_capacity: true,
             },

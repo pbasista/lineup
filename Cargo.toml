@@ -1,6 +1,6 @@
 [package]
 name = "lineup"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "EUPL-1.2"
 description = "LineUp — a browser-controlled media player for Linux and Android on a trusted LAN"

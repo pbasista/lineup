@@ -28,7 +28,7 @@ With systemd, LineUp starts immediately and at each boot. Otherwise, run the sta
 
 Android support is experimental. One APK supports Android TV, phones and tablets running Android 8 or later on ARMv7 or ARM64. No separate computer is needed for playback.
 
-1. Download [lineup-0.2.0-android.apk](https://github.com/pbasista/lineup/releases/download/v0.2.0/lineup-0.2.0-android.apk). On a TV, you can copy it to a USB drive.
+1. Download [lineup-0.2.1-android.apk](https://github.com/pbasista/lineup/releases/download/v0.2.1/lineup-0.2.1-android.apk). On a TV, you can copy it to a USB drive.
 2. Open the APK on the device, allow installation from that source if prompted, then select **Install**.
 3. Open **LineUp** from the launcher. Use the TV remote or touch controls during playback.
 

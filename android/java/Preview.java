@@ -244,7 +244,7 @@ final class Preview {
             if (group != null) c.translate(child.getX(), child.getY());
             if (overlay != null) {
                 overlay.drawPreview(c);
-                request.badgeInset = (child.getY() + overlay.warningBottom()) * request.scaleY;
+                request.badgeInset = (child.getY() + overlay.topOverlayBottom()) * request.scaleY;
             } else if (photo != null) {
                 // HWUI bitmaps cannot be replayed into the preview's software raster.
                 photo.drawPreview(c);

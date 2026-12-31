@@ -77,6 +77,13 @@ impl Options {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionOffset {
+    Snapshot,
+    Explicit,
+    Resume,
+}
+
 pub(super) struct Action {
     summary: Value,
     lists: Vec<(String, Pair<Option<ListVersion>>)>,
@@ -86,6 +93,7 @@ pub(super) struct Action {
     settings: Pair<Map<String, Value>>,
     fields: Vec<(String, &'static str, Pair<Value>)>,
     selection: Option<Pair<Selection>>,
+    selection_offset: SelectionOffset,
     weight: usize,
 }
 
@@ -105,7 +113,7 @@ impl Entry for Action {
 pub(super) struct Capture {
     label: &'static str,
     selection: Selection,
-    offset: bool,
+    selection_offset: SelectionOffset,
     lists: Vec<(String, Option<ListVersion>)>,
     stash: HashMap<String, Value>,
     before_playlists: Option<HashSet<String>>,
@@ -120,7 +128,7 @@ impl Capture {
         Self {
             label,
             selection: Selection::read(queue),
-            offset: false,
+            selection_offset: SelectionOffset::Snapshot,
             lists: Vec::new(),
             stash: HashMap::new(),
             before_playlists: None,
@@ -338,19 +346,28 @@ impl Capture {
                     .insert(field.to_owned(), library.settings[field].clone());
             }
             "play" | "playlist_play" | "previous" | "next" | "seek" => {
-                capture.offset = matches!(op, "previous" | "seek") || command["restart"] == true;
+                capture.selection_offset = match op {
+                    "previous" | "next" => SelectionOffset::Resume,
+                    "seek" => SelectionOffset::Explicit,
+                    _ if command["restart"] == true => SelectionOffset::Explicit,
+                    _ => SelectionOffset::Snapshot,
+                };
                 let target = if matches!(op, "play" | "playlist_play") {
                     list
                 } else {
                     active
                 };
                 capture.options(queue, target);
-                if op == "next"
-                    && queue
-                        .next_index(library.index(), false, false)
-                        .is_some_and(|(_, advance)| advance.reshuffles())
-                {
-                    capture.list(queue, target, |_| false);
+                if op == "next" {
+                    let current = library.index();
+                    if queue
+                        .next_index(current, false, false)
+                        .is_some_and(|(next, advance)| {
+                            Some(next) != current && advance.reshuffles()
+                        })
+                    {
+                        capture.list(queue, target, |_| false);
+                    }
                 }
             }
             "kodi_playlist" => match text(command, "action") {
@@ -361,7 +378,9 @@ impl Capture {
                         capture.list(queue, target, |_| false);
                     }
                     capture.options(queue, target);
-                    capture.offset = command["restart"] == true;
+                    if command["restart"] == true {
+                        capture.selection_offset = SelectionOffset::Explicit;
+                    }
                 }
                 "remove" => {
                     capture.list(queue, active, |item| item["key"] == entry);
@@ -436,7 +455,8 @@ impl Capture {
                 .collect()
         };
         let selection = if !self.selection.matches(queue)
-            || self.offset && self.selection.position != queue.position
+            || self.selection_offset == SelectionOffset::Explicit
+                && self.selection.position != queue.position
         {
             Some((self.selection, Selection::read(queue)))
         } else {
@@ -474,17 +494,21 @@ impl Capture {
                         + b.as_ref().map_or(0, |v| v.order.len())
                 })
                 .sum::<usize>();
-        queue.history.record(Action {
-            summary: json!({"change_id":token,"label":label,"at":at,"client":client}),
-            lists,
-            stash: self.stash,
-            rename,
-            options,
-            settings: (before_settings, after_settings),
-            fields,
-            selection,
-            weight,
-        }, &token);
+        queue.history.record(
+            Action {
+                summary: json!({"change_id":token,"label":label,"at":at,"client":client}),
+                lists,
+                stash: self.stash,
+                rename,
+                options,
+                settings: (before_settings, after_settings),
+                fields,
+                selection,
+                selection_offset: self.selection_offset,
+                weight,
+            },
+            &token,
+        );
         Some(token)
     }
 }
@@ -501,8 +525,12 @@ impl Action {
             .fields
             .iter()
             .any(|(key, field, _)| *field == "stream_url" && Some(key) == remembered.as_ref());
+        if (restore_selection && self.selection_offset == SelectionOffset::Resume)
+            || !self.lists.is_empty()
+        {
+            effects.dirty |= queue.remember();
+        }
         if !self.lists.is_empty() {
-            queue.remember();
             self.restore_lists(queue, side, effects);
         }
         if let Some((key, names)) = &self.rename
@@ -520,7 +548,9 @@ impl Action {
                 if !active && related.is_none_or(|value| value.current != options.current) {
                     playback.current.clone_from(&options.current);
                 }
-                options.playback.restore(playback, related.map(|value| &value.playback));
+                options
+                    .playback
+                    .restore(playback, related.map(|value| &value.playback));
                 effects.save = true;
                 effects.plan |= active;
             } else if let Some(playback) = queue.library.playback.get_mut(list) {
@@ -567,6 +597,8 @@ impl Action {
                             .unwrap_or(0)
                             .saturating_sub(values.1.as_u64().unwrap_or(0));
                         side.apply_play_count(item, delta);
+                    } else if *field == "resume" && live_playback(item) {
+                        set_resume(item, 0.);
                     } else if value.is_null() {
                         item.as_object_mut().unwrap().remove(*field);
                     } else {
@@ -600,21 +632,30 @@ impl Action {
                     .key
                     .as_deref()
                     .and_then(|key| find(&queue.library.queue, key).ok());
-                let position = selection.position;
-                if let Some(index) = index {
-                    effects.dirty |= set_resume(&mut queue.library.queue[index], position);
+                let seekable =
+                    index.is_some_and(|index| !live_playback(&queue.library.queue[index]));
+                let position = if !seekable || self.selection_offset == SelectionOffset::Resume {
+                    index.map_or(0., |index| resume(&queue.library.queue[index]))
+                } else {
+                    if let Some(index) = index {
+                        effects.dirty |=
+                            set_resume(&mut queue.library.queue[index], selection.position);
+                    }
+                    selection.position
+                };
+                if effects
+                    .transport
+                    .as_ref()
+                    .is_some_and(|transport| transport["op"] == "seek")
+                {
+                    effects.transport = None;
                 }
                 if same && queue.armed && selection.armed && index.is_some() && !old_source {
                     queue.position = position;
-                    effects.transport = Some(json!({"op":"seek","position":position}));
-                } else {
-                    if effects
-                        .transport
-                        .as_ref()
-                        .is_some_and(|transport| transport["op"] == "seek")
-                    {
-                        effects.transport = None;
+                    if seekable {
+                        effects.transport = Some(json!({"op":"seek","position":position}));
                     }
+                } else {
                     let changed = !same || queue.armed != selection.armed;
                     queue.select(index, selection.armed, selection.play, false, effects);
                     if changed {
@@ -641,7 +682,9 @@ impl Action {
         let mut extras = HashMap::<&str, Vec<Value>>::new();
         for (key, versions) in &self.lists {
             if let Ok(items) = library.items(key) {
-                let order: HashSet<&str> = side.opposite().get(versions)
+                let order: HashSet<&str> = side
+                    .opposite()
+                    .get(versions)
                     .as_ref()
                     .iter()
                     .flat_map(|version| version.order.iter().map(String::as_str))
@@ -693,8 +736,7 @@ impl Action {
         }
         let active = library.active_playlist.clone();
         for (key, versions) in &self.lists {
-            if side.get(versions).is_none()
-                && library.playlists.iter().any(|list| list.key == *key)
+            if side.get(versions).is_none() && library.playlists.iter().any(|list| list.key == *key)
             {
                 library.remove_playlist(key).expect("existing playlist");
             } else {

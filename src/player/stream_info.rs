@@ -41,21 +41,19 @@ impl StreamInfo {
                 _ => (),
             }
         }
-        if !matches!(video, Video::None)
-            && let Some(track) = video_track
-        {
-            let height = props
-                .get("video-dec-params")
-                .and_then(|params| positive_integer(&params["h"]))
-                .or_else(|| positive_integer(&track["demux-h"]))
-                .or_else(|| positive_integer(&active.load["video_height"]));
-            let codec = codec(&track["codec"]).or_else(|| codec(&active.load["video_codec"]));
-            info.quality = match (height, codec) {
-                (Some(height), Some(codec)) => format!("{height}p · {codec}"),
-                (Some(height), None) => format!("{height}p"),
-                (None, Some(codec)) => codec.into(),
-                (None, None) => String::new(),
+        let video = !matches!(video, Video::None);
+        if video && let Some(track) = video_track.filter(|track| track["albumart"] != true) {
+            let params = props.get("video-dec-params").unwrap_or(&Value::Null);
+            let resolution = |width: &Value, height: &Value| {
+                positive_integer(width).zip(positive_integer(height))
             };
+            if let Some((w, h)) = resolution(&params["w"], &params["h"])
+                .or_else(|| resolution(&track["demux-w"], &track["demux-h"]))
+                .or_else(|| resolution(&active.load["video_width"], &active.load["video_height"]))
+            {
+                info.resolution = format!("{w}×{h}");
+            }
+            info.dynamic_range = dynamic_range(params);
             // Keep fractional NTSC rates distinct from integer 24/30/60 fps.
             if let Some(rate) = fps.map(|n| (n * 1000.0).round() / 1000.0)
                 && rate.is_finite()
@@ -66,7 +64,7 @@ impl StreamInfo {
         }
         info.audio = audio.map_or_else(
             || lang.tr("Off").into(),
-            |track| audio_info(track, &active.load, lang),
+            |track| audio_info(track, &active.load, video, lang),
         );
         info.subtitles = if let Some(track) = sub {
             if let Some((id, name)) = active.subtitles.selected_label(track)
@@ -86,7 +84,20 @@ impl StreamInfo {
     }
 }
 
-fn audio_info(track: &Value, load: &Value, lang: Language) -> String {
+fn dynamic_range(params: &Value) -> &'static str {
+    // Use the source transfer reported by mpv, not the output's tone mapping,
+    // a guessed transfer, color primaries or bit depth.
+    match params["gamma"].as_str() {
+        Some("pq" | "hlg") => "HDR",
+        Some(
+            "bt.1886" | "srgb" | "gamma1.8" | "gamma2.0" | "gamma2.2" | "gamma2.4" | "gamma2.6"
+            | "gamma2.8" | "prophoto" | "st428",
+        ) => "SDR",
+        _ => "",
+    }
+}
+
+fn audio_info(track: &Value, load: &Value, video: bool, lang: Language) -> String {
     // Resolver facts describe the external audio in a split load, not a
     // different track that mpv might select from the primary container.
     let source =
@@ -109,6 +120,9 @@ fn audio_info(track: &Value, load: &Value, lang: Language) -> String {
                 .unwrap_or_else(|| lang.tr("Default")),
         )
     };
+    if video {
+        return name.into_owned();
+    }
     let codec = codec(&track["codec"]).or_else(|| codec(&source["audio_codec"]));
     let rate = positive_integer(&track["demux-samplerate"]).map(|hz| hz as f64 / 1000.0);
     match (codec, rate) {
@@ -236,16 +250,19 @@ mod tests {
     #[test]
     fn confirmed_tracks_use_decoded_quality_and_the_selected_default_audio() {
         let mut active = Active::new(json!({
-            "video":"video", "audio":"audio", "video_height":720,
+            "video":"video", "audio":"audio", "video_width":1280, "video_height":720,
             "audio_label":"Slovak", "audio_codec":"mp4a.40.2"
         }));
         active.loaded = true;
         let props = HashMap::from([
-            ("video-dec-params", json!({"h":1080})),
+            (
+                "video-dec-params",
+                json!({"w":1920, "h":1080, "gamma":"pq"}),
+            ),
             (
                 "track-list",
                 json!([
-                    {"type":"video", "selected":true, "demux-h":720, "codec":"h264"},
+                    {"type":"video", "selected":true, "demux-w":1280, "demux-h":720, "codec":"h264"},
                     {"type":"audio", "selected":false, "lang":"eng"},
                     {
                         "type":"audio", "selected":true, "external":true, "codec":"opus",
@@ -261,10 +278,37 @@ mod tests {
         assert!(pending.frame_rate.is_empty());
         active.tracks_checked = true;
         let info = StreamInfo::for_playback(Some(&active), Video::Ready, &props, fps, Language::En);
-        assert_eq!(info.quality, "1080p · H.264");
-        assert_eq!(info.audio, "Opus · 48 kHz · Slovak");
+        assert_eq!(info.resolution, "1920×1080");
+        assert_eq!(info.audio, "Slovak");
         assert_eq!(info.frame_rate, "23.976 fps");
+        assert_eq!(info.dynamic_range, "HDR");
         assert_eq!(info.subtitles, "Off");
+    }
+
+    #[test]
+    fn range_follows_the_decoded_transfer_and_is_blank_when_unknown() {
+        let mut active = Active::new(json!({"video":"clip"}));
+        active.loaded = true;
+        active.tracks_checked = true;
+        let mut props = HashMap::from([(
+            "track-list",
+            json!([{"type":"video", "selected":true, "demux-w":1280, "demux-h":720}]),
+        )]);
+        for (gamma, range) in [
+            (json!("hlg"), "HDR"),
+            (json!("bt.1886"), "SDR"),
+            (json!("auto"), ""),
+            (Value::Null, ""),
+        ] {
+            props.insert(
+                "video-dec-params",
+                json!({"w":1920, "gamma":gamma, "primaries":"bt.2020", "pixelformat":"yuv420p10"}),
+            );
+            let info =
+                StreamInfo::for_playback(Some(&active), Video::Ready, &props, None, Language::En);
+            assert_eq!(info.resolution, "1280×720");
+            assert_eq!(info.dynamic_range, range);
+        }
     }
 
     #[test]
@@ -314,7 +358,7 @@ mod tests {
             Language::En,
         );
         assert_eq!(info.audio, "Off");
-        assert_eq!(info.quality, "AV1");
+        assert!(info.resolution.is_empty());
         assert!(info.frame_rate.is_empty());
         props.insert("track-list", json!([
             {"type":"audio", "selected":true, "codec":"opus", "title":"https://example.test/stream?signature=private"},
@@ -322,7 +366,7 @@ mod tests {
         ]));
         let info =
             StreamInfo::for_playback(Some(&active), Video::None, &props, Some(60.0), Language::En);
-        assert!(info.quality.is_empty());
+        assert!(info.resolution.is_empty());
         assert!(info.frame_rate.is_empty());
         assert_eq!(info.audio, "Opus · Default");
         assert_eq!(info.subtitles, "Off");

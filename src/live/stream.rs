@@ -120,9 +120,11 @@ pub(crate) fn title(url: &Url, name: &str) -> Result<String> {
 
 pub(crate) fn item(url: Url, name: &str) -> Result<Value> {
     let title = title(&url, name)?;
-    Ok(json!({"provider":"live","id":format!("live-{}",key()),"key":key(),"title":title,
+    Ok(
+        json!({"provider":"live","id":format!("live-{}",key()),"key":key(),"title":title,
         "channel":url.scheme().to_ascii_uppercase(),"duration":0,"start":0,"status":"queued",
-        "stream_url":url.as_str()}))
+        "stream_url":url.as_str()}),
+    )
 }
 
 async fn resolve(url: &Url) -> Result<IpAddr> {

@@ -148,6 +148,13 @@ function deviceMessage(text) {
 export function message(text) {
   if (locale === 'en' || !text || typeof text !== 'string') return text;
   if (typeof catalog[text] === 'string') return catalog[text];
+  if (text.startsWith('Controller: ')) return t('Controller: {error}', { error: message(text.slice(12)) });
+  if (text.startsWith('Playback failed (') && text.endsWith(')')) return t('Playback failed ({code})', { code: text.slice(17, -1) });
+  const http = /\bHTTP (\d{3})\b/.exec(text);
+  if (http) {
+    const key = text.replace(http[0], 'HTTP {status}');
+    if (typeof catalog[key] === 'string') return t(key, { status: http[1] });
+  }
   if (text.startsWith('Failed: ')) return t('Failed: {error}', { error: message(text.slice(8)) });
   if (text.startsWith('TV language: ')) return t('TV language: {language}', { language: text.slice(13) });
   if (text.startsWith('Seek to ')) return t('Seek to {time}', { time: text.slice(8) });
@@ -169,7 +176,4 @@ export function message(text) {
   return action !== text ? action : deviceMessage(text);
 }
 
-if (typeof document !== 'undefined') {
-  document.documentElement.lang = locale;
-  document.title = t('LineUp — Playback controller');
-}
+if (typeof document !== 'undefined') document.documentElement.lang = locale;

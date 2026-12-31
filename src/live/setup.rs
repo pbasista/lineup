@@ -17,8 +17,7 @@ use url::Url;
 use super::{
     discovery,
     library::{Library, live, text},
-    onvif,
-    stream,
+    onvif, stream,
 };
 
 // A vendor's authenticated snapshot link may be a bearer credential. Match

@@ -51,8 +51,11 @@ final class PlayerRequests {
                 engine.playbackCache().export(command, reply);
                 return;
             case "remote":
-                reply.accept(overlay == null ? object("error", "Open LineUp on the TV to use the remote")
-                        : overlay.remote(command.optString("key")));
+                JSONObject response = overlay == null ? object("error", "Open LineUp on the TV to use the remote")
+                        : overlay.remote(command.optString("key"));
+                JSONObject action = response.optJSONObject("resolved_action");
+                if (action != null) service.checkpointStep(action);
+                reply.accept(response);
                 return;
             default:
                 reply.accept(object("error", "Unknown command"));

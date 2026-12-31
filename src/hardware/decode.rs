@@ -89,9 +89,11 @@ pub(super) async fn smoke(exe: &Path) -> Result<Smoke> {
         .arg("--")
         .arg(input);
     // A cancelled smoke check can otherwise overlap the first measured trial.
-    Ok(match process::execute(&mut command, Duration::from_secs(4)).await? {
-        Some(output) if output.status.code() == Some(VERIFIED_EXIT) => Smoke::Verified,
-        Some(output) => Smoke::NoWitness(output),
-        None => Smoke::TimedOut,
-    })
+    Ok(
+        match process::execute(&mut command, Duration::from_secs(4)).await? {
+            Some(output) if output.status.code() == Some(VERIFIED_EXIT) => Smoke::Verified,
+            Some(output) => Smoke::NoWitness(output),
+            None => Smoke::TimedOut,
+        },
+    )
 }

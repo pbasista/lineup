@@ -50,11 +50,14 @@ FAST_SECONDS = 8
 FULL_SECONDS = 8
 FULL_UPGRADE_SECONDS = 3
 STREAM_HEAD_SECONDS = 2
+STREAM_HEAD_REDIRECTS = 10
 INVENTORY_CHUNK = 1024 * 1024
 ACCESS_ERROR = 'YouTube requires verification or sign-in for this request. LineUp only supports public anonymous access.'
 RATE_ERROR = 'YouTube is rate-limiting requests. Try again later.'
 RESTRICTED_ERROR = 'This YouTube item is restricted. LineUp only supports public anonymous access.'
 REGION_ERROR = 'This YouTube item is not available in your region.'
+LIVE_UNAVAILABLE = 'This YouTube broadcast is not available for live playback.'
+VOD_STATUSES = (None, 'not_live', 'was_live')
 SPONSOR_CATEGORIES = ('sponsor', 'intro', 'outro', 'selfpromo', 'interaction', 'filler', 'preview', 'music_offtopic', 'hook')
 
 
@@ -103,7 +106,8 @@ def https_on(url, domain):
         return None
     host = u.hostname or ''
     if (u.scheme == 'https' and u.username is None and port in (None, 443)
-            and (host == domain or host.endswith('.' + domain))):
+            and (host == domain or host.endswith('.' + domain))
+            and re.fullmatch(r'[a-z0-9.-]+', host)):
         return u
 
 
@@ -131,11 +135,62 @@ def field_table(row, keys):
             and (type(value) is not float or math.isfinite(value))}
 
 
+def safe_stream_headers(*sources):
+    return {key: value for source in sources for key, value in (source.get('http_headers') or {}).items()
+            if key.lower() in ('user-agent', 'referer', 'origin', 'accept', 'accept-language')
+            and isinstance(value, str) and 0 < len(value) <= 2048
+            and all(32 <= ord(ch) < 127 for ch in value)}
+
+
+def hls_url(url):
+    u = https_on(url, 'googlevideo.com')
+    if u and url.isascii() and not re.search(r'[\x00-\x20\x7f\\#]', url):
+        return u
+
+
+def live_stream(f):
+    return (f.get('protocol') == 'm3u8_native' and f.get('format_id')
+            and not f.get('has_drm') and not f.get('fragments') and not f.get('is_from_start')
+            and 'DAMAGED' not in (f.get('format_note') or '')
+            and (u := hls_url(f.get('url'))) and u.path.startswith('/api/manifest/hls_playlist/'))
+
+
+def restricted(info):
+    return (info.get('availability') in ('private', 'premium_only', 'subscriber_only', 'needs_auth')
+            or number(info.get('age_limit')) >= 18 or info.get('has_drm'))
+
+
+def vod_inventory(info, id):
+    availability = info.get('availability')
+    return (info.get('id') == id and info.get('title') and not restricted(info)
+            and info.get('live_status') in VOD_STATUSES and availability in (None, 'public', 'unlisted')
+            and (availability is not None or number(info.get('duration')) > 0))
+
+
 def project_inventory(info):
     result = field_table(info, INVENTORY_FIELDS)
     result['has_drm'] = bool(info.get('has_drm'))
     if 'thumbnails' in result:
         result['thumbnails'] = [field_table(row, ('url',)) for row in result['thumbnails']]
+    status = result.get('live_status')
+    if status not in VOD_STATUSES:
+        # Broadcasts have no VOD timeline, captions or storyboards here.
+        formats = []
+        if status == 'is_live':
+            if info.get('fulltitle'):
+                result['title'] = info['fulltitle']  # yt-dlp adds the current time to live download filenames.
+            result['duration'] = 0
+            result['http_headers'] = safe_stream_headers(info)
+            if result.get('availability') in ('public', 'unlisted') and not restricted(result):
+                for fmt in info.get('formats') or ():
+                    if live_stream(fmt):
+                        row = field_table(fmt, FORMAT_FIELDS)
+                        row['has_drm'] = False
+                        row['http_headers'] = safe_stream_headers(fmt)
+                        formats.append(row)
+        result.update(formats=formats, subtitles={}, automatic_captions={})
+        return result
+
     formats = []
     for fmt in info.get('formats') or ():
         protocol = fmt.get('protocol')
@@ -256,44 +311,67 @@ def describe(f):
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
+    # Let the default error handler surface these statuses without parsing Location.
+    def http_error_302(self, *args):
         return None
 
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
-def stream_head(opener, url, headers):
-    # urllib's automatic redirects can turn HEAD into GET. Follow only short
-    # HTTPS Google Video redirects ourselves; never request a media body.
-    for _ in range(3):
+
+def stream_head(opener, url, headers, result):
+    # urllib's automatic redirects can turn HEAD into GET. Keep every hop HEAD
+    # and under the caller's single deadline.
+    def route(parts):
+        # Fragments, hostname case, and explicit default ports don't change the route.
+        return parts.hostname, parts.path or '/', parts.query
+
+    seen = {route(urllib.parse.urlsplit(url))}
+    redirects = 0
+    while True:
         request = urllib.request.Request(url, method='HEAD', headers=headers)
+        if redirects:
+            result['redirects'] = redirects
         try:
-            with opener.open(request, timeout=STREAM_HEAD_SECONDS) as response:
-                status = response.status
-                if status in (200, 206) and response.headers.get_content_type() in ('text/html', 'application/xhtml+xml'):
-                    return status, 'http-rejected'
+            response = opener.open(request, timeout=STREAM_HEAD_SECONDS)
         except urllib.error.HTTPError as error:
-            with error:
-                status = error.code
-                if status == 403 and error.headers.get('WWW-Authenticate'):
-                    return status, 'http-rejected'
-                if status == 403 and error.headers.get('Retry-After'):
-                    return status, 'rate'
-                if status in (301, 302, 303, 307, 308):
-                    target = urllib.parse.urljoin(url, error.headers.get('Location', ''))
-                    if target != url and https_on(target, 'googlevideo.com'):
-                        url = target
-                        continue
+            response = error
+        with response:
+            status, fields = response.status, response.headers
         if status in (200, 206):
-            return status, None
+            html = fields.get_content_type() in ('text/html', 'application/xhtml+xml')
+            return status, 'http-rejected' if html else None
         if status == 429:
             return status, 'rate'
-        if status == 401:
-            return status, 'http-rejected'
         if status == 451:
             return status, 'restricted'
+        if status in (401, 407) or 'WWW-Authenticate' in fields or 'Proxy-Authenticate' in fields:
+            return status, 'http-rejected'
+        if 'Retry-After' in fields:
+            return status, 'rate'
         if status in (403, 404, 410):
             return status, 'stream-rejected'
-        return status, 'network' if status >= 500 else 'unavailable'
-    return status, 'unavailable'
+        if status not in (301, 302, 303, 307, 308):
+            return status, 'network' if status >= 500 else 'unavailable'
+
+        location = fields.get('Location')
+        if not location or not location.isascii() or re.search(r'[\x00-\x20\x7f\\]', location):
+            return status, 'unavailable'
+        try:
+            reference = urllib.parse.urlsplit(location)
+            if (reference.scheme or location.startswith('//')) and not reference.netloc:
+                return status, 'unavailable'
+            target = urllib.parse.urljoin(url, location)
+        except ValueError:
+            return status, 'unavailable'
+        if not (parts := https_on(target, 'googlevideo.com')):
+            return status, 'unavailable'
+
+        key = route(parts)
+        if redirects == STREAM_HEAD_REDIRECTS or key in seen:
+            return status, 'stream-rejected'
+        seen.add(key)
+        url = target
+        redirects += 1
 
 
 def sponsor_rows(video):
@@ -423,6 +501,7 @@ class QuietLogger:
         self.solver_runs = 0
         self.warning_reason = None
         self.warning_status = None
+        self.live_status = None
 
     def debug(self, message):
         if 'Running QuickJS: ' in message:
@@ -525,10 +604,13 @@ def extraction_error(error, logger, timing, phase_name):
     if isinstance(cause, (TransportError, TimeoutError, ConnectionError, urllib.error.URLError)):
         return failure('network', 'Could not reach YouTube for metadata.', reason='temporary')
     if isinstance(error, (DownloadError, ExtractorError)):
+        if logger.live_status in ('is_upcoming', 'post_live'):
+            return failure('unavailable', LIVE_UNAVAILABLE, reason='unsupported')
         if text.startswith(('requested format is not available', 'no video formats found')):
             if logger.ejs_failed:
                 return failure('solver', 'The bundled yt-dlp JavaScript solver could not resolve this video.')
-            return failure('no-streams', 'YouTube did not offer compatible playback formats.')
+            return failure('no-streams', LIVE_UNAVAILABLE if logger.live_status == 'is_live'
+                           else 'YouTube did not offer compatible playback formats.')
         return failure('unavailable', 'This YouTube item is unavailable or has no public playable formats.')
     return failure('metadata', 'Could not resolve YouTube metadata.')
 
@@ -630,6 +712,34 @@ def playlist_preview_page(opener, url):
     return result
 
 
+class BroadcastYoutubeIE(YoutubeIE):
+    @classmethod
+    def ie_key(cls):
+        return YoutubeIE.ie_key()
+
+    def _extract_formats_and_subtitles(self, video_id, player_responses, player_url_map, live_status, duration):
+        # yt-dlp already knows the live status here, before fetching manifests.
+        # Keep the original VOD extraction and all upstream playability errors.
+        self.get_param('logger').live_status = live_status
+        formats = super()._extract_formats_and_subtitles(video_id, player_responses, player_url_map,
+                                                         live_status, duration)
+        if live_status != 'is_live':
+            yield from formats
+            return
+        youtube = self.get_param('extractor_args')['youtube']
+        skip = youtube['skip']
+        youtube['skip'] = ['dash']
+        try:
+            yield from formats
+        finally:
+            youtube['skip'] = skip
+
+    def _extract_m3u8_formats_and_subtitles(self, m3u8_url, *args, **kwargs):
+        if kwargs.get('live') is not True or not hls_url(m3u8_url):
+            return [], {}
+        return super()._extract_m3u8_formats_and_subtitles(m3u8_url, *args, **kwargs)
+
+
 class Worker:
     def __init__(self, qjs):
         self.qjs = qjs
@@ -639,7 +749,6 @@ class Worker:
             'quiet': True, 'noprogress': True, 'logger': self.logger,
             'cachedir': False, 'socket_timeout': 5, 'retries': 0, 'extractor_retries': 0,
             'js_runtimes': {}, 'remote_components': set(), 'proxy': '', 'geo_bypass': False,
-            'extractor_args': {'youtube': {'skip': ['hls', 'dash']}},
         }
         self.fast = self.video_extractor()
         self.recovery = None
@@ -651,13 +760,17 @@ class Worker:
         self.media = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
         self.sponsor = SponsorLookups()
 
-    def video_extractor(self, **options):
+    def video_extractor(self, *, player_client=None, **options):
         # Register the one allowed extractor without loading the global catalog
         # or running the verbose startup probes. Extraction still uses yt-dlp's
         # normal result processing and anonymous defaults.
+        youtube = {'skip': ['hls', 'dash']}
+        if player_client:
+            youtube['player_client'] = [player_client]
         downloader = YoutubeDL({**self.options, **options, 'noplaylist': True, 'format': 'b/bv/ba',
+                                 'extractor_args': {'youtube': youtube},
                                  'allowed_extractors': ['youtube']}, auto_init=False)
-        downloader.add_info_extractor(YoutubeIE())
+        downloader.add_info_extractor(BroadcastYoutubeIE())
         return downloader
 
     def preview(self, id, playlist):
@@ -741,9 +854,7 @@ class Worker:
                 extractor = self.full
             elif profile == 'recovery':
                 if self.recovery is None:
-                    youtube = self.options['extractor_args']['youtube']
-                    self.recovery = self.video_extractor(
-                        extractor_args={'youtube': {**youtube, 'player_client': ['ios_producer']}})
+                    self.recovery = self.video_extractor(player_client='ios_producer')
                 extractor = self.recovery
             else:
                 extractor = self.video_extractor() if profile == 'fresh' else self.fast
@@ -758,15 +869,9 @@ class Worker:
             return None, extraction_http_error(self.logger.warning_status)
 
         inventory = project_inventory(info or {})
-        availability = inventory.get('availability')
-        timing[f'{profile}Availability'] = availability or 'unknown'
-        # Restricted/live tables are never retained. Rust classifies the
-        # projected metadata before considering any candidate stream.
-        if (inventory.get('id') == id and inventory.get('title')
-                and inventory.get('live_status') in (None, 'not_live', 'was_live')
-                and availability in (None, 'public', 'unlisted')
-                and (availability is not None or number(inventory.get('duration')) > 0)
-                and number(inventory.get('age_limit')) < 18 and not inventory.get('has_drm')):
+        timing[f'{profile}Availability'] = inventory.get('availability') or 'unknown'
+        # Rust classifies the projected metadata; only valid VOD inventories may be retained.
+        if vod_inventory(inventory, id):
             if profile == 'fresh':
                 self.fresh = id, extractor, inventory
             else:
@@ -778,10 +883,8 @@ class Worker:
         timing = {}
         if request.get('refresh') is True:
             self.recent.pop(id, None)
-        if profile == 'fast':
+        if profile in ('fast', 'fresh'):
             self.fresh = None
-        if request.get('sponsor') is True:
-            self.sponsor.start(id)
         self.logger.reset()
         try:
             if request.get('cacheOnly') is True:
@@ -791,6 +894,13 @@ class Worker:
                 info, error = phase(timing, profile, deadline, self.inventory, timing, profile, id)
         except (DownloadError, ExtractorError, MetadataDeadline, TransportError, HTTPError, OSError, ValueError) as exc:
             info, error = None, extraction_error(exc, self.logger, timing, profile)
+        if (info.get('live_status') if info is not None else self.logger.live_status) not in VOD_STATUSES:
+            self.recent.pop(id, None)
+            if self.fresh and self.fresh[0] == id:
+                self.fresh = None
+        if (request.get('sponsor') is True and info is not None and vod_inventory(info, id)
+                and any(f.get('protocol') == 'https' for f in info['formats'])):
+            self.sponsor.start(id)
         if self.logger.warning_status is not None:
             timing.setdefault(f'{profile}ExtractStatus', self.logger.warning_status)
         warning = self.logger.warning_reason
@@ -809,14 +919,16 @@ class Worker:
         url = request.get('url')
         if not https_on(url, 'googlevideo.com'):
             return {'reason': 'unavailable'}
+        result = {}
         try:
             status, reason = phase({}, 'head', start + budget_seconds(request), stream_head,
-                                   self.media, url, request['headers'])
+                                   self.media, url, request['headers'], result)
+            result.update(status=status, reason=reason)
         except MetadataDeadline:
-            return {'reason': 'timeout'}
+            result['reason'] = 'timeout'
         except (OSError, http.client.HTTPException, ValueError):
-            return {'reason': 'network'}
-        return {'status': status, 'reason': reason}
+            result['reason'] = 'network'
+        return result
 
     def handle(self, request):
         id, op = request.get('id', ''), request.get('op')
@@ -877,6 +989,9 @@ def inspect_video(worker, request):
     offered_fps = 0
     rejected = set()
 
+    def inspect_live(f):
+        return live_stream(f) and (f.get('acodec') or '').split('.')[0].lower() in ('aac', 'mp4a')
+
     def attempt(profile, seconds):
         nonlocal best, offered_quality, offered_fps
         end = min(start + REQUEST_SECONDS, time.monotonic() + seconds)
@@ -886,16 +1001,29 @@ def inspect_video(worker, request):
         reason = response.get('reason')
         info = response.get('info')
         if info is not None:
-            if (info.get('id') != id or not info.get('title')
-                    or info.get('live_status') not in (None, 'not_live', 'was_live')):
+            status = info.get('live_status')
+            if info.get('id') != id or not info.get('title'):
                 reason = 'unsupported'
-                response['error'] = 'Only on-demand YouTube videos are supported.'
-            elif (info.get('availability') in ('private', 'premium_only', 'subscriber_only', 'needs_auth')
-                  or info.get('has_drm') or number(info.get('age_limit')) >= 18):
+                response['error'] = 'YouTube did not provide public video metadata.'
+            elif restricted(info):
                 reason, detail = failure('access', RESTRICTED_ERROR, reason='restricted')
                 response.update(detail)
-            elif (info.get('availability') not in (None, 'public', 'unlisted')
-                  or info.get('availability') is None and number(info.get('duration')) <= 0):
+            elif status == 'is_live' and info.get('availability') in ('public', 'unlisted'):
+                options = ((score, fmt) for fmt in info['formats'] if inspect_live(fmt)
+                           and (score := video_score(fmt, caps, limit, prefer_fps)) is not None)
+                selected = max(options, key=lambda row: row[0], default=None)
+                if selected:
+                    score, fmt = selected
+                    best = score, fmt, info, profile
+                    reason = None
+                else:
+                    best = None
+                    reason = 'no-streams'
+                    response['error'] = LIVE_UNAVAILABLE
+            elif status not in VOD_STATUSES:
+                reason = 'unsupported'
+                response['error'] = LIVE_UNAVAILABLE
+            elif not vod_inventory(info, id):
                 reason = 'unavailable'
                 response['error'] = 'YouTube did not provide public video metadata.'
             else:
@@ -915,11 +1043,7 @@ def inspect_video(worker, request):
                         continue
                     if timing.get(head + 'Count', 0) >= 2:
                         break
-                    headers = {key: value for source in (info, fmt)
-                               for key, value in (source.get('http_headers') or {}).items()
-                               if key.lower() in ('user-agent', 'referer', 'origin', 'accept', 'accept-language')
-                               and isinstance(value, str) and 0 < len(value) <= 2048
-                               and all(32 <= ord(ch) < 127 for ch in value)}
+                    headers = safe_stream_headers(info, fmt)
                     head_start = time.monotonic()
                     timing[head + 'Count'] = timing.get(head + 'Count', 0) + 1
                     verification = worker.verify({'url': fmt['url'], 'headers': headers,
@@ -961,7 +1085,9 @@ def inspect_video(worker, request):
     def full_quality():
         if not best:
             return False
-        score, fmt, _, _ = best
+        score, fmt, info, _ = best
+        if info.get('live_status') == 'is_live':
+            return True
         width, height = fmt['width'], fmt['height']
         if score[:3] < offered_quality:
             return False
@@ -998,9 +1124,14 @@ def inspect_video(worker, request):
                 '_timing': timing}
     _, fmt, info, profile = best
     timing['selectedProfile'] = profile
-    return {**metadata(info), 'worker': YTDLP_VERSION, 'video': describe(fmt), 'audioFallback': False,
-            'candidates': [describe(f) for f in info['formats'] if f.get('acodec') == 'none' and direct_stream(f)],
-            'qualityDowngrade': '' if full_quality() else downgrade, '_timing': timing}
+    result = {**metadata(info), 'worker': YTDLP_VERSION, 'video': describe(fmt), 'audioFallback': False,
+              'qualityDowngrade': '' if full_quality() else downgrade, '_timing': timing}
+    if info.get('live_status') == 'is_live':
+        result.update(live=True, live_kind='hls', duration=0,
+                      candidates=[describe(f) for f in info['formats'] if inspect_live(f)])
+    else:
+        result['candidates'] = [describe(f) for f in info['formats'] if f.get('acodec') == 'none' and direct_stream(f)]
+    return result
 
 
 def timeout_request(_signum, _frame):
@@ -1060,7 +1191,7 @@ def serve(worker):
 def main():
     parser = argparse.ArgumentParser(description='LineUp YouTube metadata worker (no media download)')
     parser.add_argument('--qjs', help='Path to a supported QuickJS executable')
-    parser.add_argument('--inspect', metavar='VIDEO_ID', help='Print redacted video-only metadata for Philips 4K HDR capabilities')
+    parser.add_argument('--inspect', metavar='VIDEO_ID', help='Print redacted video metadata for Philips 4K HDR capabilities')
     parser.add_argument('--prefer-fps', action='store_true', help='With --inspect, prioritize frame rate over resolution')
     parser.add_argument('--selftest', action='store_true', help='Check CPython, bundled EJS resources and the JS runtime offline')
     args = parser.parse_args()

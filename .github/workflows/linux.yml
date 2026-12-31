@@ -91,7 +91,7 @@ jobs:
       - name: Install Android build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends librsvg2-bin
+          sudo apt-get install -y --no-install-recommends librsvg2-bin patch
           rustup target add armv7-linux-androideabi aarch64-linux-android
       - name: Build and verify the Android APK
         id: apk

@@ -30,7 +30,7 @@ case "$mode" in
         ;;
 esac
 lineup_linux_host
-lineup_require curl sha256sum sha1sum flock tar awk cc gpg gpgv
+lineup_require curl sha256sum sha1sum flock tar awk cc gpg gpgv patch
 rsvg=$(lineup_executable "${RSVG_CONVERT:-rsvg-convert}")
 READELF=$(lineup_executable "${READELF:-readelf}")
 export READELF
@@ -52,6 +52,7 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$out/rust}
 cd "$out"
 exec {build_lock}>.build.lock
 flock "$build_lock"
+lineup_rtsp_overlay "$out/media3-rtsp.jar"
 rm -rf classes dex stage res gen
 mkdir -p classes dex stage res/drawable-nodpi res/xml gen
 version=$(awk -F'"' '/^version = /{print $2; exit}' "$src/../Cargo.toml")

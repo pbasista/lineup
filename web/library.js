@@ -1,5 +1,5 @@
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.module.js';
-import { cachedMediaFor, downloadUrl, exportUrl } from './api.js';
+import { cachedMediaFor, downloadUrl, exportUrl, isLiveItem } from './api.js';
 import { ConfirmAction } from './confirm.js';
 import { locale, message, n, t } from './i18n.js';
 import { PasteBox } from './paste.js';
@@ -22,7 +22,7 @@ function zipCoverage(items, cacheDownloads, keys) {
   const selection = keys && new Set(keys);
   for (const item of items) {
     if (selection && !selection.has(item.key)) continue;
-    if (item.provider === 'live') live++;
+    if (isLiveItem(item)) live++;
     else if (item.provider === 'immich') immich++;
     else if (item.local) local++;
     else if (cachedMediaFor(item, cacheDownloads)) included++;
@@ -189,6 +189,10 @@ export default function Library({ browser, snapshot, run, notify, active, connec
   const canChoosePlaylist = lists.length > 1;
   const libraryCount = integer.format(lists.length);
   const selectedIsActive = playlist && playlist.key === activePlaylist;
+  const selectedItems = playlist?.items;
+  const selectedResumeKey = (selectedIsActive ? current : null) ?? (playlist && playback?.[playlist.key]?.current);
+  const selectedYoutubeLive = useMemo(() => selectedResumeKey && selectedItems?.some(
+    (item) => item.key === selectedResumeKey && item.youtube_live === true), [selectedItems, selectedResumeKey]);
   const chooseDestination = useCallback(() => {
     if (compact) {
       focusNext.current = 'browse';
@@ -490,7 +494,7 @@ export default function Library({ browser, snapshot, run, notify, active, connec
               <span class="sr-only">${clipCount(playlist.items.length)}</span></span>
           </div>
           <div class="library-actions library-detail-actions" role="group" aria-label=${t('Selected playlist actions')}>
-            <${IconButton} icon="play" label=${t('Play or resume {name}', { name: playlist.name })} className="primary"
+            <${IconButton} icon="play" label=${selectedYoutubeLive ? t('Play {name}', { name: playlist.name }) : t('Play or resume {name}', { name: playlist.name })} className="primary"
               disabled=${!connected || pending || !playlist.items.length || (selectedIsActive && playing)} onClick=${() => play(playlist.key)} />
             ${!selectedIsActive && html`
               <${IconButton} icon="listPlus" label=${t('Append playlist to the active list')} disabled=${busy || !playlist.items.length} onClick=${() => changePlaylist('append')} />

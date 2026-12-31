@@ -22,21 +22,20 @@ final class PreparedHdr {
     private static native boolean nativeUsable(boolean main10, boolean hdrColor, boolean supportedTransfer,
                                                long durationUs, long expectedMs, int width, int height,
                                                int level, float fps);
-    private static native boolean nativeMatchesPolicy(int width, int height, float fps, int maxHeight,
-                                                       double minimumFps);
+    private static native boolean nativeMatchesPolicy(int height, float fps, int maxHeight,
+                                                       int minimumHeight, double minimumFps);
     final Uri uri;
     final float fps;
-    private final int width, height;
+    private final int height;
 
-    private PreparedHdr(File file, float fps, int width, int height) {
+    private PreparedHdr(File file, float fps, int height) {
         uri = Uri.fromFile(file);
         this.fps = fps;
-        this.width = width;
         this.height = height;
     }
 
-    boolean matchesPolicy(int maxHeight, double minimumFps) {
-        return nativeMatchesPolicy(width, height, fps, maxHeight, minimumFps);
+    boolean matchesPolicy(int maxHeight, int minimumHeight, double minimumFps) {
+        return nativeMatchesPolicy(height, fps, maxHeight, minimumHeight, minimumFps);
     }
 
     static PreparedHdr find(Context context, Display display, boolean tunnelAllowed, String id, long durationMs) {
@@ -62,7 +61,7 @@ final class PreparedHdr {
                     format.getLong(KEY_DURATION), durationMs, width, height, level, fps)) return null;
             return supportsDecoder(width, height, fps, level, false)
                     || tunnelAllowed && supportsDecoder(width, height, fps, level, true)
-                    ? new PreparedHdr(expected, fps, width, height) : null;
+                    ? new PreparedHdr(expected, fps, height) : null;
         } catch (IOException | RuntimeException | MediaCodecUtil.DecoderQueryException ignored) {
             // The optional file or its media metadata can be missing or malformed.
             return null;

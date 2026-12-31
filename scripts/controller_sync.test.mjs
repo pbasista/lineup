@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { command, subscribeController } from '../web/api.js';
+import { cachedMediaFor, command, subscribeController } from '../web/api.js';
 
 function controller(t) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
@@ -87,6 +87,29 @@ test('playlist patches reuse unchanged clips, share the active queue and reflect
   assert.equal(old.name, 'One');
   stream.send('patch', { active_playlist: 'a', queue: [{ key: '1' }], playlist_delta: [{ key: 'a', name: 'Renamed' }] }, '5:6');
   assert.deepEqual(sync.state.snapshot.playlists, [{ key: 'a', name: 'Renamed', items: [{ key: '1' }] }]);
+});
+
+test('YouTube live patches hide stale downloads until the broadcast becomes a recording', (t) => {
+  const sync = controller(t);
+  const [stream] = sync.streams;
+  const video = { key: 'clip', id: 'example1234', title: 'Broadcast', thumbnail: 'https://i.ytimg.com/example.jpg' };
+  const vod = { ...video, duration: 60 };
+  const recording = { kind: 'video', height: 720 };
+  const playlist = { key: 'list', name: 'Broadcasts' };
+  stream.send('message', {
+    active_playlist: 'list', current: video.key, queue: [vod],
+    playlists: [{ ...playlist, items: [vod] }], cache_downloads: { [video.id]: recording },
+  }, '1');
+
+  function update(item, eventId, expectedDownload) {
+    stream.send('patch', { queue: [item], playlist_delta: [{ ...playlist, items: null }] }, eventId);
+    const { queue, playlists, cache_downloads } = sync.state.snapshot;
+    assert.deepEqual(cachedMediaFor(queue[0], cache_downloads), expectedDownload);
+    assert.deepEqual(cachedMediaFor(playlists[0].items[0], cache_downloads), expectedDownload);
+  }
+
+  update({ ...video, duration: 0, youtube_live: true }, '1:2', undefined);
+  update({ ...vod, youtube_live: false }, '2:3', recording);
 });
 
 test('deleting the last playlist and undoing and redoing its replacement keep the active clips in sync', (t) => {

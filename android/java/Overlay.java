@@ -11,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.os.SystemClock;
 import android.text.format.DateFormat;
+import android.util.SparseArray;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -28,20 +29,20 @@ import org.json.JSONObject;
 final class Overlay {
     private static final int PLAYLISTS = 0, PREVIOUS = 1, BACK_TEN = 2, PLAY = 3, FORWARD_TEN = 4,
             NEXT = 5, MODE = 6, AUDIO_TRACK = 7, CAPTIONS = 8, CONNECT = 9, SETTINGS = 10,
-            STOP = 11, UNDO = 12, STOP_MUSIC = 13, PHOTO_LAYOUT = 14, SEEK = 15;
-    private static final int NONE = -1, SCENE_CELL = 20;
+            STOP = 11, UNDO = 12, STOP_MUSIC = 13, PHOTO_LAYOUT = 14, VIDEO_QUALITY = 15, SEEK = 16;
+    private static final int NONE = -1, SCENE_CELL = 20, AUTO_RESOLUTION_ROWS = 2;
     private static final float MARGIN = 30;
     private static final long MESSAGE_TIMEOUT = 8000, NOTICE_TIMEOUT = 3200;
-    private static final int PLAYBACK_CHANGED = 1, AUDIO_CHANGED = 2, NOTICE_CHANGED = 4,
-            ADDRESS_CHANGED = 8, LIST_CHANGED = 16, BUTTON_LABELS_CHANGED = 32, MARK_MOVED = 64,
-            APPEARANCE_CHANGED = 128, PHOTO_CHANGED = 256, SEGMENTS_CHANGED = 512, SCENES_CHANGED = 1024;
+    private static final int PLAYBACK_CHANGED = 1, AUDIO_CHANGED = 2, ADDRESS_CHANGED = 4,
+            LIST_CHANGED = 8, BUTTON_LABELS_CHANGED = 16, MARK_MOVED = 32, APPEARANCE_CHANGED = 64,
+            PHOTO_CHANGED = 128, SEGMENTS_CHANGED = 256, SCENES_CHANGED = 512;
 
     private enum Scene {
         HIDDEN(0), IDLE(ADDRESS_CHANGED | BUTTON_LABELS_CHANGED), CONNECT(ADDRESS_CHANGED),
         MENU(LIST_CHANGED), AUDIO(PLAYBACK_CHANGED | AUDIO_CHANGED | SCENES_CHANGED),
         AUDIO_CONTROLS(PLAYBACK_CHANGED | AUDIO_CHANGED | SCENES_CHANGED), CONTROLS(PLAYBACK_CHANGED),
         PHOTOS(PHOTO_CHANGED | PLAYBACK_CHANGED), PHOTO_INFO(PHOTO_CHANGED | PLAYBACK_CHANGED),
-        NOTICE(NOTICE_CHANGED), PROTECTED(MARK_MOVED);
+        NOTICE(PLAYBACK_CHANGED), PROTECTED(MARK_MOVED);
 
         final int contentMask;
 
@@ -49,6 +50,7 @@ final class Overlay {
 
         boolean hasControls() { return this == CONTROLS || this == AUDIO_CONTROLS || this == PHOTOS; }
         boolean hasProgress() { return this == CONTROLS || this == AUDIO_CONTROLS; }
+        boolean hasVideoTitle() { return this == CONTROLS || this == NOTICE; }
     }
 
     private static final Scene[] SCENES = Scene.values();
@@ -61,19 +63,29 @@ final class Overlay {
     private long navigationWakeAt;
     private final Runnable clearNotice = this::clearNotice;
     private final Runnable clearMessage = () -> setMessage("");
+    private final Runnable clearQualityNotice = this::clearQualityNotice;
     private final Runnable photoClock = this::tickPhotoClock;
-    private String itemKey = "", title = "", channel = "", nextTitle = "", announcedKey = "";
-    private String url = "", deviceName = "", recommendation = "";
+    private String itemKey = "", title = "", channel = "", nextTitle = "";
+    private boolean titleAnnounced, titleNotice;
+    private String url = "", deviceName = "";
+    private int recommendedHeight = -1, recommendedFps;
     private String clientCount = "0";
-    private String notice = "", message = "", error = "";
-    private String quality = "", video = "", audio = "", audioLabel = "", subtitle = "", subtitleId = "", audioId = "";
+    private String message = "", error = "", qualityNotice = "";
+    private String video = "", audio = "", audioLabel = "", audioLanguage = "";
+    private int videoWidth, videoHeight;
+    private double videoFps;
+    private String subtitle = "", subtitleId = "", audioId = "";
+    private int audioIndex = NONE, captionIndex = NONE;
     private String photoTitle = "", photoName = "", photoError = "", photoLayout = "", photoDate = "";
     private String ambientTime = "", ambientDate = "";
     private SimpleDateFormat ambientTimeFormat, ambientDateFormat;
     private final Date clockDate = new Date();
     private boolean photoClockScheduled;
     private String playlistKey = "", playlistName = "", selectedKey = "", lastPhysical = "";
-    private JSONArray captions, audioTracks, playlists, queue, segments;
+    private JSONArray captions, audioTracks, playlists, queue, segments, videoOptions;
+    private SparseArray<Double> videoTiers = new SparseArray<>(0);
+    private boolean youtubeVideo, preferSdr, preferFps;
+    private int maxHeight;
     private JSONObject appliedSettings, remoteMap;
     private int volume = 55;
     private TvPaint.Palette palette = TvPaint.DARK;
@@ -81,6 +93,7 @@ final class Overlay {
     private boolean photoFill;
     private int photoIndex, photoCount, dimSeconds = 85;
     private Bitmap qr, artwork;
+    private LiveStill liveStill;
     private Bitmap[] sceneFrames;
     private String[] sceneTimes;
     private Artwork.Request artworkRequest;
@@ -101,6 +114,7 @@ final class Overlay {
         root.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
         nav.rows(Menu.SETTINGS, 3, 0);
+        nav.rows(Menu.RESOLUTION, AUTO_RESOLUTION_ROWS, 0);
         updateSettingsMenus();
         syncNavigation(0, NONE, false);
         view.refresh(0);
@@ -121,7 +135,9 @@ final class Overlay {
             playlists = nextLists;
             playlistKey = nextPlaylist;
             int playlistRow = rowOf(playlists, playlistKey);
-            playlistName = value(rowAt(playlists, playlistRow), "name");
+            String name = value(rowAt(playlists, playlistRow), "name");
+            if (!playlistName.equals(name)) changed |= AUDIO_CHANGED;
+            playlistName = name;
             selectedKey = nextKey;
             nav.rows(Menu.PLAYLISTS, size(playlists), playlistRow);
             nav.rows(Menu.QUEUE, size(queue), rowOf(queue, selectedKey));
@@ -156,8 +172,9 @@ final class Overlay {
         return (visual ? APPEARANCE_CHANGED : 0) | (dimChanged ? LIST_CHANGED : 0);
     }
 
-    void update(JSONObject status, JSONObject plan, boolean playRequested) {
-        if (status == null) return;
+    boolean update(JSONObject status, JSONObject plan, boolean playRequested, JSONArray videoOptions,
+                   boolean qualityNoticePending) {
+        if (status == null) return false;
         this.playRequested = playRequested;
         int changed = plan == null ? 0 : applySettings(plan.optJSONObject("settings"));
         if (plan != null) volume = plan.optInt("volume", volume);
@@ -177,18 +194,25 @@ final class Overlay {
         String newTitle = value(item, "title");
         String newNextTitle = value(next, "title");
         String newError = matched || newIdle ? status.optString("error", "") : "";
-        String newQuality = matched ? status.optString("quality", "") : "";
-        String newVideo = matched ? status.optString("video", "") : "";
+        String newVideo = matched ? value(status, "video") : "";
+        int newWidth = matched ? status.optInt("video_width") : 0;
+        int newHeight = matched ? status.optInt("video_height") : 0;
+        double newFps = matched ? status.optDouble("video_fps", 0) : 0;
         String newAudio = matched ? value(status, "audio") : "";
         String newAudioLabel = matched ? value(status, "audio_label") : "";
+        String newAudioLanguage = matched ? value(status, "audio_language") : "";
         String newSubtitle = matched ? status.optString("subtitle", "") : "";
         boolean newHdr = matched && status.optBoolean("hdr");
-        boolean newLive = "live".equals(value(item, "provider")) || item != null && item.optBoolean("live");
+        boolean youtubeLive = matched && status.has("youtube_live") ? status.optBoolean("youtube_live")
+                : item != null && item.optBoolean("youtube_live");
+        boolean newLive = youtubeLive || "live".equals(value(item, "provider"))
+                || item != null && item.optBoolean("live") || matched && status.optBoolean("live");
         String newChannel = value(item, "channel");
         double newPosition = matched ? Math.max(0, status.optDouble("position", 0))
                 : Math.max(0, item == null ? 0 : item.optDouble("resume", 0));
         double newDuration = matched ? status.optDouble("duration", 0) : 0;
-        if (newDuration <= 0 && item != null) newDuration = item.optDouble("duration", 0);
+        if (youtubeLive) newDuration = 0;
+        else if (newDuration <= 0 && item != null) newDuration = item.optDouble("duration", 0);
         JSONArray newCaptions = matched ? status.optJSONArray("subtitles") : null;
         JSONArray newAudioTracks = matched ? status.optJSONArray("audio_tracks") : null;
         String newSubtitleId = matched ? value(status, "subtitle_id") : "";
@@ -199,17 +223,38 @@ final class Overlay {
                 || size(audioTracks) != size(newAudioTracks)) changed |= BUTTON_LABELS_CHANGED;
         if (!sameSegments(segments, newSegments)) changed |= SEGMENTS_CHANGED;
         Menu menu = nav.menu();
-        if (menu == Menu.SUBTITLES && (!subtitle.equals(newSubtitle) || !subtitleId.equals(newSubtitleId)
-                || !sameTracks(captions, newCaptions))
-                || menu == Menu.AUDIO && (!audioId.equals(newAudioId) || !sameTracks(audioTracks, newAudioTracks)))
+        int oldQualityFocus = menu == Menu.RESOLUTION ? nav.listFocus() : NONE;
+        int focusedHeight = resolutionHeight(oldQualityFocus);
+        youtubeVideo = item != null && !item.optBoolean("local") && !item.optString("id").startsWith("local:")
+                && (item.isNull("provider") || "youtube".equals(item.optString("provider")));
+        boolean showTiers = youtubeVideo && matched && !newAudioOnly && !newLive && !photoActive;
+        int qualityChanges = updateVideoSettings(showTiers ? videoOptions : null, plan);
+        int qualityHighlight = NONE;
+        if ((qualityChanges & QUALITY_ROWS_CHANGED) != 0 && oldQualityFocus >= AUTO_RESOLUTION_ROWS) {
+            // Keep the focused tier, not its index. If it disappeared, land on Back.
+            int row = resolutionRow(focusedHeight);
+            qualityHighlight = row >= 0 ? row : AUTO_RESOLUTION_ROWS + videoTiers.size();
+        }
+        if (qualityChanges != 0) changed |= LIST_CHANGED;
+        boolean captionChanged = !subtitle.equals(newSubtitle) || !subtitleId.equals(newSubtitleId);
+        boolean audioChanged = !audioId.equals(newAudioId);
+        if (menu == Menu.SUBTITLES && (captionChanged || !sameTracks(captions, newCaptions))
+                || menu == Menu.AUDIO && (audioChanged || !sameTracks(audioTracks, newAudioTracks)))
             changed |= LIST_CHANGED;
+        int newAudioIndex = audioChanged || audioTracks != newAudioTracks
+                ? trackIndex(newAudioTracks, audioIndex, newAudioId, "") : audioIndex;
+        int newCaptionIndex = captionChanged || captions != newCaptions
+                ? trackIndex(newCaptions, captionIndex, newSubtitleId, newSubtitle) : captionIndex;
         boolean changedLoading = newLoading != loading, changedTitle = !title.equals(newTitle);
         if (changedScreen || (newPlaying || newLoading) != (playing || loading)) changed |= BUTTON_LABELS_CHANGED;
         if (changedItem || changedScreen || changedPlay || changedLoading || newHdr != hdr || changedTitle
-                || !channel.equals(newChannel) || !quality.equals(newQuality)
-                || !video.equals(newVideo) || !audio.equals(newAudio) || !audioLabel.equals(newAudioLabel))
+                || !channel.equals(newChannel) || videoWidth != newWidth || videoHeight != newHeight
+                || Double.compare(videoFps, newFps) != 0
+                || !video.equals(newVideo) || !audio.equals(newAudio) || !audioLabel.equals(newAudioLabel)
+                || !audioLanguage.equals(newAudioLanguage) || audioChanged || captionChanged
+                || !sameTrack(audioTracks, audioIndex, newAudioTracks, newAudioIndex)
+                || !sameTrack(captions, captionIndex, newCaptions, newCaptionIndex))
             changed |= PLAYBACK_CHANGED;
-        if (changedLoading || newLoading && changedTitle) changed |= NOTICE_CHANGED;
         if (!nextTitle.equals(newNextTitle)) changed |= AUDIO_CHANGED;
 
         idle = newIdle;
@@ -221,10 +266,15 @@ final class Overlay {
         channel = newChannel;
         nextTitle = newNextTitle;
         error = newError;
-        quality = newQuality;
         video = newVideo;
+        videoWidth = newWidth;
+        videoHeight = newHeight;
+        videoFps = newFps;
         audio = newAudio;
         audioLabel = newAudioLabel;
+        audioLanguage = newAudioLanguage;
+        audioIndex = newAudioIndex;
+        captionIndex = newCaptionIndex;
         hdr = newHdr;
         position = newPosition;
         duration = Math.max(0, newDuration);
@@ -237,27 +287,40 @@ final class Overlay {
         undoSkip = newUndo;
         live = newLive;
 
-        if (changedItem || changedScreen) {
-            if (changedItem) clearScenes();
-            if (idle) {
-                announcedKey = "";
-                if (setNotice("")) changed |= NOTICE_CHANGED;
-            } else if (changedItem && !audioOnly) {
-                if (setNotice(title)) changed |= NOTICE_CHANGED;
-            }
-        }
-        if (playing && !audioOnly && !key.equals(announcedKey)) {
-            announcedKey = key;
-            if (setNotice(title)) changed |= NOTICE_CHANGED;
-        }
+        if (changedItem) clearScenes();
+        if (changedItem || idle) titleAnnounced = false;
+        if (changedItem || idle || audioOnly || photoActive) dismissNotice();
         nav.rows(Menu.AUDIO, 1 + size(audioTracks), nav.selected(Menu.AUDIO));
         nav.rows(Menu.SUBTITLES, 1 + size(captions), nav.selected(Menu.SUBTITLES));
-        syncNavigation((changedItem ? ITEM_RESET : 0) | ((changed & PHOTO_CHANGED) != 0 ? PHOTO_RESET : 0),
-                NONE, true);
+        syncNavigation((changedItem ? ITEM_RESET : 0) | ((changed & PHOTO_CHANGED) != 0 ? PHOTO_RESET : 0)
+                | (qualityChanges & QUALITY_ROWS_CHANGED), qualityHighlight, true);
+        if (playing && !audioOnly && !photoActive && !titleAnnounced) {
+            titleAnnounced = true;
+            if (SCENES[nav.scene()] == Scene.HIDDEN) {
+                titleNotice = true;
+                view.postDelayed(clearNotice, NOTICE_TIMEOUT);
+            }
+        }
+        String code = playing && !audioOnly && !photoActive && !live ? value(status, "quality_notice") : "";
+        if (changedItem || !qualityNotice.equals(code)) dismissQualityNotice();
+        boolean announced = qualityNoticePending && !code.isEmpty();
+        if (announced) {
+            dismissQualityNotice();
+            qualityNotice = code;
+            view.postDelayed(clearQualityNotice, NOTICE_TIMEOUT);
+        }
         if (setArtwork(!photoActive && !idle && audioOnly ? value(item, "id") : "")) changed |= AUDIO_CHANGED;
         if ((changed & PHOTO_CHANGED) != 0) schedulePhotoClock();
         view.refresh(changed);
+        return announced;
     }
+
+    void liveStill(LiveStill still) {
+        liveStill = still;
+        stillChanged();
+    }
+
+    void stillChanged() { view.refresh(PLAYBACK_CHANGED); }
 
     /** Images are retained only for the current item; the producer owns their lifetime. */
     void scenes(Bitmap[] images, double[] seconds) {
@@ -357,6 +420,7 @@ final class Overlay {
     void setResumed(boolean resumed) {
         if (this.resumed == resumed) return;
         this.resumed = resumed;
+        if (!resumed) dismissQualityNotice();
         nav.event(RESUME, resumed ? 1 : 0, 0, 0, 0, position, null);
         scheduleNavigation();
         schedulePhotoClock();
@@ -381,9 +445,61 @@ final class Overlay {
                 | (photoLoading ? PHOTO_LOADING : 0) | (photoMusic ? PHOTO_MUSIC : 0)
                 | (photoFill ? PHOTO_FILL : 0) | (live ? LIVE : 0) | (undoSkip ? UNDO_SKIP : 0)
                 | (playRequested ? PLAY_REQUESTED : 0) | (hasPhotoInfo() ? PHOTO_INFO : 0)
-                | (qr != null ? QR_READY : 0) | (reducedMotion ? REDUCED_MOTION : 0);
+                | (qr != null ? QR_READY : 0) | (reducedMotion ? REDUCED_MOTION : 0)
+                | (youtubeVideo ? YOUTUBE_VIDEO : 0);
         nav.inputs(flags, volume, dimSeconds);
         if (nav.sync(resets, highlight, position, duration, confirmSeek)) scheduleNavigation();
+    }
+
+    private int updateVideoSettings(JSONArray options, JSONObject plan) {
+        boolean sdr = plan != null && plan.optBoolean("prefer_sdr");
+        boolean fps = appliedSettings != null && appliedSettings.optBoolean("prefer_fps");
+        int height = appliedSettings == null ? 0 : appliedSettings.optInt("max_height");
+        if (videoOptions == options && sdr == preferSdr && fps == preferFps && height == maxHeight) return 0;
+        int changes = LIST_CHANGED;
+        if (videoOptions != options || options != null && sdr != preferSdr) {
+            videoOptions = options;
+            SparseArray<Double> tiers = new SparseArray<>(size(options));
+            for (int i = 0; i < size(options); i++) {
+                JSONObject option = rowAt(options, i);
+                if (option == null || sdr && option.optBoolean("hdr")) continue;
+                int h = option.optInt("height");
+                if (h <= 0) continue;
+                double rate = option.optDouble("fps", 0);
+                if (!Double.isFinite(rate) || rate < 0) rate = 0;
+                Double oldRate = tiers.get(h);
+                if (oldRate == null || rate > oldRate) tiers.put(h, rate);
+            }
+            if (!sameResolutionHeights(videoTiers, tiers)) changes |= QUALITY_ROWS_CHANGED;
+            videoTiers = tiers;
+        }
+        preferSdr = sdr;
+        preferFps = fps;
+        maxHeight = height;
+        nav.rows(Menu.DYNAMIC_RANGE, 2, preferSdr ? 1 : 0);
+        nav.rows(Menu.RESOLUTION, AUTO_RESOLUTION_ROWS + videoTiers.size(), selectedResolution());
+        return changes;
+    }
+
+    private static boolean sameResolutionHeights(SparseArray<Double> a, SparseArray<Double> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) if (a.keyAt(i) != b.keyAt(i)) return false;
+        return true;
+    }
+
+    private int resolutionHeight(int row) {
+        int index = videoTiers.size() - 1 - (row - AUTO_RESOLUTION_ROWS);
+        return row >= AUTO_RESOLUTION_ROWS && index >= 0 ? videoTiers.keyAt(index) : 0;
+    }
+
+    private int resolutionRow(int height) {
+        int index = videoTiers.indexOfKey(height);
+        return index < 0 ? NONE : AUTO_RESOLUTION_ROWS + videoTiers.size() - 1 - index;
+    }
+
+    private int selectedResolution() {
+        if (maxHeight <= 0) return preferFps ? 1 : 0;
+        return preferFps ? NONE : resolutionRow(maxHeight);
     }
 
     private void updateSettingsMenus() {
@@ -433,15 +549,17 @@ final class Overlay {
     void address(String url, Bitmap qr, JSONObject device) {
         String newUrl = url == null ? "" : url;
         String newName = value(device, "model");
-        String newRecommendation = value(device, "recommendation");
+        int height = device == null ? -1 : device.optInt("max_height", -1);
+        int fps = device == null ? 0 : device.optInt("fps");
         boolean changedUrl = !newUrl.equals(this.url);
         if (!changedUrl && qr == this.qr && newName.equals(deviceName)
-                && newRecommendation.equals(recommendation)) return;
+                && height == recommendedHeight && fps == recommendedFps) return;
         if (idle && changedUrl && this.url.isEmpty()) interact();
         this.url = newUrl;
         this.qr = qr;
         deviceName = newName;
-        recommendation = newRecommendation;
+        recommendedHeight = height;
+        recommendedFps = fps;
         if (changedUrl) updateDescription();
         syncNavigation(0, NONE, false);
         view.refresh(ADDRESS_CHANGED);
@@ -463,6 +581,7 @@ final class Overlay {
         nav.release();
         view.removeCallbacks(clearNotice);
         view.removeCallbacks(clearMessage);
+        dismissQualityNotice();
         if (artworkRequest != null) artworkRequest.cancel();
         if (view.getParent() instanceof FrameLayout) ((FrameLayout) view.getParent()).removeView(view);
     }
@@ -583,6 +702,12 @@ final class Overlay {
             JSONObject command = new JSONObject(resolved);
             String op = command.optString("op");
             if ("undo_skip".equals(op)) command.put("key", itemKey);
+            if (command.has("_height_row")) {
+                int height = resolutionHeight(command.getInt("_height_row"));
+                if (height <= 0) return null;
+                command.remove("_height_row");
+                command.getJSONObject("patch").put("max_height", height);
+            }
             if (!command.has("_row")) return command;
             int row = command.getInt("_row");
             command.remove("_row");
@@ -627,14 +752,17 @@ final class Overlay {
 
     private static boolean sameTracks(JSONArray old, JSONArray next) {
         if (old == next) return true;
-        if (size(old) != size(next)) return false;
-        for (int i = 0; i < size(old); i++) {
-            JSONObject a = old.optJSONObject(i), b = next.optJSONObject(i);
-            if (!trackLanguage(old, i).equals(trackLanguage(next, i))
-                    || !value(a, "label").equals(value(b, "label"))
-                    || !value(a, "id").equals(value(b, "id"))) return false;
-        }
+        int count = size(old);
+        if (count != size(next)) return false;
+        for (int i = 0; i < count; i++) if (!sameTrack(old, i, next, i)) return false;
         return true;
+    }
+
+    private static boolean sameTrack(JSONArray old, int i, JSONArray next, int j) {
+        if (i == j && (i == NONE || old == next)) return true;
+        JSONObject a = rowAt(old, i), b = rowAt(next, j);
+        return trackLanguage(old, i).equals(trackLanguage(next, j))
+                && value(a, "label").equals(value(b, "label")) && value(a, "id").equals(value(b, "id"));
     }
 
     private static boolean sameSegments(JSONArray old, JSONArray next) {
@@ -657,6 +785,18 @@ final class Overlay {
         return track == null ? tracks.optString(index, "") : value(track, "language");
     }
 
+    private static int trackIndex(JSONArray rows, int previous, String id, String language) {
+        if (id.isEmpty() && language.isEmpty()) return NONE;
+        int count = size(rows);
+        if (previous >= 0 && previous < count && matchesTrack(rows, previous, id, language)) return previous;
+        for (int i = 0; i < count; i++) if (matchesTrack(rows, i, id, language)) return i;
+        return NONE;
+    }
+
+    private static boolean matchesTrack(JSONArray rows, int index, String id, String language) {
+        return id.isEmpty() ? language.equals(trackLanguage(rows, index)) : id.equals(value(rowAt(rows, index), "id"));
+    }
+
     private boolean selectedCaption(int row) {
         if (row == 0) return subtitle.isEmpty() && subtitleId.isEmpty();
         String id = value(rowAt(captions, row - 1), "id");
@@ -672,7 +812,10 @@ final class Overlay {
         String label = value(rowAt(rows, index), "label");
         if (!label.isEmpty()) return label;
         String tag = trackLanguage(rows, index);
-        if (tag.isEmpty()) return value(rowAt(rows, index), "id");
+        return tag.isEmpty() ? value(rowAt(rows, index), "id") : languageLabel(tag);
+    }
+
+    private String languageLabel(String tag) {
         String name = Locale.forLanguageTag(tag).getDisplayName(strings.locale());
         return name.isEmpty() ? tag : name;
     }
@@ -701,21 +844,43 @@ final class Overlay {
         return true;
     }
 
-    private Scene scene() {
-        Scene scene = SCENES[nav.scene()];
-        return scene == Scene.HIDDEN && !photoActive && !notice.isEmpty() ? Scene.NOTICE : scene;
-    }
-
     private void clearNotice() {
-        if (setNotice("")) view.refresh(NOTICE_CHANGED);
+        titleNotice = false;
+        view.refresh(0);
     }
 
-    private boolean setNotice(String text) {
+    private void dismissNotice() {
+        if (!titleNotice) return;
+        titleNotice = false;
         view.removeCallbacks(clearNotice);
-        boolean changed = !notice.equals(text);
-        notice = text;
-        if (!notice.isEmpty()) view.postDelayed(clearNotice, NOTICE_TIMEOUT);
-        return changed;
+    }
+
+    private void clearQualityNotice() {
+        dismissQualityNotice();
+        view.refresh(0);
+    }
+
+    private void dismissQualityNotice() {
+        if (qualityNotice.isEmpty()) return;
+        qualityNotice = "";
+        view.removeCallbacks(clearQualityNotice);
+    }
+
+    private String qualityNoticeLabel(String code) {
+        String reason;
+        switch (code) {
+            case "timeout": reason = tr("Higher quality check timed out."); break;
+            case "unavailable": reason = tr("Could not check higher qualities."); break;
+            case "limited": reason = tr("YouTube offered only lower quality this time."); break;
+            case "rejected": reason = tr("The higher-quality stream was unavailable."); break;
+            default: return "";
+        }
+        String format = videoFormat();
+        return format.isEmpty() ? reason : format + "  ·  " + reason;
+    }
+
+    private String videoFormat() {
+        return OverlayVideoDetails.format(videoWidth, videoHeight, strings.frameRate(videoFps), hdr, video);
     }
 
     private void setMessage(String text) {
@@ -751,7 +916,9 @@ final class Overlay {
             case CAPTIONS: return tr("Subtitles");
             case CONNECT: return tr("Open the controller");
             case SETTINGS: return tr("Settings");
+            case VIDEO_QUALITY: return tr("Video quality");
             case UNDO: return tr("Undo skip");
+            case SEEK: return tr("Seek");
             default: return "";
         }
     }
@@ -770,7 +937,7 @@ final class Overlay {
             case CONNECT: return Icon.QR;
             case SETTINGS: return Icon.SETTINGS;
             case STOP_MUSIC: return Icon.MUSIC_OFF;
-            case PHOTO_LAYOUT: return Icon.VIDEO;
+            case PHOTO_LAYOUT: case VIDEO_QUALITY: return Icon.VIDEO;
             case UNDO: return Icon.UNDO;
             default: return Icon.LIST;
         }
@@ -783,12 +950,18 @@ final class Overlay {
     }
 
     final class Display extends ViewGroup {
+        private static final float TITLE_BASELINE = 32, INFO_BASELINE = 59, INFO_SIZE = 17;
+        private static final float VIDEO_INFO_SIZE = 16, LABEL_GAP = 12;
+        private static final float VIDEO_GAP = 7, VIDEO_TRACK_ICON = 18, VIDEO_MIN_SIZE = 12;
+        private static final float SCRUB_RADIUS = 5.5f;
+        private static final float TOP_STACK_GAP = 6, WARNING_HEIGHT = 52, LOADING_HEIGHT = 30;
+
         private final TvPaint p = new TvPaint();
         private final Region content, buttonBases, focusRing, buttonIcons, actionLabel, clock, progress, warning;
         private final int[] buttons = new int[SEEK];
         private float width = 960, height = 540, scale = 1, origin, density;
-        private boolean stacked;
-        private int buttonMask, buttonCount, measuredRows, trackWidthPx = 1;
+        private boolean stacked, measuredCompactVideo;
+        private int buttonMask, buttonCount, measuredRows;
         private int viewportWidth = -1, viewportHeight = -1;
         private float row = 54;
 
@@ -799,10 +972,11 @@ final class Overlay {
         private float[] markerBounds = new float[0];
         private int[] markerColors = new int[0];
         private double markerDuration;
-        private boolean seekFocused, drawnLive;
+        private boolean seekFocused, drawnLive, drawnRail;
         private long elapsedSecond = -1, totalSecond = -1;
         private String clockLabel = "", totalLabel = "";
         private String warningText = "", warningLabel = "";
+        private boolean warningIsQualityNotice;
         private float warningY;
 
         Display(Activity activity) {
@@ -812,7 +986,7 @@ final class Overlay {
             setContentDescription("LineUp");
             content = new Region(activity, this::drawContent);
             clock = new Region(activity, this::drawClock);
-            progress = new Region(activity, this::drawProgress);
+            progress = new Region(activity, this::drawProgress, true);
             buttonBases = new Region(activity, this::drawButtonBases);
             focusRing = new Region(activity, this::drawPlaybackFocus);
             focusRing.setAlpha(0);
@@ -822,7 +996,11 @@ final class Overlay {
         }
 
         void refresh(int changed) {
-            Scene scene = scene();
+            Scene scene = SCENES[nav.scene()];
+            if (titleNotice) {
+                if (scene == Scene.HIDDEN) scene = Scene.NOTICE;
+                else dismissNotice();
+            }
             Menu menu = nav.menu();
             int focus = nav.focus(), listFocus = nav.listFocus(), listStart = nav.listStart();
             boolean sceneChanged = scene != drawnScene;
@@ -835,13 +1013,20 @@ final class Overlay {
             boolean listMoved = scene == Scene.MENU && (menu != drawnMenu || listFocus != drawnListFocus
                     || listStart != drawnListStart);
             boolean buttonsChanged = updateButtons();
-            if (scene.hasControls() && focus != SEEK && !validSceneCell(focus)) buttonFocus = focus;
+            if (transportGeometryChanged()) requestLayout();
+            if (scene.hasControls() && !validSceneCell(focus)) buttonFocus = focus;
             boolean focusChanged = buttonFocus != drawnFocus;
             int sceneCell = validSceneCell(focus) && scene.hasControls() ? focus : NONE;
             int previousSceneCell = drawnSceneCell;
+            String text = scene == Scene.PROTECTED ? "" : !message.isEmpty() ? message
+                    : photoActive ? photoError : error;
+            boolean qualityWarning = text.isEmpty() && !qualityNotice.isEmpty()
+                    && (scene == Scene.HIDDEN || scene.hasVideoTitle());
+            if (qualityWarning) text = qualityNotice;
+            boolean warningVisibilityChanged = text.isEmpty() != warningText.isEmpty();
             boolean redrawContent = sceneChanged || fill != background || appearance || sceneCell != drawnSceneCell
                     || scene == Scene.IDLE && focusChanged || listMoved || buttonsChanged
-                    || (scene.contentMask & changed) != 0;
+                    || scene.hasVideoTitle() && warningVisibilityChanged || (scene.contentMask & changed) != 0;
             drawnScene = scene;
             drawnMenu = menu;
             background = fill;
@@ -860,11 +1045,14 @@ final class Overlay {
                     || scene.hasControls() && (changed & BUTTON_LABELS_CHANGED) != 0) actionLabel.invalidate();
             if (controlsChanged || buttonsChanged || scene.hasControls() && focusChanged) placePlaybackFocus();
 
+            boolean rail = scene.hasProgress() && !live && Double.isFinite(duration) && duration > 0;
+            boolean railChanged = rail != drawnRail;
+            drawnRail = rail;
             if (scene.hasProgress()) {
                 double scrub = nav.scrub();
                 double time = scrub >= 0 ? scrub : shownPosition();
-                long elapsed = Math.max(0, (long) time);
-                long total = duration > 0 && !live ? (long) duration : -1;
+                long elapsed = live ? 0 : Math.max(0, (long) time);
+                long total = rail ? (long) duration : -1;
                 boolean liveChanged = live != drawnLive;
                 drawnLive = live;
                 boolean clockChanged = elapsed != elapsedSecond || total != totalSecond || appearance || liveChanged;
@@ -876,29 +1064,39 @@ final class Overlay {
                     clock.invalidate();
                 }
 
-                int pixels = duration > 0 && !live ? (int) Math.round(trackWidthPx * Math.min(1, time / duration)) : 0;
-                boolean seek = focus == SEEK;
-                boolean spans = appearance || liveChanged || (changed & SEGMENTS_CHANGED) != 0 || markerDuration != duration;
-                if (spans || progressChanged) updateMarkers();
-                if (pixels != progressPx || seek != seekFocused || progressChanged || spans) {
-                    progressPx = pixels;
-                    seekFocused = seek;
-                    progress.invalidate();
+                if (rail) {
+                    int pixels = (int) Math.round(Math.max(0, viewportWidth) * Math.max(0, Math.min(1, time / duration)));
+                    boolean seek = focus == SEEK || scrub >= 0;
+                    boolean spans = railChanged || appearance || (changed & SEGMENTS_CHANGED) != 0
+                            || markerDuration != duration;
+                    if (spans) updateMarkers();
+                    if (seek != seekFocused) actionLabel.invalidate();
+                    if (pixels != progressPx || seek != seekFocused || spans) {
+                        progressPx = pixels;
+                        seekFocused = seek;
+                        progress.invalidate();
+                    }
                 }
             } else if (progressChanged) {
                 clock.invalidate();
+            }
+            if (!rail && railChanged) {
+                if (seekFocused) actionLabel.invalidate();
+                seekFocused = false;
                 progress.invalidate();
             }
 
-            String text = scene == Scene.PROTECTED ? "" : !message.isEmpty() ? message
-                    : photoActive ? photoError : error;
-            float y = idle || audioOnly || menu != Menu.NONE ? 3 : 12;
-            boolean textChanged = !warningText.equals(text);
-            if (textChanged || appearance) {
+            float y = scene.hasVideoTitle() ? videoTitleBottom() + TOP_STACK_GAP
+                    : !rail && (idle || audioOnly || menu != Menu.NONE) ? 3 : 12;
+            boolean textChanged = warningIsQualityNotice != qualityWarning || !warningText.equals(text);
+            if (textChanged || appearance || qualityWarning && (changed & PLAYBACK_CHANGED) != 0) {
                 warningText = text;
-                warningLabel = tr(text).replace('\n', ' ');
+                warningIsQualityNotice = qualityWarning;
+                String label = (qualityWarning ? qualityNoticeLabel(text) : strings.message(text)).replace('\n', ' ');
+                if (!label.equals(warningLabel) || appearance) warning.invalidate();
+                warningLabel = label;
             }
-            if (textChanged || !text.isEmpty() && (y != warningY || appearance)) warning.invalidate();
+            if (!text.isEmpty() && y != warningY) warning.invalidate();
             warningY = y;
         }
 
@@ -910,7 +1108,6 @@ final class Overlay {
             for (int remaining = mask; remaining != 0; remaining &= remaining - 1) {
                 buttons[buttonCount++] = Integer.numberOfTrailingZeros(remaining);
             }
-            if (measuredRows != buttonRows()) requestLayout();
             return true;
         }
 
@@ -919,14 +1116,18 @@ final class Overlay {
             return NONE;
         }
 
-        private int buttonRows() { return nav.buttonRows(); }
+        private boolean compactVideo() { return nav.videoBaseline() > 0; }
+
+        private boolean transportGeometryChanged() {
+            return measuredRows != nav.buttonRows() || measuredCompactVideo != compactVideo();
+        }
 
         @Override protected void onMeasure(int widthSpec, int heightSpec) {
             int w = MeasureSpec.getSize(widthSpec), h = MeasureSpec.getSize(heightSpec);
             setMeasuredDimension(w, h);
             float newDensity = getResources().getDisplayMetrics().density;
             boolean viewportChanged = w != viewportWidth || h != viewportHeight || newDensity != density;
-            if (!viewportChanged && measuredRows == buttonRows()) return;
+            if (!viewportChanged && !transportGeometryChanged()) return;
             viewportWidth = w;
             viewportHeight = h;
             density = newDensity;
@@ -943,24 +1144,28 @@ final class Overlay {
             }
             if (viewportChanged) nav.event(RESIZE, w, h, density, 0, position, null);
             stacked = nav.stacked();
-            measuredRows = buttonRows();
+            measuredRows = nav.buttonRows();
+            measuredCompactVideo = compactVideo();
             width = nav.width();
             scale = nav.scale();
             p.setUiScale(scale);
             origin = nav.origin();
             height = nav.height();
             row = nav.row();
-            trackWidthPx = nav.trackWidthPx();
-            float right = width - MARGIN - 12, y = panelY();
-            clock.measureRegion(right - 142, y + 39, right + 4, y + 70);
-            progress.measureRegion(MARGIN + 5, y + 69, right + 7, y + 89);
+            float right = controlRight(), y = panelY();
+            float clockY = y + clockBaseline();
+            clock.measureRegion(right - nav.clockWidth() - 2, clockY - 19, right + 2, clockY + 11);
+            int railBottom = (int) Math.ceil(nav.railHeightPx() / 2 + SCRUB_RADIUS * scale);
+            progress.measureAt(0, 0, w, Math.min(h, railBottom));
             float firstX = controlLeft(), firstY = rowTop(), lastY = firstY + measuredRows * row;
             buttonBases.measureRegion(firstX - 2, firstY - 2, right + 2, lastY + 2);
             buttonIcons.measureRegion(firstX - 2, firstY - 2, right + 2, lastY + 2);
             focusRing.measureRegion(firstX - 2, firstY - 2, firstX + controlWidth() + 2, firstY + row + 2);
-            actionLabel.measureRegion(firstX, lastY, right, lastY + 27);
+            float actionX = actionRight(), actionY = y + actionBaseline();
+            actionLabel.measureRegion(actionX - nav.actionWidth() - 2, actionY - 20, actionX + 2, actionY + 11);
             float warningLeft = (width - warningWidth()) / 2;
-            warning.measureRegion(warningLeft - 1, 2, width - warningLeft + 1, 65);
+            warning.measureRegion(warningLeft - 1, 2, width - warningLeft + 1,
+                    videoTitleBottom() + TOP_STACK_GAP + WARNING_HEIGHT + 1);
             // Geometry changes can affect a display list even if a rounded region keeps the same size.
             content.invalidate();
             clock.invalidate();
@@ -992,11 +1197,15 @@ final class Overlay {
         // which HWUI ignores on Android 8.
         private final class Region extends View {
             private final Consumer<Canvas> draw;
+            private final boolean physical;
             private int left, top;
 
-            Region(Activity activity, Consumer<Canvas> draw) {
+            Region(Activity activity, Consumer<Canvas> draw) { this(activity, draw, false); }
+
+            Region(Activity activity, Consumer<Canvas> draw, boolean physical) {
                 super(activity);
                 this.draw = draw;
+                this.physical = physical;
                 setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
                 Display.this.addView(this);
             }
@@ -1019,6 +1228,10 @@ final class Overlay {
             void place() { layout(left, top, left + getMeasuredWidth(), top + getMeasuredHeight()); }
 
             @Override protected void onDraw(Canvas c) {
+                if (physical) {
+                    draw.accept(c);
+                    return;
+                }
                 c.save();
                 c.translate(origin - left, -top);
                 c.scale(scale, scale);
@@ -1031,22 +1244,34 @@ final class Overlay {
 
         boolean hasUi() { return drawnScene != Scene.HIDDEN || !warningLabel.isEmpty(); }
 
-        float warningBottom() { return warningLabel.isEmpty() ? 0 : (warningY + 52) * scale; }
+        float topOverlayBottom() {
+            float bottom = liveStill == null ? 0 : liveStill.badgeBottom();
+            if (!warningLabel.isEmpty()) return Math.max(bottom, (warningY + WARNING_HEIGHT) * scale);
+            if (drawnScene.hasVideoTitle()) {
+                float titleBottom = videoTitleBottom() + (showLoadingBadge() ? TOP_STACK_GAP + LOADING_HEIGHT : 0);
+                return Math.max(bottom, titleBottom * scale);
+            }
+            if (!drawnRail) return bottom;
+            float rail = nav.railHeightPx();
+            return Math.max(bottom, seekFocused ? Math.max(rail, rail / 2 + SCRUB_RADIUS * scale) : rail);
+        }
 
         void drawPreview(Canvas c) {
             c.save();
             c.clipRect(0, 0, getWidth(), getHeight());
+            c.save();
             c.translate(origin, 0);
             c.scale(scale, scale);
             drawContent(c);
             drawClock(c);
-            drawProgress(c);
             drawButtonBases(c);
             int index = indexOf(drawnFocus);
             if (drawnScene.hasControls() && index >= 0) controlRing(c, buttonX(index), buttonY(index));
             drawButtonIcons(c);
             drawActionLabel(c);
             drawWarning(c);
+            c.restore();
+            drawProgress(c);
             c.restore();
         }
 
@@ -1058,10 +1283,10 @@ final class Overlay {
                 case MENU: drawList(c); break;
                 case AUDIO: drawAudio(c); break;
                 case AUDIO_CONTROLS: drawAudio(c); drawControls(c); break;
-                case CONTROLS: drawControls(c); break;
+                case CONTROLS: drawVideoTitle(c); drawControls(c); break;
                 case PHOTOS: drawPhotoInfo(c); drawControls(c); break;
                 case PHOTO_INFO: drawPhotoInfo(c); break;
-                case NOTICE: drawNowPlaying(c); break;
+                case NOTICE: drawVideoTitle(c); break;
                 case PROTECTED:
                     if (!reducedMotion) p.screensaverLogo(c, nav.markX() - 18, nav.markY() - 18, 36);
                     break;
@@ -1108,7 +1333,8 @@ final class Overlay {
                 p.text(c, deviceName, x, y + 372, 15, palette.muted, true, textW);
             } else {
                 p.text(c, deviceName, x, y + 221, 16, palette.muted, true, textW);
-                p.wrap(c, tr(recommendation), x, y + 245, 16, palette.muted, textW, 2);
+                p.wrap(c, strings.recommendation(recommendedHeight, recommendedFps),
+                        x, y + 245, 16, palette.muted, textW, 2);
             }
 
             float yButtons = nav.idleRowY();
@@ -1129,9 +1355,16 @@ final class Overlay {
 
         private void drawAudio(Canvas c) {
             float y = 22;
-            brand(c, MARGIN, y, tr("NOW LISTENING"));
+            String detail = tr("NOW LISTENING");
+            brand(c, MARGIN, y, detail);
             float x = MARGIN, aw = width - 2 * MARGIN;
-            float ah = Math.max(52, panelY() - (showScenes() ? 285 : 150));
+            if (!playlistName.isEmpty()) {
+                float available = aw - 151 - LABEL_GAP - p.textWidth(detail, 16, true);
+                if (available >= 50) p.right(c, playlistName, width - MARGIN, y + 24, 16,
+                        palette.muted, false, Math.min(355, available));
+            }
+            boolean scenes = showScenes();
+            float ah = Math.max(52, panelY() - (scenes ? 285 : 190));
             if (!stacked) {
                 ah = Math.max(80, panelY() - 81);
                 aw = Math.min(360, ah * 16 / 9);
@@ -1147,12 +1380,13 @@ final class Overlay {
             float ty = stacked ? y + ah + 82 : y + 93;
             float tw = width - tx - MARGIN;
             p.text(c, tr("Audio only"), tx, ty, 16, palette.accent, true, tw);
-            p.wrap(c, heading(), tx, ty + 34, 26, palette.text, tw, 2);
-            if (!stacked && !nextTitle.isEmpty()) {
+            float lower = (scenes ? nav.sceneY() : panelY()) - 10;
+            p.wrap(c, heading(), tx, ty + 34, 26, palette.text, tw, ty + 68 < lower ? 2 : 1);
+            if (!stacked && !nextTitle.isEmpty() && ty + 100 < lower) {
                 p.wrap(c, fmt("Up next: {title}", "title", nextTitle), tx, ty + 100,
-                        19, palette.muted, tw, showScenes() ? 1 : 2);
+                        19, palette.muted, tw, ty + 125 < lower ? 2 : 1);
             }
-            if (showScenes()) drawSceneStrip(c);
+            if (scenes) drawSceneStrip(c);
         }
 
         private void drawSceneStrip(Canvas c) {
@@ -1169,13 +1403,15 @@ final class Overlay {
             String name = photoTitle.isEmpty() ? photoName : photoTitle;
             if ("ambient".equals(photoLayout)) {
                 float left = width * .65f, x = left + 18, y = height * .38f, w = width - x - 16;
+                if (drawnScene.hasControls()) y = Math.min(y, panelY() - 185);
                 p.box(c, left, 0, width - left + origin / scale, height, 0, palette.page);
                 p.text(c, tr("LINEUP  /  AMBIENT"), x, y, 16, palette.accent, true, w);
                 p.text(c, ambientTime, x - 3, y + 76, stacked ? 47 : 67, palette.text, true, w + 3);
                 p.wrap(c, ambientDate, x, y + 107, 18, palette.muted, w, 2);
                 p.box(c, x, y + 145, 30, 2, 1, palette.outline);
                 p.text(c, photoName, x, y + 174, 19, palette.text, false, w);
-            } else if ("frame".equals(photoLayout) || "memories".equals(photoLayout) || "music".equals(photoLayout)) {
+            } else if (!drawnScene.hasControls()
+                    && ("frame".equals(photoLayout) || "memories".equals(photoLayout) || "music".equals(photoLayout))) {
                 float y = height * .86f, x = MARGIN, w = width - 2 * MARGIN;
                 p.box(c, -origin / scale, y, width + 2 * origin / scale, height - y, 0, palette.page);
                 if ("music".equals(photoLayout)) {
@@ -1187,8 +1423,7 @@ final class Overlay {
                 } else {
                     p.text(c, "memories".equals(photoLayout) ? tr("LINEUP  /  MEMORIES") : tr("LINEUP  /  GALLERY"),
                             x, y + 23, 16, palette.accent, true, w);
-                    String date = photoDate.length() >= 10 && photoDate.charAt(4) == '-' && photoDate.charAt(7) == '-'
-                            ? photoDate.substring(0, 10) : photoDate;
+                    String date = photoDay();
                     float dateWidth = date.isEmpty() ? 0 : 110;
                     p.text(c, name, x, y + 53, 24, palette.text, true, w - dateWidth);
                     if (dateWidth > 0) p.center(c, date, width - MARGIN - dateWidth / 2, y + 46,
@@ -1202,32 +1437,124 @@ final class Overlay {
             }
         }
 
+        private String photoDay() {
+            return photoDate.length() >= 10 && photoDate.charAt(4) == '-' && photoDate.charAt(7) == '-'
+                    ? photoDate.substring(0, 10) : photoDate;
+        }
+
         private float panelY() { return nav.panelY(); }
         private float controlLeft() { return nav.controlLeft(); }
-        private float controlTrackWidth() { return nav.trackWidth(); }
+        private float controlRight() { return controlLeft() + nav.contentWidth(); }
         private float controlWidth() { return nav.buttonWidth(); }
         private float rowTop() { return nav.rowTop(); }
+        private float actionRight() { return controlRight() - (compactVideo() ? nav.clockWidth() + LABEL_GAP : 0); }
+        private float actionBaseline() { return compactVideo() ? nav.videoBaseline() : TITLE_BASELINE; }
+        private float clockBaseline() { return compactVideo() ? nav.videoBaseline() : INFO_BASELINE; }
 
         private void drawControls(Canvas c) {
-            float y = panelY(), w = width - MARGIN * 2, x = controlLeft(), textW = controlTrackWidth();
-            p.box(c, MARGIN, y, w, height - y - 23, 16, alpha(palette.panel, 245));
-            if (photoActive) {
-                String heading = photoTitle.isEmpty() ? photoName : photoTitle;
-                p.text(c, tr("Photos"), x, y + 28, 17, palette.accent, true, textW);
-                p.text(c, heading, x, y + 63, 26, palette.text, true, textW - 142);
-                String details = photoLoading ? tr("Loading…") : photoPaused ? tr("Paused") : "";
-                p.text(c, details, x, y + 86, 16, palette.muted, false, textW - 142);
-                if (photoCount > 0) p.center(c, (photoIndex + 1) + " / " + photoCount,
-                        width - MARGIN - 78, y + 58, 18, palette.muted, false, 128);
+            float inset = nav.panelInset(), y = panelY(), x = controlLeft(), textW = nav.contentWidth();
+            p.box(c, inset, y, width - inset * 2, nav.panelHeight(), nav.panelRadius(),
+                    alpha(palette.panel, nav.panelOpacity()));
+            if (drawnScene == Scene.CONTROLS) {
+                if (!showingStill()) {
+                    drawVideoHeader(c, x, y + nav.videoBaseline(), actionRight() - nav.actionWidth() - LABEL_GAP - x);
+                }
                 return;
             }
-            p.text(c, audioOnly ? channel : heading(), x, y + 29, 24, palette.text, true, textW);
-            p.text(c, playbackInfo(), x, y + 59, 17, palette.muted, false, textW - 142);
+            float titleWidth = textW - nav.actionWidth() - LABEL_GAP;
+            float infoWidth = textW - nav.clockWidth() - LABEL_GAP;
+            if (photoActive) {
+                String heading = photoTitle.isEmpty() ? photoName : photoTitle;
+                p.text(c, heading.isEmpty() ? tr("Photos") : heading, x, y + TITLE_BASELINE,
+                        24, palette.text, true, titleWidth);
+                StringBuilder details = new StringBuilder(heading.isEmpty() ? tr("Slideshow") : tr("Photos"));
+                if (photoLoading || photoPaused) append(details, photoLoading ? tr("Loading…") : tr("Paused"));
+                if ("music".equals(photoLayout)) {
+                    append(details, photoMusic && !title.isEmpty() ? title : tr("No music playing"));
+                } else if ("frame".equals(photoLayout) || "memories".equals(photoLayout)) {
+                    append(details, photoDay());
+                }
+                p.text(c, details.toString(), x, y + INFO_BASELINE, INFO_SIZE, palette.muted, false, infoWidth);
+                if (photoCount > 0) p.right(c, (photoIndex + 1) + " / " + photoCount,
+                        controlRight(), y + INFO_BASELINE, INFO_SIZE, palette.text, false, nav.clockWidth());
+                return;
+            }
+            p.text(c, audioOnly && !channel.isEmpty() ? channel : heading(), x, y + TITLE_BASELINE,
+                    24, palette.text, true, titleWidth);
+            drawAudioInfo(c, x, y + INFO_BASELINE, infoWidth);
+        }
+
+        private void drawVideoHeader(Canvas c, float x, float y, float w) {
+            String format = videoFormat();
+            String videoCodec = OverlayVideoDetails.videoCodec(video);
+            String audioCodec = OverlayVideoDetails.audioCodec(audio);
+            String track = videoTrackLabel(audioTracks, audioIndex, "");
+            if (track.isEmpty()) track = videoTrackLabel(audioLabel, audioLanguage);
+            if (track.isEmpty()) track = audioCodec.isEmpty() ? tr("Unknown") : audioCodec;
+            String labelCodec = OverlayVideoDetails.audioCodec(track);
+            if (!labelCodec.isEmpty()) track = labelCodec;
+            String caption = selectedCaption(0) ? tr("Off") : videoTrackLabel(captions, captionIndex, subtitle);
+            if (caption.isEmpty()) caption = tr("On");
+
+            float size = VIDEO_INFO_SIZE, right = x + w;
+            float formatWidth = p.textWidth(format, size, false);
+            float audioWidth = p.textWidth(track, size, false);
+            float captionWidth = p.textWidth(caption, size, false);
+            float fixed = 2 * VIDEO_TRACK_ICON + VIDEO_GAP * (format.isEmpty() ? 1 : 2);
+            // Keep the entire format group and useful portions of both track labels on narrow screens.
+            float minimum = formatWidth + Math.min(audioWidth, 52) + Math.min(captionWidth, 52);
+            if (minimum > w - fixed) {
+                size = Math.max(VIDEO_MIN_SIZE, size * (w - fixed) / minimum);
+                formatWidth = p.textWidth(format, size, false);
+                audioWidth = p.textWidth(track, size, false);
+                captionWidth = p.textWidth(caption, size, false);
+            }
+            float trackSpace = Math.max(0, w - fixed - formatWidth);
+            float audioFit = OverlayVideoDetails.audioWidth(trackSpace, audioWidth, captionWidth);
+            float captionFit = Math.min(captionWidth, trackSpace - audioFit);
+            if (!format.isEmpty()) {
+                p.text(c, format, x, y, size, palette.text, false, formatWidth);
+                x += formatWidth + VIDEO_GAP;
+            }
+            drawVideoTrack(c, Icon.AUDIO, track, x, y, size, audioFit);
+            x += VIDEO_TRACK_ICON + audioFit + VIDEO_GAP;
+            drawVideoTrack(c, Icon.SUBTITLE, caption, x, y, size, captionFit);
+            x += VIDEO_TRACK_ICON + captionFit;
+            if (loading && warningText.isEmpty()) {
+                drawVideoExtra(c, tr("Loading…"), x, y, size, right, palette.accent);
+            } else {
+                x += drawVideoExtra(c, videoCodec, x, y, size, right, palette.muted);
+                if (!track.equals(audioCodec)) drawVideoExtra(c, audioCodec, x, y, size, right, palette.muted);
+            }
+        }
+
+        private String videoTrackLabel(JSONArray tracks, int index, String fallbackLanguage) {
+            String language = trackLanguage(tracks, index);
+            return videoTrackLabel(value(rowAt(tracks, index), "label"), language.isEmpty() ? fallbackLanguage : language);
+        }
+
+        private String videoTrackLabel(String label, String language) {
+            label = label.trim();
+            if (!label.isEmpty() && !label.equalsIgnoreCase(language)) return OverlayVideoDetails.singleLine(label);
+            return language.isEmpty() || "und".equalsIgnoreCase(language) ? "" : languageLabel(language);
+        }
+
+        private void drawVideoTrack(Canvas c, Icon icon, String label, float x, float y, float size, float w) {
+            p.icon(c, icon, x + 7, y - 6, 15, palette.muted);
+            if (w > 0) p.text(c, label, x + VIDEO_TRACK_ICON, y, size, palette.muted, false, w);
+        }
+
+        private float drawVideoExtra(Canvas c, String text, float x, float y, float size, float right, int color) {
+            if (text.isEmpty()) return 0;
+            float w = p.textWidth(text, size, false);
+            if (x + VIDEO_GAP + w > right) return 0;
+            p.text(c, text, x + VIDEO_GAP, y, size, color, false, w);
+            return VIDEO_GAP + w;
         }
 
         private float buttonX(int index) { return nav.buttonX(index); }
         private float buttonY(int index) { return nav.buttonY(index); }
-        private float controlRadius() { return Math.min(row, controlWidth()) / 2 - 5; }
+        private float controlRadius() { return nav.controlRadius(); }
 
         private void drawButtonBases(Canvas c) {
             if (!drawnScene.hasControls()) return;
@@ -1250,10 +1577,12 @@ final class Overlay {
 
         private void drawActionLabel(Canvas c) {
             if (!drawnScene.hasControls()) return;
-            String action = drawnSceneCell != NONE ? tr("Audio scene preview")
+            String action = seekFocused ? label(SEEK) : drawnSceneCell != NONE ? tr("Audio scene preview")
                     : drawnFocus == NONE ? tr("Playback controls") : label(drawnFocus);
-            p.center(c, action,
-                    width / 2, rowTop() + buttonRows() * row + 12, 17, palette.text, true, controlTrackWidth());
+            float maxWidth = nav.actionWidth();
+            p.right(c, action, actionRight(), panelY() + actionBaseline(),
+                    compactVideo() ? videoValueSize(action, maxWidth, true) : INFO_SIZE,
+                    palette.accent, true, maxWidth);
         }
 
         private void controlRing(Canvas c, float x, float y) {
@@ -1276,19 +1605,26 @@ final class Overlay {
 
         private void drawClock(Canvas c) {
             if (!drawnScene.hasProgress()) return;
-            p.center(c, clockLabel, width - controlLeft() - 69, panelY() + 55, 17, palette.text, false, 138);
+            float maxWidth = nav.clockWidth();
+            p.right(c, clockLabel, controlRight(), panelY() + clockBaseline(),
+                    compactVideo() ? videoValueSize(clockLabel, maxWidth, false) : INFO_SIZE,
+                    palette.text, false, maxWidth);
+        }
+
+        private float videoValueSize(String text, float maxWidth, boolean bold) {
+            float natural = p.textWidth(text, VIDEO_INFO_SIZE, bold);
+            return natural > maxWidth ? Math.max(12, VIDEO_INFO_SIZE * (maxWidth - 1) / natural) : VIDEO_INFO_SIZE;
         }
 
         private void updateMarkers() {
             markerCount = 0;
             markerDuration = duration;
-            if (duration <= 0 || live) return;
-            int capacity = size(segments) * 2;
+            int count = size(segments), capacity = count * 2;
             if (markerBounds.length < capacity) {
                 markerBounds = new float[capacity];
                 markerColors = new int[capacity];
             }
-            for (int i = 0; i < size(segments); i++) {
+            for (int i = 0; i < count; i++) {
                 JSONObject span = segments.optJSONObject(i);
                 if (span == null) continue;
                 double from = span.optDouble("start"), to = span.optDouble("end");
@@ -1303,47 +1639,75 @@ final class Overlay {
         }
 
         private void drawProgress(Canvas c) {
-            if (!drawnScene.hasProgress() || live) return;
-            float y = panelY() + 75, x = controlLeft(), w = controlTrackWidth();
-            float fill = w * progressPx / trackWidthPx;
-            if (seekFocused) p.box(c, x - 3, y - 5, w + 6, 18, 8, palette.accent);
-            p.box(c, x, y, w, 8, 4, palette.rail);
-            if (progressPx > 0) p.box(c, x, y, fill, 8, 4, palette.accent);
+            if (!drawnRail || viewportWidth <= 0) return;
+            float w = viewportWidth, h = nav.railHeightPx();
+            float fill = progressPx;
+            if (fill < w) p.box(c, fill, 0, w - fill, h, 0, Color.BLACK);
+            if (fill > 0) p.box(c, 0, 0, fill, h, 0, palette.accent);
             for (int i = 0; i < 2 * markerCount; i += 2) {
-                float left = w * markerBounds[i], right = Math.min(w, Math.max(left + 1, w * markerBounds[i + 1]));
+                float left = Math.min(w - 1, w * markerBounds[i]);
+                float right = Math.min(w, Math.max(left + 1, w * markerBounds[i + 1]));
                 float split = Math.max(left, Math.min(right, fill));
-                if (split > left) p.box(c, x + left, y, split - left, 8, 0, markerColors[i]);
-                if (split < right) p.box(c, x + split, y, right - split, 8, 0, markerColors[i + 1]);
+                if (split > left) p.box(c, left, 0, split - left, h, 0, markerColors[i]);
+                if (split < right) p.box(c, split, 0, right - split, h, 0, markerColors[i + 1]);
             }
-            if (seekFocused) p.dot(c, x + fill, y + 4, 6, palette.text);
+            if (seekFocused) p.dot(c, fill, h / 2, SCRUB_RADIUS * scale, palette.text);
         }
 
         private String heading() { return title.isEmpty() ? tr("Now playing") : title; }
 
-        private String playbackInfo() {
+        private String sourceAudioLabel() {
+            return !audioLabel.isEmpty() ? audioLabel : audioLanguage.isEmpty() ? "" : languageLabel(audioLanguage);
+        }
+
+        private void drawAudioInfo(Canvas c, float x, float y, float w) {
             String state = loading ? tr("Loading…") : playing ? tr("Playing") : tr("Paused");
-            StringBuilder details = new StringBuilder(state);
-            if (!audioOnly) {
-                append(details, channel);
-                append(details, quality);
-                if (hdr) append(details, "HDR");
-                append(details, video);
+            String track = audioLabel.isEmpty() && audioIndex != NONE ? trackLabel(audioTracks, audioIndex)
+                    : sourceAudioLabel();
+            float right = x + w, stateWidth = Math.min(p.textWidth(state, INFO_SIZE, false), w / 3);
+            p.text(c, state, x, y, INFO_SIZE, palette.muted, false, stateWidth + 1);
+            x += stateWidth + LABEL_GAP;
+            if (!track.isEmpty() && right - x > 20 + LABEL_GAP) {
+                p.icon(c, Icon.AUDIO, x + 8, y - 6, 16, palette.muted);
+                float labelWidth = Math.min(right - x - 20 - LABEL_GAP, p.textWidth(track, INFO_SIZE, false) + 1);
+                p.text(c, track, x + 20, y, INFO_SIZE, palette.muted, false, labelWidth);
+                x += 20 + labelWidth + LABEL_GAP;
             }
-            append(details, audio);
-            append(details, audioLabel);
-            return details.toString();
+            if (x < right) p.text(c, audio, x, y, INFO_SIZE, palette.muted, false, right - x);
         }
 
         private void append(StringBuilder details, String value) {
-            if (!value.isEmpty()) details.append("  ·  ").append(value);
+            if (value.isEmpty()) return;
+            if (details.length() > 0) details.append("  ·  ");
+            details.append(value);
         }
 
-        private void drawNowPlaying(Canvas c) {
-            float w = Math.min(width - 2 * MARGIN, 670), y = height - 122;
-            p.box(c, MARGIN, y, w, 90, 12, alpha(palette.panel, 229));
-            p.text(c, loading ? tr("Loading…") : tr("Now playing"), MARGIN + 18, y + 30,
-                    17, palette.accent, true, w - 36);
-            p.text(c, loading ? heading() : notice, MARGIN + 18, y + 67, 27, palette.text, true, w - 36);
+        private float videoTitleBottom() { return nav.videoTitleTop() + nav.videoTitleHeight(); }
+
+        private boolean showingStill() { return live && liveStill != null && liveStill.active(); }
+
+        private boolean showLoadingBadge() {
+            return drawnScene == Scene.NOTICE && loading && warningText.isEmpty() && !showingStill();
+        }
+
+        private void drawVideoTitle(Canvas c) {
+            float x = nav.panelInset(), w = width - 2 * x, y = nav.videoTitleTop();
+            float padding = controlLeft() - x;
+            int fill = alpha(palette.panel, nav.panelOpacity());
+            float titleWidth = w;
+            if (showingStill()) {
+                float badgeLeft = liveStill.badgeLeft(y * scale, videoTitleBottom() * scale);
+                titleWidth = Math.min(w, (badgeLeft - origin) / scale - x - TOP_STACK_GAP);
+            }
+            if (titleWidth > 2 * padding) {
+                p.labelBox(c, OverlayVideoDetails.singleLine(heading()), x, y, titleWidth,
+                        nav.videoTitleHeight(), padding, nav.videoTitleBaseline(), nav.videoTitleRadius(),
+                        nav.videoTitleSize(), palette.text, fill);
+            }
+            if (showLoadingBadge()) {
+                p.labelBox(c, tr("Loading…"), x, videoTitleBottom() + TOP_STACK_GAP, w, LOADING_HEIGHT,
+                        padding, 20, nav.videoTitleRadius(), VIDEO_INFO_SIZE, palette.accent, fill);
+            }
         }
 
         private String listTitle() {
@@ -1356,11 +1720,22 @@ final class Overlay {
                 case LANGUAGE: return tr("TV language");
                 case THEME: return tr("TV theme");
                 case DIM: return tr("Dim idle screen (seconds)");
+                case VIDEO_QUALITY: return label(VIDEO_QUALITY);
+                case RESOLUTION: return tr("Maximum video resolution");
+                case DYNAMIC_RANGE: return tr("Dynamic range");
                 default: return "";
             }
         }
 
         private String dimLabel(int seconds) { return seconds == 0 ? tr("Off") : Integer.toString(seconds); }
+
+        private String rangeLabel(boolean sdr) {
+            return sdr ? tr("SDR only") : tr("Auto") + " (" + tr("HDR") + ")";
+        }
+
+        private String resolutionLabel(boolean fps) {
+            return tr("Auto") + " · " + (fps ? tr("Frame rate") : tr("Resolution"));
+        }
 
         private void drawList(Canvas c) {
             float w = nav.listWidth(), x = (width - w) / 2, y = nav.listY(), top = nav.listTop();
@@ -1422,11 +1797,35 @@ final class Overlay {
                     name = dimLabel(index < DIM_SECONDS.length ? DIM_SECONDS[index] : dimSeconds);
                     selected = currentDim() == index;
                     break;
+                case VIDEO_QUALITY:
+                    if (index == 0) {
+                        name = tr("Resolution");
+                        detail = maxHeight <= 0 ? resolutionLabel(preferFps)
+                                : maxHeight + "p" + (preferFps ? " · " + tr("Frame rate") : "");
+                    } else {
+                        name = tr("Dynamic range");
+                        detail = rangeLabel(preferSdr);
+                    }
+                    break;
+                case RESOLUTION:
+                    if (index < AUTO_RESOLUTION_ROWS) {
+                        name = resolutionLabel(index == 1);
+                    } else {
+                        int height = resolutionHeight(index);
+                        name = height + "p";
+                        detail = strings.frameRate(videoTiers.get(height));
+                    }
+                    selected = index == selectedResolution();
+                    break;
+                case DYNAMIC_RANGE:
+                    name = rangeLabel(index == 1);
+                    selected = preferSdr == (index == 1);
+                    break;
                 default: break;
             }
             buttonBase(c, x, y, w, row, index == nav.listFocus(), false);
             if (selected) p.dot(c, x + 15, y + row / 2, 4, palette.accent);
-            float secondaryWidth = detail.isEmpty() ? 0 : w * .27f;
+            float secondaryWidth = detail.isEmpty() ? 0 : w * (nav.menu() == Menu.VIDEO_QUALITY ? .48f : .27f);
             p.text(c, name, x + 29, y + row / 2 + 7, 19, palette.text, true, w - secondaryWidth - 44);
             if (!detail.isEmpty())
                 p.center(c, detail, x + w - secondaryWidth / 2 - 9, y + row / 2,
@@ -1438,7 +1837,7 @@ final class Overlay {
         private void drawWarning(Canvas c) {
             if (warningLabel.isEmpty()) return;
             float w = warningWidth(), x = (width - w) / 2;
-            p.box(c, x, warningY, w, 52, 10, alpha(palette.well, 245));
+            p.box(c, x, warningY, w, WARNING_HEIGHT, 10, alpha(palette.well, 245));
             p.wrap(c, warningLabel, x + 15, warningY + 21, 17, palette.text, w - 30, 2);
         }
 
@@ -1459,7 +1858,8 @@ final class Overlay {
 
         @Override public boolean onTouchEvent(MotionEvent event) {
             int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_UP) syncTrackMenus();
+            if (action == MotionEvent.ACTION_UP && nav.scrub() < 0) syncTrackMenus();
+            if (action == MotionEvent.ACTION_POINTER_DOWN && nav.scrub() >= 0) action = MotionEvent.ACTION_CANCEL;
             boolean wasProtected = isProtecting();
             String command = nav.event(TOUCH, action, 0, event.getX(), event.getY(), position, null);
             boolean consumed = nav.consumed(), tapped = nav.tapped();

@@ -1156,4 +1156,3 @@ async fn handle(
     let state = snapshot(&web);
     ack(format, endpoint, success, message, &state, status)
 }
-

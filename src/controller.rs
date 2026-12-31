@@ -17,7 +17,7 @@ mod tracks;
 mod view;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     env,
     future::{Future, pending},
     path::{Path, PathBuf},
@@ -39,7 +39,7 @@ use crate::{
     Options,
     cache::{Cache, CoverageMap, DownloadMap},
     hardware,
-    library::{Library, Store, immich, live, number, text, youtube},
+    library::{Library, Store, immich, live, live_playback, number, resume, text, youtube},
     player, source, updater,
 };
 use media::{Outcome, Pin, Prefetch, Tier, Work};
@@ -203,6 +203,7 @@ struct Controller {
     player_media: PlayerMedia,
     snapshots: snapshots::Snapshots,
     tracks: tracks::Tracks,
+    quality_heights: BTreeSet<u64>,
     segment_job: Option<sponsor::Lookup>,
     segment_requested: bool,
     recent_segments: sponsor::RecentSegments,
@@ -383,6 +384,7 @@ pub async fn run(
         player_media: PlayerMedia::Idle,
         snapshots: snapshots::Snapshots::default(),
         tracks: tracks::Tracks::default(),
+        quality_heights: BTreeSet::new(),
         segment_job: None,
         segment_requested: false,
         recent_segments: sponsor::RecentSegments::default(),
@@ -700,7 +702,10 @@ impl Controller {
             // only the video ID; validate its ranges once the duration is known.
             self.request_segments();
         }
-        let duration = self.current().map_or(0., |item| number(item, "duration"));
+        let duration = self
+            .current()
+            .filter(|item| !live_playback(item))
+            .map_or(0., |item| number(item, "duration"));
         self.skips
             .set_duration(duration, &self.lib.settings["categories"]);
         self.focus.clamp_scenes(0);
@@ -764,6 +769,7 @@ impl Controller {
         self.cancel_channel_preview();
         self.set_wake(None);
         self.tracks = tracks::Tracks::default();
+        self.quality_heights.clear();
         self.tier = Tier::Default;
         self.refreshed = false;
         self.usage_time = 0.;
@@ -794,9 +800,11 @@ impl Controller {
             }
         }
         let item = &self.lib.queue[index];
-        let position = position
-            .or_else(|| item["resume"].as_f64())
-            .unwrap_or_else(|| number(item, "start"));
+        let position = if live_playback(item) {
+            0.
+        } else {
+            position.unwrap_or_else(|| resume(item))
+        };
         if self.direct_video.as_deref() != Some(&key) {
             self.direct_video = None;
         }
@@ -809,7 +817,7 @@ impl Controller {
             && self
                 .current()
                 .is_some_and(|current| current["id"] == item["id"]);
-        let mut prefetch = if youtube(item) && !media::unavailable(item) {
+        let mut prefetch = if youtube(item) && !live_playback(item) && !media::unavailable(item) {
             Prefetch::take_for(&mut self.prefetch, item).or_else(|| {
                 intent::Intent::take_for(&mut self.preview_job, &self.lib.active_playlist, item)
             })
@@ -922,7 +930,7 @@ impl Controller {
         self.invalidate_load();
         self.cancel_prefetch();
         let no_audio = !self.can_play_audio();
-        let position = if live(&item) {
+        let position = if live_playback(&item) {
             self.fallback_at = Instant::now();
             0.
         } else {
@@ -934,7 +942,7 @@ impl Controller {
             self.passive(Phase::Resolving, Status::Paused, position);
             return Ok(());
         }
-        let keep_picture = !live(&item)
+        let keep_picture = !live_playback(&item)
             && (!no_audio || item["local"] == true)
             && self.wake.is_none()
             && self.tier != Tier::Audio
@@ -997,22 +1005,41 @@ impl Controller {
         };
         let cached = loaded.cache_status == "cached";
         let index = self.lib.index().context("No queue entry selected")?;
+        let mut became_vod = false;
         if loaded.media["item"].is_object() {
             let item = &mut self.lib.queue[index];
             let was_unavailable = media::unavailable(item);
+            let was_live = live_playback(item);
             queue::copy_metadata(item, &loaded.media["item"]);
-            if was_unavailable != media::unavailable(item) {
+            let is_live = live_playback(item);
+            became_vod = was_live && !is_live;
+            if was_unavailable != media::unavailable(item) || was_live != is_live {
                 self.cache_scope = None;
             }
             self.dirty_lib = true;
         }
+        let streaming = live_playback(&self.lib.queue[index]);
+        if streaming {
+            self.reset_segments();
+        } else if became_vod {
+            self.request_segments();
+        }
+        if loaded.media["live"] == true {
+            self.tracks = tracks::Tracks::default();
+        }
         let item = &self.lib.queue[index];
-        let duration = number(item, "duration");
-        let position = self.position().min(if duration > 0. {
-            duration
+        let duration = if streaming {
+            0.
         } else {
-            f64::INFINITY
-        });
+            number(item, "duration")
+        };
+        let position = if streaming {
+            0.
+        } else if duration > 0. {
+            self.position().min(duration)
+        } else {
+            self.position()
+        };
         self.skips
             .set_duration(duration, &self.lib.settings["categories"]);
         let position = if self.paused {
@@ -1034,6 +1061,26 @@ impl Controller {
                 "No compatible video format; playing audio"
             }
             .into();
+        }
+        self.quality_heights.clear();
+        if youtube(item) && !streaming && !loaded.media["video"].is_null() {
+            if let Some(heights) = loaded.media["video_heights"].as_array() {
+                self.quality_heights
+                    .extend(heights.iter().filter_map(Value::as_u64));
+            }
+            if let Some(height @ 1..=8640) = loaded.media["video"]["height"].as_u64() {
+                self.quality_heights.insert(height);
+            }
+            let mut quality_settings = self.playback_settings(item, Tier::Default);
+            self.tracks.apply_audio(&mut quality_settings);
+            if let Some(policy) = source::VideoPolicy::uncapped(&quality_settings, &self.device) {
+                self.resolver.recent_video_heights(
+                    text(item, "id"),
+                    &quality_settings,
+                    &policy,
+                    &mut self.quality_heights,
+                );
+            }
         }
         self.tracks.prepare(&mut loaded.media);
         let mut command = match media::load_command(
@@ -1075,6 +1122,7 @@ impl Controller {
         if let Err(error) = sent {
             return self.fail(media::diagnostic(&error)).await;
         }
+        self.clamp_quality_focus();
         self.phase = Phase::Loaded;
         self.player_media = PlayerMedia::Active {
             video,
@@ -1125,7 +1173,7 @@ impl Controller {
         self.player.set_status(Status::Error);
         self.player.set_position(position);
         self.paused = true;
-        self.message = if self.current().is_some_and(live) {
+        self.message = if self.current().is_some_and(live_playback) {
             format!("{message} · Press Play to reconnect.")
         } else {
             format!("{message} · Press Play to retry from this position.")
@@ -1136,7 +1184,7 @@ impl Controller {
     async fn stop(&mut self) -> Result<()> {
         // Keep the reported clock (including an in-flight seek), not the
         // position of the player after unloading it. Live sources reconnect.
-        let position = if self.current().is_some_and(|item| !live(item)) {
+        let position = if self.current().is_some_and(|item| !live_playback(item)) {
             self.position()
         } else {
             0.
@@ -1174,7 +1222,7 @@ impl Controller {
             return self.select(key, restart.then_some(0.), false).await;
         }
         self.set_wake(None);
-        if restart && self.current().is_some_and(live) {
+        if restart && self.current().is_some_and(live_playback) {
             self.paused = false;
             self.message.clear();
             return self.begin(0., true, None).await;
@@ -1198,7 +1246,7 @@ impl Controller {
         self.paused = false;
         let prefetch = self.lib.index().and_then(|index| {
             let item = &self.lib.queue[index];
-            if youtube(item) && !media::unavailable(item) {
+            if youtube(item) && !live_playback(item) && !media::unavailable(item) {
                 intent::Intent::take_for(&mut self.preview_job, &self.lib.active_playlist, item)
             } else {
                 None
@@ -1213,7 +1261,7 @@ impl Controller {
         }
         // Resume by opening a new connection. Neither a paused demuxer nor
         // the HTTP relay may supply stale frames after a long pause.
-        if !paused && self.paused && self.current().is_some_and(live) {
+        if !paused && self.paused && self.current().is_some_and(live_playback) {
             self.paused = false;
             self.message.clear();
             return self.begin(0., true, None).await;
@@ -1246,7 +1294,7 @@ impl Controller {
     async fn seek_to(&mut self, position: f64, manual: bool) -> Result<()> {
         ensure!(self.current().is_some(), "No queue entry selected");
         ensure!(
-            !self.current().is_some_and(live),
+            !self.current().is_some_and(live_playback),
             "Live streams have no seek history"
         );
         ensure!(
@@ -1498,17 +1546,11 @@ impl Controller {
                 };
                 self.next(source).await?
             }
-            "previous" => match remote::previous_target(
-                &self.lib,
-                &self.order,
-                self.position(),
-                command["skip_restart"] == true,
-                command["_osd_wrap"] == true,
-            ) {
-                Some(remote::Previous::Restart(start)) => self.seek_to(start, true).await?,
-                Some(remote::Previous::Track(key)) => self.select(key, None, false).await?,
-                None => {}
-            },
+            "previous" => {
+                if let Some(key) = self.order.previous(&self.lib, command["_osd_wrap"] == true) {
+                    self.select(key, None, false).await?;
+                }
+            }
             "stop" => self.stop().await?,
             "seek" => {
                 self.seek_to(
@@ -1596,14 +1638,15 @@ impl Controller {
             self.player.set_volume(volume);
             self.send(json!({"op":"volume","volume":volume})).await?;
         }
-        let reselect_fps = fps_changed
+        let height_changed = old["max_height"] != self.lib.settings["max_height"];
+        let reselect_quality = (fps_changed || height_changed)
             && self.current().is_some_and(youtube)
             && !self.soundtrack.active
             && source::VideoPolicy::requested(&self.lib.settings, &self.device);
         let changed_source = cleared_override
             || retry_video
             || changed_cache_policy
-            || reselect_fps
+            || reselect_quality
             || (audio_changed && self.current().is_some_and(youtube))
             || old["scenes"] != self.lib.settings["scenes"];
         let changed_output = old["audio_device"] != self.lib.settings["audio_device"];
@@ -1624,7 +1667,7 @@ impl Controller {
         }
         if self.phase.wants_media() && reload {
             self.message.clear();
-            let start = if reselect_fps {
+            let start = if reselect_quality {
                 media::Start::Reselect
             } else {
                 media::Start::Normal
@@ -1669,7 +1712,7 @@ impl Controller {
                 return;
             }
         }
-        let Some(item) = self.current().filter(|i| youtube(i)) else {
+        let Some(item) = self.current().filter(|i| youtube(i) && !live_playback(i)) else {
             return;
         };
         let id = text(item, "id");
@@ -1686,6 +1729,7 @@ impl Controller {
             && !self.paused
             && self.player.status() == Some(Status::Playing)
             && self.seek.is_none()
+            && !self.current().is_some_and(live_playback)
         {
             match self.skips.next_skip(self.position()) {
                 Some(Skip::End) => self.finish_playback(true).await?,
@@ -1786,7 +1830,7 @@ impl Controller {
             "subtitle" => self.caption_acknowledged(&event).await?,
             "state" => {
                 let mut next = PlaybackReport::from_mpv(event["player"].take());
-                let streaming = self.current().is_some_and(live);
+                let streaming = self.current().is_some_and(live_playback);
                 if streaming {
                     // HLS windows and camera timestamps are not VOD timelines.
                     next.clear_live_clock();
@@ -1887,7 +1931,8 @@ impl Controller {
                         }
                     }
                 }
-                if streaming && playing && self.overload_for >= 2. && next.height() > 0. {
+                let camera = streaming && self.current().is_some_and(live);
+                if camera && playing && self.overload_for >= 2. && next.height() > 0. {
                     const WARNING: &str = "This device cannot keep up with the live video. Choose a lower-resolution camera substream.";
                     if self.overload_for >= 7. {
                         return self.fail(WARNING.into()).await;
@@ -1905,7 +1950,7 @@ impl Controller {
                     && self.overload_for >= 3.
                     && self.fallback_at.elapsed() > Duration::from_secs(8)
                     && self.player.height() > 0.
-                    && !streaming
+                    && !camera
                     && self.current().is_some_and(|i| i["local"] != true)
                 {
                     if self.current().is_some_and(immich) {
@@ -1929,7 +1974,9 @@ impl Controller {
                 }
                 self.schedule_skip().await?;
             }
-            "end" => self.finish_playback(false).await?,
+            "end" if !self.current().is_some_and(live_playback) => {
+                self.finish_playback(false).await?
+            }
             "error" if self.wake.is_some() || (self.tv_suspended() && self.paused) => {
                 // A disconnected sink can close mpv before the DRM probe.
                 self.park_output().await?;
@@ -2057,6 +2104,7 @@ impl Controller {
 
     fn prefetchable(&self, item: &Value) -> bool {
         youtube(item)
+            && !live_playback(item)
             && source::video_id(text(item, "id"))
             && !media::unavailable(item)
             && self
@@ -2528,7 +2576,7 @@ impl Controller {
         self.flush()?;
         if self.phase == Phase::Loaded
             && self.checkpoint_at.elapsed() >= CHECKPOINT
-            && !self.current().is_some_and(live)
+            && !self.current().is_some_and(live_playback)
         {
             self.checkpoint()?;
         }
@@ -2586,7 +2634,12 @@ fn cache_item_ids(lib: &Library) -> HashSet<String> {
     let mut ids = HashSet::new();
     for item in lib.all_items() {
         let id = text(item, "id");
-        if !id.is_empty() && youtube(item) && !media::unavailable(item) && !ids.contains(id) {
+        if !id.is_empty()
+            && youtube(item)
+            && !live_playback(item)
+            && !media::unavailable(item)
+            && !ids.contains(id)
+        {
             ids.insert(id.to_owned());
         }
     }
@@ -2857,6 +2910,138 @@ mod tests {
                 assert_eq!(number(&failed["player"], "position"), 0.);
             }
             released().await;
+            drop(commands);
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                run(options, requests, state, captures, cec, watch::channel(0).1),
+                exercise
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires mpv, LINEUP_NULL_AUDIO=1 and no LINEUP_YTDLP override"]
+    async fn manual_transport_round_trips_positions_and_previous_at_first_is_a_noop() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let database = data.join("library.sqlite3");
+        let (store, mut lib, _) = Store::open(&database).unwrap();
+        lib.configure(&json!({"mode":"audio"})).unwrap();
+        // Keep the first clip offline (no valid external media ID or tools).
+        // The local sample inserted after it uses the real mpv clock.
+        let offline = crate::library::entry("offline", 0.);
+        let first = offline["key"].clone();
+        lib.queue.push(offline);
+        lib.current = first.as_str().map(str::to_owned);
+        lib.active_playback_mut().current = lib.current.clone();
+        store.save(&lib, 1.75).unwrap();
+        drop(store);
+
+        let options = Options {
+            data,
+            cache: root.path().join("cache"),
+            download_cache: Arc::default(),
+            photos: Default::default(),
+            runtime: root.path().join("runtime"),
+            tools: root.path().join("tools"),
+            base_url: "http://127.0.0.1:8080".into(),
+            hostname: None,
+            local_hostname: None,
+            resolve_hostname: false,
+            controller_listen: ([127, 0, 0, 1], 8080).into(),
+            sample: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/h264-360p30.mp4").into()),
+            activity: Default::default(),
+            resume_requested: Arc::default(),
+            tv_power_tx: None,
+        };
+        let (commands, requests) = mpsc::channel::<Command>(8);
+        let (state, mut snapshots) = watch::channel(Arc::new(crate::snapshot::Snapshot::default()));
+        let (_screen, captures) = mpsc::channel::<player::ScreenRequest>(1);
+        let (keys, cec) = mpsc::channel(1);
+        let exercise = async move {
+            let send = async |command| {
+                let (reply, result) = oneshot::channel();
+                commands
+                    .send((Request::Command(command), reply))
+                    .await
+                    .unwrap();
+                result.await.unwrap().unwrap()
+            };
+            let second = snapshots
+                .wait_for(|state| {
+                    state["player"]["status"] == "playing"
+                        && number(&state["player"], "position") > 3.25
+                })
+                .await
+                .unwrap()["current"]
+                .clone();
+            assert_ne!(second, first);
+            keys.send("previous".to_owned()).await.unwrap();
+            {
+                let moved = snapshots
+                    .wait_for(|state| state["remote"] == "previous")
+                    .await
+                    .unwrap();
+                assert_eq!(moved["current"], first);
+                assert_eq!(number(&moved["player"], "position"), 1.75);
+            }
+
+            send(json!({"op":"seek","position":4.25})).await;
+            let history = snapshots.borrow()["history"].clone();
+            let noop = send(json!({"op":"previous"})).await;
+            assert!(noop["undo_token"].is_null());
+            {
+                let unchanged = snapshots.borrow();
+                assert_eq!(unchanged["history"], history);
+                assert_eq!(unchanged["current"], first);
+                assert_eq!(number(&unchanged["player"], "position"), 4.25);
+            }
+
+            let (_, saved, _) = Store::open(&database).unwrap();
+            let saved_position = saved
+                .queue
+                .iter()
+                .find(|item| item["key"] == second)
+                .unwrap()["resume"]
+                .as_f64()
+                .unwrap();
+            assert!(saved_position > 3.);
+            send(json!({"op":"previous","_osd_wrap":true})).await;
+            {
+                let resumed = snapshots
+                    .wait_for(|state| {
+                        state["current"] == second && state["player"]["status"] == "playing"
+                    })
+                    .await
+                    .unwrap();
+                assert!(number(&resumed["player"], "position") >= saved_position - 0.25);
+            }
+
+            send(json!({"op":"next","_osd_wrap":true})).await;
+            {
+                let moved = snapshots.borrow();
+                assert_eq!(moved["current"], first);
+                assert_eq!(number(&moved["player"], "position"), 4.25);
+            }
+
+            send(json!({"op":"next"})).await;
+            {
+                let resumed = snapshots.borrow();
+                assert_eq!(resumed["current"], second);
+                assert!(number(&resumed["player"], "position") >= saved_position - 0.25);
+            }
+            send(json!({"op":"playlist_options","repeat":"all"})).await;
+            send(json!({"op":"next"})).await;
+            {
+                let wrapped = snapshots.borrow();
+                assert_eq!(wrapped["current"], first);
+                assert_eq!(number(&wrapped["player"], "position"), 4.25);
+            }
             drop(commands);
         };
         let (result, ()) = time::timeout(Duration::from_secs(15), async {

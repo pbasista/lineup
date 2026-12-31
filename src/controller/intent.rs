@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use super::{Controller, NEXT_PRIORITY, Phase, Prefetch, Status, Tier, media, playlists, queue};
 use crate::{
-    library::{number, text, youtube},
+    library::{live_playback, number, text, youtube},
     source,
 };
 
@@ -65,7 +65,10 @@ impl Intent {
 }
 
 fn eligible(item: &Value) -> bool {
-    youtube(item) && source::video_id(text(item, "id")) && !media::unavailable(item)
+    youtube(item)
+        && !live_playback(item)
+        && source::video_id(text(item, "id"))
+        && !media::unavailable(item)
 }
 
 impl Controller {

@@ -1373,6 +1373,12 @@ struct SettingsPatch {
     mode: Option<Mode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_height: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "supplied",
+        skip_serializing_if = "Option::is_none"
+    )]
+    prefer_fps: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hwdec: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2528,15 +2534,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_command_requires_a_boolean_for_wake_on_play() {
-        for enabled in [true, false] {
-            let value = json!({"op":"settings","patch":{"wake_on_play":enabled}});
-            let command: Command = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(serde_json::to_value(command).unwrap(), value);
-        }
-        for invalid in [Value::Null, json!(1), json!("false")] {
-            let value = json!({"op":"settings","patch":{"wake_on_play":invalid}});
-            assert!(serde_json::from_value::<Command>(value).is_err());
+    fn playback_preferences_accept_boolean_changes_but_not_null_or_coerced_values() {
+        for field in ["wake_on_play", "prefer_fps"] {
+            for enabled in [true, false] {
+                let value = json!({"op":"settings","patch":{(field):enabled}});
+                let mut command: Command = serde_json::from_value(value.clone()).unwrap();
+                assert!(command.validate(&Snapshot::default()).is_ok());
+                assert_eq!(serde_json::to_value(command).unwrap(), value);
+            }
+            for invalid in [Value::Null, json!(1), json!("false")] {
+                let value = json!({"op":"settings","patch":{(field):invalid}});
+                assert!(serde_json::from_value::<Command>(value).is_err());
+            }
         }
     }
 

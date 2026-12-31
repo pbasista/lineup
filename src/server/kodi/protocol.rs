@@ -245,14 +245,22 @@ impl Peer for WebSocket {
     async fn send(&mut self, data: Vec<u8>) -> bool {
         let text = String::from_utf8(data).expect("JSON is UTF-8");
         matches!(
-            time::timeout(IO_TIMEOUT, WebSocket::send(self, Message::Text(text.into()))).await,
+            time::timeout(
+                IO_TIMEOUT,
+                WebSocket::send(self, Message::Text(text.into()))
+            )
+            .await,
             Ok(Ok(()))
         )
     }
 
     async fn ping(&mut self) -> bool {
         matches!(
-            time::timeout(IO_TIMEOUT, WebSocket::send(self, Message::Ping(Bytes::new()))).await,
+            time::timeout(
+                IO_TIMEOUT,
+                WebSocket::send(self, Message::Ping(Bytes::new()))
+            )
+            .await,
             Ok(Ok(()))
         )
     }
@@ -515,4 +523,3 @@ fn append_response(out: &mut Vec<u8>, mut response: Value, limit: usize) {
         out.extend(encode_error(response["id"].take(), RpcError::TooLarge));
     }
 }
-

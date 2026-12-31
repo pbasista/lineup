@@ -26,9 +26,9 @@ Download `SHA256SUMS` and the matching archive from [Releases](https://github.co
 
 | Linux system | Archive |
 | --- | --- |
-| ARM64 (`arm64`, `aarch64`) | `lineup-0.2.0-linux-aarch64.tar.gz` |
-| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.2.0-linux-x86_64.tar.gz` |
-| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.2.0-linux-armv7.tar.gz` |
+| ARM64 (`arm64`, `aarch64`) | `lineup-0.2.1-linux-aarch64.tar.gz` |
+| Intel or AMD 64-bit (`amd64`, `x86_64`) | `lineup-0.2.1-linux-x86_64.tar.gz` |
+| ARM32 (`armhf`, ARMv7 hard-float or newer) | `lineup-0.2.1-linux-armv7.tar.gz` |
 
 For YouTube, LineUp installs and verifies yt-dlp. It uses system Deno 2.3+ or Node.js 22+ if present. On 64-bit ARM and x86 with glibc 2.27+, it can install Deno itself. On 32-bit ARM or musl, install a supported JavaScript runtime system-wide first. The portable yt-dlp fallback on ARM32 also needs system Python 3.11+.
 
@@ -37,7 +37,7 @@ On 32-bit ARM, some distributions provide only an older Node.js. Install a suppo
 Verify and extract the archive, substituting its filename:
 
 ```sh
-archive=lineup-0.2.0-linux-aarch64.tar.gz
+archive=lineup-0.2.1-linux-aarch64.tar.gz
 grep -F "  $archive" SHA256SUMS | sha256sum --check - && tar -xzf "$archive"
 ```
 
@@ -117,6 +117,7 @@ LineUp starts with one empty playlist, **Queue**. You can rename or delete it li
 - **Change the order:** drag clips with the search filter cleared. Drag to another list to copy, or hold Alt to move. On a touchscreen use the selection and destination controls. Shuffle changes the visible order once. Each list has its own repeat setting and optional reshuffle after a pass. A repeat limit of 2 means two more passes; 0 means no limit when repeat is enabled.
 - **Select and remove:** click a clip, Ctrl/Command-click to toggle, Shift-click for a range, or Ctrl/Command+A for all visible clips. Delete removes the focused selection. Confirm bulk removal, playlist deletion, clearing a list or resetting play counts with the check mark. Cancel with the cross or Escape. Clearing or deleting the active playlist stops playback.
 - **Undo:** open the latest message in the top bar. Select a change to undo it and all newer changes highlighted with it. Muted changes can be redone until the next edit. Ctrl/Command+Z undoes one change; Ctrl/Command+Shift+Z or Ctrl+Y redoes it. Changes, seeks and volume are shared. History resets on restart. Clip selections stay in your browser.
+- **Previous and Next:** Switch clips without losing your place. Returning to a clip resumes it. Previous never rewinds the current clip. The on-screen controls wrap around the playlist.
 - **Stop and resume:** Stop saves the clip’s position. Play continues from there. Use Rewind to return to the beginning. Rewinding a different clip clears its saved position without starting it. Live streams always reopen at the live edge.
 - **YouTube quality:** choose **Resolution** (default) or **Frame rate** in **Playback** or **Settings**. If the player can handle 4K at 30 fps or 1080p at 60 fps, **Frame rate** selects 1080p60. It still selects 4K60 when available and supported. The choice applies to everyone using this player.
 - **Tracks:** select audio or subtitles in **Now playing**. The player remembers these choices for everyone. Edit the order under **Settings → YouTube languages**. Without a match, LineUp uses the default audio and leaves subtitles off. Switching subtitles off preserves the language list.
@@ -148,13 +149,18 @@ These buttons control clip playback. For slideshow navigation, see [Immich photo
 | Back | Show hidden controls without interrupting playback. Back again returns or closes. |
 | Left / Right, OK | Move between controls and activate one. Select audio or subtitles repeatedly to cycle tracks. |
 | Down | Browse clips. Press Right for playlists, then Up or Down and OK to select. Browsing alone does not start a clip. |
-| Up in audio mode | Browse saved scenes. Select a scene with OK to seek. Right moves to clips. |
+| Up in audio mode | Browse saved scenes with Left / Right. Press OK to seek or Down to return. |
+| Up to the progress line (Android) | From the top row of controls or scenes, press Up, then Left / Right to seek by ten seconds. |
 | Channel Up / Down | Preview the next or previous clip. It starts after two seconds. OK starts now; Back cancels. |
 | Power in LineUp (Linux with CEC) | Pause and put the TV in standby. The computer stays on. Use **Wake TV** in the browser or the remote to return. |
 
 The number beside the people icon on the welcome screen counts connected browser tabs. On a shared network, select the QR symbol to connect another phone.
 
-The progress line shows played sections in red and upcoming sections in black. SponsorBlock colors match the browser. Video controls hide automatically. In audio mode, scenes share the replay cache.
+The line at the top shows played sections in red and upcoming sections in black. SponsorBlock colors match the browser and are muted ahead of playback. On Android touchscreens, show the controls and tap on or just below the line to seek.
+
+During video playback, the title appears below the line. The lower panel shows the stream resolution, frame rate, HDR or SDR, audio and subtitles when known. These describe the stream, not the TV’s picture mode. Video controls hide automatically. In audio mode, scenes share the replay cache.
+
+For YouTube, open **Video quality** to favor resolution or frame rate, or choose a resolution limit. On Android, **Dynamic range** switches between automatic HDR selection and SDR without changing the resolution preference.
 
 ### Linux TV power and previews
 
@@ -168,7 +174,9 @@ For automatic standby, open **Settings → Playback & display** and set the stan
 
 ## Live cameras and broadcasts
 
-Paste a media URL, not a camera administration page. Name the feed, then play it or add it to the open list. Saving a URL does not contact the camera.
+For a **YouTube live broadcast**, paste the watch or share link and select **Play now**. LineUp joins an ongoing public broadcast at the live edge when YouTube offers a compatible HLS stream. There is no saved position or download. If YouTube later publishes a recording, reopen the same link to play it as a regular clip.
+
+For a **camera**, paste a media URL, not its administration page. Name the feed, then play it or add it to the open list. Saving a URL does not contact the camera.
 
 | Source | Example |
 | --- | --- |
@@ -313,9 +321,9 @@ LineUp can preload the next clip, a pasted clip or a highlighted selection befor
 
 ### Packages and releases
 
-From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.2.0.tar.gz` source archive containing `lineup-0.2.0/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
+From the source folder, `cargo build --release --locked` produces `target/release/lineup`. To package a native Debian build, run `sh packaging/debian/build.sh target/release/lineup aarch64 lineup.deb` with the matching architecture and install with `sudo apt install ./lineup.deb`. For Arch, put a verified `lineup-0.2.1.tar.gz` source archive containing `lineup-0.2.1/` beside `packaging/arch/PKGBUILD`. Run `makepkg -si` there, then `sudo systemctl enable --now lineup.service lineup-update.timer`.
 
-The [Linux and Android workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) publishes three static Linux archives, one signed Android APK for both ARM architectures and a shared `SHA256SUMS`. Before pushing a matching version tag such as `v0.2.0`, [configure Android signing](ANDROID.md#distribution-checks). A signing failure prevents publication of all four downloads. Untagged builds provide test artifacts, not signed releases.
+The [Linux and Android workflow](https://github.com/pbasista/lineup/actions/workflows/linux.yml) publishes three static Linux archives, one signed Android APK for both ARM architectures and a shared `SHA256SUMS`. Before pushing a matching version tag such as `v0.2.1`, [configure Android signing](ANDROID.md#distribution-checks). A signing failure prevents publication of all four downloads. Untagged builds provide test artifacts, not signed releases.
 
 Use media only as authorized. SponsorBlock data has a separate [API and data license](https://github.com/ajayyy/SponsorBlock/wiki/Database-and-API-License). Distribute binaries with corresponding source or a link to it. See [LICENSE](LICENSE).
 
